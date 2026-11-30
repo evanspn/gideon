@@ -39,10 +39,6 @@ use std::time::Duration;
 /// which reads as "Bluetooth off" and disables this whole module.
 const DEST: &str = "com.kobo.mtk.bluedroid";
 
-/// Per-boot marker read by `installer/gideon-launch.sh`: must match its
-/// `BT_USED_MARKER`.
-const BT_USED_MARKER: &str = "/tmp/gideon-bt-used";
-
 /// Bluetooth was powered when the last suspend started, so the next wake
 /// must power it back up and reconnect.
 static RESUME_PENDING: AtomicBool = AtomicBool::new(false);
@@ -102,12 +98,6 @@ fn is_powered() -> bool {
 /// The stack's own power-up sequence: start the bluedroid manager, then
 /// power the BlueZ adapter.
 fn power_on() {
-    // Tell the launcher the MTK Bluetooth stack has been up this boot, so it
-    // returns to Nickel by rebooting: restarting Nickel in place after that
-    // panics the kernel and strands NickelMenu's failsafe
-    // (koreader/koreader#12739; see installer/gideon-launch.sh). /tmp is
-    // cleared every boot.
-    let _ = std::fs::write(BT_USED_MARKER, b"");
     let _ = dbus_call(&["/", "com.kobo.bluetooth.BluedroidManager1.On"]);
     let _ = dbus_call(&[
         "/org/bluez/hci0",

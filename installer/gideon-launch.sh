@@ -129,7 +129,7 @@ nm_failsafe_heal() {
     fi
 }
 
-# --- Bluetooth: exit by reboot, never by restarting Nickel in place -------
+# --- MTK: exit by reboot, never by restarting Nickel in place -------------
 # On MTK Kobos (Libra Colour, Clara BW/Colour) the kernel panics when Nickel
 # is restarted in place after the Bluetooth stack has been up since boot:
 # Nickel re-inserts the WMT modules, which are not idempotent, and wmt_drv
@@ -140,21 +140,17 @@ nm_failsafe_heal() {
 # (pgaskin/NickelMenu#220, OGKevin/kobo.koplugin#213). Powering Bluetooth
 # off over D-Bus or killing btservice/mtkbtd first does NOT prevent it
 # (kobo.koplugin docs/dev/investigations/bluetooth/mtk/05-known-issues.md).
-# The only fix every source agrees on: once Bluetooth has been up this
-# boot, return to Nickel with a clean reboot. Nickel is not running during
-# that reboot, so the failsafe is never armed.
-#
-# The marker lives in /tmp (tmpfs, cleared every boot). It is set here when
-# Nickel's Bluetooth is running at launch, and by gideon itself whenever it
-# powers Bluetooth on (gideon-device bluetooth::power_on).
-BT_USED_MARKER=/tmp/gideon-bt-used
-
-bt_stack_running() {
-    pidof btservice >/dev/null 2>&1 || pidof mtkbtd >/dev/null 2>&1
-}
-
-bt_stack_used_this_boot() {
-    [ -e "$BT_USED_MARKER" ] || bt_stack_running
+# kobo.koplugin and koreader#12739 also report the same panic from Wi-Fi
+# state alone, and no reliable "Bluetooth was used" probe is documented
+# (OGKevin: `pidof btservice` misses cases). So on MTK hardware gideon
+# always returns to Nickel with a clean reboot. Nickel is not running
+# during that reboot, so NickelMenu's failsafe is never armed. Other
+# platforms keep the fast in-place restart.
+is_mtk_platform() {
+    case "${PLATFORM:-}" in mt*) return 0 ;; esac
+    # The MTK WMT Wi-Fi control node (KOReader's nickel.sh powers MTK Wi-Fi
+    # through it); present only on MTK Kobos.
+    [ -e /dev/wmtWifi ]
 }
 
 i=0
@@ -167,10 +163,6 @@ done
 # Stop nickel and its watchdog/helper daemons so the screen is ours, and
 # wait for nickel to actually exit (up to ~4s) instead of guessing — both
 # processes fighting over the framebuffer stomps gideon's first paint.
-# Remember, for this boot, that the MTK Bluetooth stack is up (Nickel's
-# Bluetooth was on when gideon launched). See bt_stack_used_this_boot.
-bt_stack_running && : >"$BT_USED_MARKER" 2>/dev/null
-
 killall -TERM nickel hindenburg sickel fickel 2>/dev/null
 i=0
 while pkill -0 nickel 2>/dev/null; do
@@ -210,11 +202,11 @@ fi
 sync
 nm_failsafe_heal
 
-# Bluetooth was up this boot: restarting Nickel in place would panic the
-# kernel inside NickelMenu's failsafe window (see the Bluetooth section
-# above). Reboot instead; Nickel comes up from a clean boot.
-if bt_stack_used_this_boot; then
-    echo "gideon-launch: Bluetooth used this boot; rebooting instead of restarting Nickel" \
+# MTK: restarting Nickel in place can panic the kernel inside NickelMenu's
+# failsafe window (see the MTK section above). Reboot instead; Nickel comes
+# up from a clean boot.
+if is_mtk_platform; then
+    echo "gideon-launch: MTK device; rebooting instead of restarting Nickel" \
         >>/mnt/onboard/.adds/gideon/browse.log 2>/dev/null
     sync
     sleep 1
