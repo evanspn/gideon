@@ -129,6 +129,34 @@ nm_failsafe_heal() {
     fi
 }
 
+# --- Bluetooth: exit by reboot, never by restarting Nickel in place -------
+# On MTK Kobos (Libra Colour, Clara BW/Colour) the kernel panics when Nickel
+# is restarted in place after the Bluetooth stack has been up since boot:
+# Nickel re-inserts the WMT modules, which are not idempotent, and wmt_drv
+# hits a NULL pointer in _osal_fifo_deinit (koreader/koreader#12739, Oops
+# captured on monza). The panic lands ~1.7 s into Nickel's start, inside
+# NickelHook's failsafe window, so libnm.so stays parked as
+# libnm.so.failsafe and NickelMenu is gone after the reboot
+# (pgaskin/NickelMenu#220, OGKevin/kobo.koplugin#213). Powering Bluetooth
+# off over D-Bus or killing btservice/mtkbtd first does NOT prevent it
+# (kobo.koplugin docs/dev/investigations/bluetooth/mtk/05-known-issues.md).
+# The only fix every source agrees on: once Bluetooth has been up this
+# boot, return to Nickel with a clean reboot. Nickel is not running during
+# that reboot, so the failsafe is never armed.
+#
+# The marker lives in /tmp (tmpfs, cleared every boot). It is set here when
+# Nickel's Bluetooth is running at launch, and by gideon itself whenever it
+# powers Bluetooth on (gideon-device bluetooth::power_on).
+BT_USED_MARKER=/tmp/gideon-bt-used
+
+bt_stack_running() {
+    pidof btservice >/dev/null 2>&1 || pidof mtkbtd >/dev/null 2>&1
+}
+
+bt_stack_used_this_boot() {
+    [ -e "$BT_USED_MARKER" ] || bt_stack_running
+}
+
 i=0
 while nm_failsafe_armed; do
     i=$((i + 1))
@@ -139,6 +167,10 @@ done
 # Stop nickel and its watchdog/helper daemons so the screen is ours, and
 # wait for nickel to actually exit (up to ~4s) instead of guessing — both
 # processes fighting over the framebuffer stomps gideon's first paint.
+# Remember, for this boot, that the MTK Bluetooth stack is up (Nickel's
+# Bluetooth was on when gideon launched). See bt_stack_used_this_boot.
+bt_stack_running && : >"$BT_USED_MARKER" 2>/dev/null
+
 killall -TERM nickel hindenburg sickel fickel 2>/dev/null
 i=0
 while pkill -0 nickel 2>/dev/null; do
@@ -167,21 +199,29 @@ if [ -n "$NICKEL_ROTATE" ] && [ "$(cat "$FB_ROTATE" 2>/dev/null)" != "$NICKEL_RO
     echo "$NICKEL_ROTATE" >"$FB_ROTATE" 2>/dev/null
 fi
 
-# Bluetooth is deliberately NOT touched here. The rfkill soft-block that
-# briefly lived at this spot (PR #121, for the exit-with-BT-connected
-# reboot in koreader/koreader#12739 / issue #120) ran on EVERY exit and
-# made things worse in the field — constant crashes on exit, reported on
-# the Libra Colour 2 — so radio manipulation is off the table. The
-# platform reboot risk when a BT device is connected at exit is upstream
-# (it reproduces in KOReader too, without any rfkill writes); NickelMenu
-# survival is instead protected by the failsafe guard/heal/babysit in
-# this script, which are plain file checks and renames.
+# The Bluetooth radio is deliberately NOT touched here: the rfkill
+# soft-block that briefly lived at this spot (PR #121) crashed the Kobo on
+# every exit and was reverted (PR #122). The exit-with-Bluetooth kernel
+# panic is avoided below by rebooting instead of restarting Nickel.
 
 # Recover the stock UI in place; flush writes first. If the failsafe
 # tripped anyway (a race, or an older gideon killed nickel inside the
 # window), put NickelMenu's library back before nickel comes up.
 sync
 nm_failsafe_heal
+
+# Bluetooth was up this boot: restarting Nickel in place would panic the
+# kernel inside NickelMenu's failsafe window (see the Bluetooth section
+# above). Reboot instead; Nickel comes up from a clean boot.
+if bt_stack_used_this_boot; then
+    echo "gideon-launch: Bluetooth used this boot; rebooting instead of restarting Nickel" \
+        >>/mnt/onboard/.adds/gideon/browse.log 2>/dev/null
+    sync
+    sleep 1
+    reboot
+    exit 0
+fi
+
 restart_nickel
 
 # Fallback: if nickel didn't appear within ~10s, reboot — that reliably

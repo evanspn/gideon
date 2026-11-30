@@ -23,9 +23,16 @@ How it works:
 
 Hard rule: never add radio manipulation (especially not on the exit path in
 `installer/gideon-launch.sh`). PR #121 tried an rfkill soft-block on exit and it
-crashed the Kobo on every exit in the field; reverted in PR #122. The
-exit-with-BT-connected reboot is an upstream platform issue
-(koreader/koreader#12739) and is accepted, not worked around.
+crashed the Kobo on every exit in the field; reverted in PR #122.
+
+Exit after Bluetooth: on MTK, restarting Nickel in place once the BT stack
+has been up this boot panics the kernel (wmt_drv, koreader/koreader#12739)
+inside NickelMenu's failsafe window, which strands `libnm.so.failsafe` and
+removes NickelMenu. So the launcher returns to Nickel by a clean reboot
+whenever `/tmp/gideon-bt-used` exists or btservice/mtkbtd is running
+(`bluetooth::power_on` writes the marker). Don't "optimize" that back to an
+in-place restart, and don't replace it with a D-Bus power-off before the
+restart: kobo.koplugin tested that and the kernel still panics.
 
 # Front-end work: demo first
 
