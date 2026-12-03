@@ -284,7 +284,7 @@ fn wasm_source_end_to_end() {
 
 /// The whole "find me a book" path against the real catalogues: one search
 /// over Project Gutenberg, Open Library and the Internet Archive, the top
-/// result opened and downloaded into a Books folder, the shelf scan finding
+/// matching result that downloads saved into a Books folder, the shelf scan finding
 /// it, and the reader's loader opening it.
 #[test]
 #[ignore = "network: searches the live book catalogues and downloads a public-domain EPUB"]
@@ -302,21 +302,47 @@ fn book_search_end_to_end_finds_downloads_and_opens() {
         top.title
     );
 
-    let opds::Opened::Book(epub) =
-        catalog::open_entry(&fetcher, top).expect("opening the top result")
-    else {
-        panic!("the top result should be a book");
-    };
+    // The best match leads, but any one catalogue can refuse a download on
+    // a given day: Project Gutenberg answers its EPUB downloads with 503
+    // from GitHub's runners while its search still works. So take the first
+    // matching result whose EPUB actually downloads — the pipeline under test
+    // is the same whichever catalogue serves it.
     let dir = tempfile::tempdir().unwrap();
     let books = dir.path().join("Books");
-    let (path, existed) = opds::download_epub(
-        &fetcher,
-        &epub.url,
-        &books,
-        top.detail.as_deref(),
-        &top.title,
-    )
-    .expect("downloading the EPUB");
+    let mut refused = Vec::new();
+    let (entry, epub, path, existed) = feed
+        .entries
+        .iter()
+        .filter(|e| e.title.to_lowercase().contains("time machine"))
+        .take(5)
+        .find_map(|entry| {
+            let epub = match catalog::open_entry(&fetcher, entry) {
+                Ok(opds::Opened::Book(epub)) => epub,
+                Ok(opds::Opened::Feed(_)) => {
+                    refused.push(format!("{}: opened a feed, not a book", entry.title));
+                    return None;
+                }
+                Err(e) => {
+                    refused.push(format!("{}: opening: {e:?}", entry.title));
+                    return None;
+                }
+            };
+            match opds::download_epub(
+                &fetcher,
+                &epub.url,
+                &books,
+                entry.detail.as_deref(),
+                &entry.title,
+            ) {
+                Ok((path, existed)) => Some((entry, epub, path, existed)),
+                Err(e) => {
+                    eprintln!("download refused, trying the next result: {e:?}");
+                    refused.push(format!("{}: downloading: {e:?}", entry.title));
+                    None
+                }
+            }
+        })
+        .unwrap_or_else(|| panic!("no matching result downloaded: {refused:#?}"));
     assert!(!existed);
     assert!(path.starts_with(&books) && path.extension().is_some_and(|e| e == "epub"));
 
@@ -342,8 +368,8 @@ fn book_search_end_to_end_finds_downloads_and_opens() {
         &fetcher,
         &epub.url,
         &books,
-        top.detail.as_deref(),
-        &top.title,
+        entry.detail.as_deref(),
+        &entry.title,
     )
     .unwrap();
     assert!(existed);
