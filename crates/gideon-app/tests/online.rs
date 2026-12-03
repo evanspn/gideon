@@ -355,13 +355,20 @@ fn book_search_end_to_end_finds_downloads_and_opens() {
         shelf[0].title
     );
     let text = gideon_core::epub::load(&path).expect("the reader opens it");
+    // Catalogues split a book differently (Gutenberg by chapter, an Archive
+    // scan's EPUB in a couple of big files), so count the text, not the
+    // chapters: The Time Machine runs to roughly 180,000 characters.
+    let chars: usize = text
+        .chapters
+        .iter()
+        .flat_map(|c| &c.blocks)
+        .map(|b| b.text().chars().count())
+        .sum();
     assert!(
-        text.chapters.len() >= 5,
-        "a real novel: {} chapters",
+        chars > 100_000,
+        "a real novel: {chars} characters in {} chapters",
         text.chapters.len()
     );
-    let paragraphs: usize = text.chapters.iter().map(|c| c.blocks.len()).sum();
-    assert!(paragraphs > 200, "{paragraphs} paragraphs");
 
     // Asking again fetches nothing.
     let (_, existed) = opds::download_epub(
