@@ -139,6 +139,11 @@ fi
 GIDEON_DATA_DIR=/mnt/onboard/.adds/gideon/data
 export GIDEON_DATA_DIR
 
+# gideon leaves this marker when an in-app update replaces this script: it
+# tells gideon that the launcher waiting for it is an OLDER copy. This copy
+# is current, so clear it (see LAUNCHER_STALE_MARKER in manga.rs).
+rm -f /mnt/onboard/.adds/gideon/bin/.launcher-stale
+
 # Flush pending writes before we take over (KOReader does the same).
 sync
 

@@ -823,7 +823,73 @@ fn cmd_browse(library: PathBuf, screenshot: Option<PathBuf>, screen: &str) -> Re
         }
         Ok(ui::Exit::Close) => {}
     }
+    // Back to the launcher — unless that launcher is an older copy whose
+    // exit path would restart Nickel in place on MTK (see below).
+    if let Some(bin_dir) = restart_exe.as_deref().and_then(std::path::Path::parent) {
+        stale_launcher_exit(bin_dir);
+    }
     result.map(|_| ())
+}
+
+/// The session was started by a launcher that an in-app update has since
+/// replaced on disk (`manga::LAUNCHER_STALE_MARKER` is present). The shell
+/// waiting for us still runs the OLD script, and before v1.0.37 that
+/// script's exit path restarts Nickel in place — which on MTK Kobos panics
+/// the kernel inside NickelMenu's failsafe window and removes NickelMenu
+/// (koreader/koreader#12739; see `is_mtk_platform` in gideon-launch.sh).
+/// So on MTK, do what the current launcher does instead: put a parked
+/// NickelMenu library back, then reboot. The old launcher is stopped first
+/// so it cannot start Nickel while the reboot is under way. Elsewhere, or
+/// without the marker, this returns and the launcher takes over as usual.
+#[cfg(feature = "kobo")]
+fn stale_launcher_exit(bin_dir: &std::path::Path) {
+    let marker = bin_dir.join(manga::LAUNCHER_STALE_MARKER);
+    if !should_reboot_past_stale_launcher(
+        marker.exists(),
+        std::env::var("PLATFORM").ok().as_deref(),
+        std::path::Path::new("/dev/wmtWifi").exists(),
+    ) {
+        return;
+    }
+    eprintln!(
+        "gideon: launcher was replaced this session (MTK); rebooting instead of returning to it"
+    );
+    let _ = std::fs::remove_file(&marker);
+    let lib = std::path::Path::new("/usr/local/Kobo/imageformats/libnm.so");
+    let parked = lib.with_extension("so.failsafe");
+    if parked.exists() && !lib.exists() {
+        let _ = std::fs::rename(&parked, lib);
+    }
+    // Freeze the old launcher (our parent) so its in-place Nickel restart
+    // can never run; the reboot's final SIGKILL still ends it.
+    let _ = std::process::Command::new("kill")
+        .args(["-STOP", &std::os::unix::process::parent_id().to_string()])
+        .status();
+    let _ = std::process::Command::new("sync").status();
+    if std::process::Command::new("reboot").status().is_ok() {
+        // Wait for init to take the system down; returning would only hand
+        // control back to the (stopped) launcher.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    // reboot itself failed: let the old launcher carry on rather than
+    // leave the screen dead.
+    let _ = std::process::Command::new("kill")
+        .args(["-CONT", &std::os::unix::process::parent_id().to_string()])
+        .status();
+}
+
+/// Whether gideon must reboot the device itself at exit: only when the
+/// launcher waiting for it is stale AND the device is an MTK Kobo (the
+/// same test as `is_mtk_platform` in gideon-launch.sh).
+#[cfg_attr(not(feature = "kobo"), allow(dead_code))]
+fn should_reboot_past_stale_launcher(
+    marker: bool,
+    platform: Option<&str>,
+    wmt_wifi_node: bool,
+) -> bool {
+    marker && (platform.is_some_and(|p| p.starts_with("mt")) || wmt_wifi_node)
 }
 
 /// Frontlight wrapper that writes every change through to settings.json,
@@ -1019,6 +1085,30 @@ fn run_reader<D: gideon_device::Display>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_launcher_reboots_only_on_mtk_with_the_marker() {
+        // Libra Colour / Clara BW-Colour report mt8113t-ntx.
+        assert!(should_reboot_past_stale_launcher(
+            true,
+            Some("mt8113t-ntx"),
+            false
+        ));
+        assert!(should_reboot_past_stale_launcher(true, None, true));
+        // Current launcher (no marker): it handles the exit itself.
+        assert!(!should_reboot_past_stale_launcher(
+            false,
+            Some("mt8113t-ntx"),
+            true
+        ));
+        // Non-MTK Kobos keep the in-place restart even with an old launcher.
+        assert!(!should_reboot_past_stale_launcher(
+            true,
+            Some("mx6sll-ntx"),
+            false
+        ));
+        assert!(!should_reboot_past_stale_launcher(true, None, false));
+    }
 
     #[test]
     fn sanitize_exe_path_strips_the_deleted_marker() {
