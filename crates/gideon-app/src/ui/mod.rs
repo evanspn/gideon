@@ -48,61 +48,22 @@ fn book_cards(books: &[gideon_core::Book], places: &gideon_core::BookPlaces) -> 
             None => (None, 0),
         }
     };
-    let mut cards: Vec<BookCard> = Vec::new();
-    // Series name → index into `cards`, plus each volume's number for order.
-    let mut series_at: std::collections::BTreeMap<String, (usize, Vec<u32>)> =
-        std::collections::BTreeMap::new();
-    for book in books {
-        let (progress, read_at) = progress_of(book);
-        match gideon_core::books::series_of(&book.title) {
-            Some((series, n)) => {
-                let key = format!(
-                    "{}\u{0}{}",
-                    series.to_lowercase(),
-                    book.author.as_deref().unwrap_or("").to_lowercase()
-                );
-                match series_at.get_mut(&key) {
-                    Some((i, numbers)) => {
-                        let card = &mut cards[*i];
-                        let at = numbers.partition_point(|&m| m <= n);
-                        numbers.insert(at, n);
-                        card.books.insert(at, book.clone());
-                        if read_at >= card.last_read && read_at > 0 {
-                            card.last_read = read_at;
-                            card.progress = progress;
-                        }
-                    }
-                    None => {
-                        series_at.insert(key, (cards.len(), vec![n]));
-                        cards.push(BookCard {
-                            title: series,
-                            author: book.author.clone(),
-                            books: vec![book.clone()],
-                            progress,
-                            last_read: read_at,
-                        });
-                    }
-                }
-            }
-            None => cards.push(BookCard {
+    // One card per book, always. Volumes of a series used to share a
+    // card, and a newly arrived volume then hid behind the first one's
+    // cover: a book that has landed must be visible as itself.
+    let mut cards: Vec<BookCard> = books
+        .iter()
+        .map(|book| {
+            let (progress, last_read) = progress_of(book);
+            BookCard {
                 title: book.title.clone(),
                 author: book.author.clone(),
                 books: vec![book.clone()],
                 progress,
-                last_read: read_at,
-            }),
-        }
-    }
-    for (series, (i, numbers)) in &series_at {
-        let _ = series;
-        let card = &mut cards[*i];
-        if card.books.len() == 1 {
-            // A lone volume is just a book.
-            card.title = card.books[0].title.clone();
-        } else if let (Some(lo), Some(hi)) = (numbers.first(), numbers.last()) {
-            card.title = format!("{}, Vol. {lo}–{hi}", card.title);
-        }
-    }
+                last_read,
+            }
+        })
+        .collect();
     // Recently read first; then the shelf's own (title) order, which the
     // stable sort keeps.
     cards.sort_by_key(|c| std::cmp::Reverse(c.last_read));

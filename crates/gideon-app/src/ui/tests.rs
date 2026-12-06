@@ -11222,23 +11222,22 @@ mod library_tabs {
     }
 
     #[test]
-    fn volumes_of_a_series_share_one_card_that_opens_the_volume_list() {
+    fn every_volume_of_a_series_is_its_own_card() {
+        // A volume sent from the phone must show up as itself, never tucked
+        // behind another volume's card and cover.
         let dir = tempfile::tempdir().unwrap();
         let lib = dir.path().join("Manga");
         make_cbz(&lib.join("Series/vol1.cbz"), 2);
         let books = lib.join("Books");
-        for (n, file) in [(1, "x-1"), (3, "x-3"), (2, "x-2")] {
+        for n in [5, 6] {
             make_epub(
-                &books.join(format!("Natsu Hyuuga/{file}.epub")),
-                &format!("The Apothecary Diaries, Vol. {n}"),
-                "Natsu Hyuuga",
+                &books.join(format!(
+                    "Unknown author/The Apothecary Diaries_ Volume {n}.epub"
+                )),
+                &format!("The Apothecary Diaries: Volume {n}"),
+                "",
             );
         }
-        make_epub(
-            &books.join("Kurt Vonnegut/sh5.epub"),
-            "Slaughterhouse-Five",
-            "Kurt Vonnegut",
-        );
         let mut ui = app(
             &lib,
             FakeGateway::default(),
@@ -11252,37 +11251,18 @@ mod library_tabs {
         let titles: Vec<&str> = cards.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(
             titles,
-            ["Slaughterhouse-Five", "The Apothecary Diaries, Vol. 1–3"]
-        );
-        assert_eq!(cards[1].books.len(), 3);
-
-        // The series row opens its volumes, in number order, as a list.
-        tap(&mut ui, tap_row(1));
-        let Screen::BookSeries {
-            title,
-            books: volumes,
-            ..
-        } = ui.screen()
-        else {
-            panic!("expected the volume list, got {:?}", ui.screen());
-        };
-        assert_eq!(title, "The Apothecary Diaries, Vol. 1–3");
-        let vols: Vec<&str> = volumes.iter().map(|b| b.title.as_str()).collect();
-        assert_eq!(
-            vols,
             [
-                "The Apothecary Diaries, Vol. 1",
-                "The Apothecary Diaries, Vol. 2",
-                "The Apothecary Diaries, Vol. 3",
+                "The Apothecary Diaries: Volume 5",
+                "The Apothecary Diaries: Volume 6"
             ]
         );
-        assert_eq!(ui.display().flushes.last(), Some(&RefreshMode::Full));
-        // A volume raises the same sheet a lone book does.
+        assert!(cards.iter().all(|c| c.books.len() == 1));
+        // The second row is Volume 6 itself: its sheet, not a volume list.
         tap(&mut ui, tap_row(1));
         let Some(Sheet::BookFile { book }) = &ui.sheet else {
             panic!("expected the book sheet, got {:?}", ui.sheet);
         };
-        assert_eq!(book.title, "The Apothecary Diaries, Vol. 2");
+        assert_eq!(book.title, "The Apothecary Diaries: Volume 6");
         assert_eq!(ui.display().flushes.last(), Some(&RefreshMode::Partial));
     }
 
