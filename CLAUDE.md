@@ -72,3 +72,30 @@ shipped a comment claiming "this does not flash" that was false.
 REAGL waveforms are paired with `UPDATE_MODE_FULL` on purpose. That flag is
 about the update region, not the flash. "Fixing" that pairing breaks partial
 refresh everywhere.
+
+## Emulator (smoke tests without a device)
+
+gideon runs in [kobo-emulator](https://github.com/evanspn/kobo-emulator). It uses the
+Libra Colour's real firmware userland in Docker, with QEMU faking the framebuffer and
+touch panel. One-time setup needs Docker, `gh`, and the user's own copy of firmware
+4.46.23852:
+
+```sh
+git clone https://github.com/evanspn/kobo-emulator ../kobo-emulator   # or set KOBO_EMULATOR
+../kobo-emulator/setup.sh path/to/kobo-update-4.46.23852.zip
+../kobo-emulator/herdr/install.sh        # optional: live screen in a Herdr panel
+```
+
+Then:
+
+```sh
+scripts/emulator.sh start [vX.Y.Z | path/to/armv7 gideon]
+scripts/emulator.sh tap X Y              # portrait pixels; prints "frame N" or "no new frame"
+scripts/emulator.sh shot out.png
+scripts/emulator.sh stop
+```
+
+The procedure for a smoke test is in the `gideon-emulator` skill. The emulator does not
+model the MTK kernel, radios, suspend or e-ink waveforms. A pass there is not evidence
+for Bluetooth, exit, sleep or refresh behaviour. Never commit firmware or anything
+extracted from it.
