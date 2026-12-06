@@ -1049,6 +1049,12 @@ fn xml_escape(raw: &str) -> String {
 const EMBEDDED_LAUNCH_SH: &str = include_str!("../../../installer/gideon-launch.sh");
 const EMBEDDED_NICKELMENU: &str = include_str!("../../../installer/nickelmenu-gideon");
 
+/// Left next to the binary when [`ensure_device_files`] replaces the
+/// launcher script; `gideon-launch.sh` deletes it at every launch. Present
+/// at exit = this session was started by an older launcher, whose exit path
+/// is still the one that will run (see `main.rs`, `stale_launcher_exit`).
+pub const LAUNCHER_STALE_MARKER: &str = ".launcher-stale";
+
 /// Ensure the launcher script and NickelMenu entries next to `bin_dir`
 /// match the versions this binary shipped with. Quietly does nothing when
 /// the layout doesn't look like a device install (e.g. desktop builds).
@@ -1063,6 +1069,11 @@ pub fn ensure_device_files(bin_dir: &Path) -> Result<Vec<&'static str>> {
 
     let launch = bin_dir.join("gideon-launch.sh");
     if std::fs::read_to_string(&launch).ok().as_deref() != Some(EMBEDDED_LAUNCH_SH) {
+        // Marker first: if the script is replaced, the shell that launched
+        // this session is still running the OLD one (it reads its open
+        // file, not the new one) and will run the old exit path when we
+        // close. The new script deletes the marker on every launch.
+        std::fs::write(bin_dir.join(LAUNCHER_STALE_MARKER), b"")?;
         write_executable(&launch, EMBEDDED_LAUNCH_SH)?;
         updated.push("gideon-launch.sh");
     }
@@ -1585,8 +1596,13 @@ mod device_files_tests {
             EMBEDDED_NICKELMENU
         );
 
-        // Up to date: second run is a no-op.
+        // Replacing the script marks the running launcher as stale.
+        assert!(bin.join(LAUNCHER_STALE_MARKER).exists());
+
+        // Up to date: second run is a no-op and leaves no new marker.
+        std::fs::remove_file(bin.join(LAUNCHER_STALE_MARKER)).unwrap();
         assert!(ensure_device_files(&bin).unwrap().is_empty());
+        assert!(!bin.join(LAUNCHER_STALE_MARKER).exists());
 
         // Stale menu gets healed.
         std::fs::write(dir.path().join(".adds/nm/gideon"), "old entry").unwrap();
@@ -1608,5 +1624,18 @@ mod device_files_tests {
     fn embedded_menu_launches_browse_ui() {
         assert!(EMBEDDED_NICKELMENU.contains("gideon-launch.sh"));
         assert!(EMBEDDED_LAUNCH_SH.contains("browse"));
+    }
+
+    #[test]
+    fn launcher_clears_the_stale_marker_before_starting_gideon() {
+        let clear = EMBEDDED_LAUNCH_SH
+            .find(&format!(
+                "rm -f /mnt/onboard/.adds/gideon/bin/{LAUNCHER_STALE_MARKER}"
+            ))
+            .expect("the launcher must delete the stale-launcher marker");
+        let run = EMBEDDED_LAUNCH_SH
+            .find("/mnt/onboard/.adds/gideon/bin/gideon browse")
+            .unwrap();
+        assert!(clear < run, "marker must be cleared before gideon runs");
     }
 }
