@@ -377,27 +377,31 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     ) -> Painted {
         let l = &self.layout;
         let mut p = Painted {
-            ink: compose_keyboard(l, title, query, "Search", self.keyboard_shift),
+            ink: self.compose_text_entry(l, title, query, "Search", self.keyboard_shift),
             fills: Vec::new(),
         };
         if !gideon_sources::archive::is_archive_search(search) {
             return p;
         }
+        let desk = self.desk.is_some();
         let t = self.theme();
         let small = l.text_px * 0.75;
         // The field is a box, so it reads as the thing being typed into.
         let inset = (l.row_h / 10).max(2);
-        outline(
-            &mut p.ink,
-            (
-                l.pad / 2,
-                l.row_top(0) + inset,
-                l.width.saturating_sub(l.pad),
-                l.row_h.saturating_sub(2 * inset),
-            ),
-            2,
-            0x00,
-        );
+        // (The desktop's field is a box of its own.)
+        if !desk {
+            outline(
+                &mut p.ink,
+                (
+                    l.pad / 2,
+                    l.row_top(0) + inset,
+                    l.width.saturating_sub(l.pad),
+                    l.row_h.saturating_sub(2 * inset),
+                ),
+                2,
+                0x00,
+            );
+        }
         let extras = self.search_extras(recent);
         draw_text(
             &mut p.ink,
@@ -435,8 +439,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 );
             }
         }
-        // The Search key: the one key in the accent.
-        if let Some((_, x, y, w, h)) = l.keyboard_keys().into_iter().find(|k| k.0 == Key::Search) {
+        // The Search key: the one key in the accent (the desktop has no
+        // keyboard to draw it on).
+        let search_key = l.keyboard_keys().into_iter().find(|k| k.0 == Key::Search);
+        if let Some((_, x, y, w, h)) = search_key.filter(|_| !desk) {
             let inset = 2;
             let r = (
                 x + inset,

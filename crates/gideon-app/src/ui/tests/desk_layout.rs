@@ -6,10 +6,10 @@ use crate::ui::desk;
 use crate::ui::desk::{Dest, Geom, Items, MenuAction, SidebarMode, View};
 use gideon_device::{DeskKey, Mods};
 
-const NOW: u64 = 1_773_489_600;
+pub(super) const NOW: u64 = 1_773_489_600;
 
 /// Four series (two read part-way), and a book.
-fn library(root: &Path) -> PathBuf {
+pub(super) fn library(root: &Path) -> PathBuf {
     let lib = root.join("Manga");
     make_cbz(&lib.join("Alpha/ch1.cbz"), 4);
     make_cbz(&lib.join("Alpha/ch2.cbz"), 4);
@@ -32,9 +32,9 @@ fn library(root: &Path) -> PathBuf {
     lib
 }
 
-type DeskApp = UiApp<MemoryDisplay, FakeInput, FakeGateway>;
+pub(super) type DeskApp = UiApp<MemoryDisplay, FakeInput, FakeGateway>;
 
-fn desk_app(root: &Path, (w, h): (u32, u32), start: StartScreen) -> DeskApp {
+pub(super) fn desk_app(root: &Path, (w, h): (u32, u32), start: StartScreen) -> DeskApp {
     let lib = library(root);
     let mut app = UiApp::new(
         MemoryDisplay::new(w, h),
@@ -53,7 +53,7 @@ fn desk_app(root: &Path, (w, h): (u32, u32), start: StartScreen) -> DeskApp {
     app
 }
 
-fn key(app: &mut DeskApp, key: DeskKey, mods: Mods) {
+pub(super) fn key(app: &mut DeskApp, key: DeskKey, mods: Mods) {
     match app.desk_event(UiEvent::Key { key, mods }) {
         desk::Routed::Done(r) => {
             assert!(matches!(r.unwrap(), Flow::Continue), "a key never quits");
@@ -62,7 +62,7 @@ fn key(app: &mut DeskApp, key: DeskKey, mods: Mods) {
     }
 }
 
-fn done(app: &mut DeskApp, event: UiEvent) {
+pub(super) fn done(app: &mut DeskApp, event: UiEvent) {
     match app.desk_event(event) {
         desk::Routed::Done(r) => {
             r.unwrap();

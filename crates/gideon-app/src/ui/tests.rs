@@ -16,6 +16,7 @@ use super::*;
 mod desk_dark;
 mod desk_layout;
 mod desk_phase2;
+mod desk_text;
 mod kobo_frames;
 
 // --- fixtures ---

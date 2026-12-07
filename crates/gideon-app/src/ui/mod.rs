@@ -2198,7 +2198,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     | UiEvent::ContextClick { .. }
                     | UiEvent::Scroll { .. }
                     | UiEvent::Key { .. }
-                    | UiEvent::Appearance { .. },
+                    | UiEvent::Appearance { .. }
+                    | UiEvent::Text { .. },
                 ) => {}
             }
             if !in_motion {
@@ -7271,7 +7272,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     // (KOReader's panel zoom); holding again leaves zoom. While
                     // zoomed, taps step frames and a centre tap also exits.
                     // The manga reader acts on the LongPress at lift, as before.
-                    Ok(UiEvent::Hold { .. }) => {}
+                    Ok(UiEvent::Hold { .. } | UiEvent::Text { .. }) => {}
                     // Esc on the desktop keyboard leaves the manga, as the
                     // middle tap zone does.
                     Ok(UiEvent::Key {
@@ -8908,9 +8909,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 compose_list(l, &format!("Remove \"{}\"?", source.name), &rows, 0, 1)
             }
             Screen::NewProfile { name } => {
-                compose_keyboard(l, "New profile", name, "Create", self.keyboard_shift)
+                self.compose_text_entry(l, "New profile", name, "Create", self.keyboard_shift)
             }
-            Screen::ConvertDefault { name } => compose_keyboard(
+            Screen::ConvertDefault { name } => self.compose_text_entry(
                 l,
                 "Name the default profile",
                 name,
@@ -8949,9 +8950,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 compose_list(l, "Sync account", &rows, 0, 1)
             }
             Screen::AccountEmail { email } => {
-                compose_keyboard(l, "Your email", email, "Next", self.keyboard_shift)
+                self.compose_text_entry(l, "Your email", email, "Next", self.keyboard_shift)
             }
-            Screen::AccountPassword { email, password } => compose_keyboard(
+            Screen::AccountPassword { email, password } => self.compose_text_entry(
                 l,
                 &format!("Password for {email}"),
                 password,
@@ -9005,7 +9006,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 // on; tapping it turns Wi-Fi off.
                 compose_wifi_list(l, title, &nets, true)
             }
-            Screen::WifiPassword { ssid, password } => compose_keyboard(
+            Screen::WifiPassword { ssid, password } => self.compose_text_entry(
                 l,
                 &format!("Password — {ssid}"),
                 password,
@@ -9062,7 +9063,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 compose_list(l, "Highlights", &rows, *page, l.page_count(entries.len()))
             }
             Screen::HighlightNote { note, .. } => {
-                compose_keyboard(l, "Note", note, "Save", self.keyboard_shift)
+                self.compose_text_entry(l, "Note", note, "Save", self.keyboard_shift)
             }
             Screen::Words {
                 entries,
@@ -9087,7 +9088,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             }
             Screen::Search { source, query } => {
                 let scope = source.as_ref().map_or("all sources", |s| s.name.as_str());
-                compose_search(l, scope, query, self.keyboard_shift)
+                self.compose_text_entry(
+                    l,
+                    &format!("Search {scope}"),
+                    query,
+                    "Search",
+                    self.keyboard_shift,
+                )
             }
             Screen::RecentSearches { recents } => {
                 let mut rows: Vec<(String, bool)> = vec![("New search…".to_string(), true)];
@@ -11607,11 +11614,6 @@ fn apply_key_edit(buffer: &str, key: Key, shift: bool) -> Option<String> {
         // and repaints). Search runs the action. Neither edits the buffer.
         Key::Shift | Key::Search => None,
     }
-}
-
-/// The search screen: chrome + the query line + the on-screen keyboard.
-fn compose_search(l: &UiLayout, source_name: &str, query: &str, shift: bool) -> GrayPage {
-    compose_keyboard(l, &format!("Search {source_name}"), query, "Search", shift)
 }
 
 /// A keyboard screen: chrome + the edited line + the on-screen keyboard,
