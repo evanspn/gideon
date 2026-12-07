@@ -126,7 +126,7 @@ test.beforeEach(async ({ page }) => {
 
 test("shows the sign-in form on first load", async ({ page }) => {
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Your reading, everywhere" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
   await expect(page.locator("input[type=email]")).toBeVisible();
   await expect(page.locator("input[type=password]")).toBeVisible();
   await expect(page.getByTestId("signin")).toBeVisible();
@@ -155,6 +155,8 @@ test("sign out returns to the sign-in screen", async ({ page }) => {
   await mockProgress(page, []);
   await page.goto("/");
   await fillAndSubmit(page);
+  // On a phone, Sign out lives in the account sheet behind the avatar.
+  await page.getByTestId("account").click();
   await expect(page.getByTestId("signout")).toBeVisible();
   await page.getByTestId("signout").click();
   await expect(page.getByTestId("signin")).toBeVisible();
@@ -180,7 +182,8 @@ test("signing in lands on Today, with the month calendar", async ({ page }) => {
   await expect(page.getByTestId("today-head")).toBeVisible();
   await expect(page.getByTestId("today-continue")).toBeVisible();
   await expect(page.getByTestId("calendar")).toBeVisible();
-  await expect(page.getByText("reader@example.com")).toBeVisible();
+  await page.getByTestId("account").click();
+  await expect(page.getByTestId("account-sheet")).toContainText("reader@example.com");
 });
 
 // --- stats -----------------------------------------------------------------
@@ -239,16 +242,20 @@ test("recently read lists books (not chapters) newest-first and opens the reader
   await expect(page.getByTestId("reader-img")).toBeVisible();
 });
 
-test("defaults to dark mode and the toggle switches theme", async ({ page }) => {
+test("appearance defaults to System and the account sheet switches it", async ({ page }) => {
   await mockAuthOk(page);
   await mockProgress(page, ROWS);
   await page.goto("/");
   await fillAndSubmit(page);
+  // System: no pinned theme, prefers-color-scheme decides.
+  await expect(page.locator("html")).not.toHaveAttribute("data-theme", /./);
+  await page.getByTestId("account").click();
+  await expect(page.getByTestId("theme-system")).toHaveClass(/on/);
+  await page.getByTestId("theme-dark").click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-  await page.getByTestId("theme").click();
+  await page.getByTestId("theme-light").click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
 });
-
 // --- send to Kobo ---------------------------------------------------------
 
 test("the stats view has a Send to Kobo box", async ({ page }) => {
@@ -257,7 +264,7 @@ test("the stats view has a Send to Kobo box", async ({ page }) => {
   await page.goto("/");
   await fillAndSubmit(page);
   await page.getByTestId("tab-stats").click();
-  await expect(page.getByText("Send to Kobo")).toBeVisible();
+  await expect(page.getByTestId("send-panel")).toContainText("Send to Kobo");
   await expect(page.getByTestId("send-input")).toBeVisible();
   await expect(page.getByTestId("send-btn")).toBeVisible();
 });
@@ -354,7 +361,8 @@ test("the Library tab shows the continue-reading list", async ({ page }) => {
   await page.getByTestId("tab-library").click();
   await page.getByTestId("view-list").click();
 
-  await expect(page.getByText("Continue reading")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Library" })).toBeVisible();
+  await expect(page.getByText("Manga", { exact: true })).toBeVisible();
   const items = page.getByTestId("item");
   await expect(items).toHaveCount(2);
   await expect(items.nth(0)).toContainText("One Piece");
@@ -635,7 +643,7 @@ test("the reader pushes progress and Back returns to the dashboard", async ({ pa
   await page.getByTestId("reader-next").click(); // -> page index 1
   await page.getByTestId("reader-back").click();
 
-  await expect(page.getByTestId("signout")).toBeVisible(); // back on the dashboard
+  await expect(page.getByTestId("account")).toBeVisible(); // back on the dashboard
   expect(
     pushes.some((p) => p.p_chapter_key === "Vagabond/ch1.cbz" && p.p_current_page === 1)
   ).toBeTruthy();
@@ -669,7 +677,7 @@ test("a persisted session skips the sign-in screen", async ({ page }) => {
 
 test("sign-in screen looks right", async ({ page }) => {
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Your reading, everywhere" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
   await expect(page).toHaveScreenshot("signin.png", { maxDiffPixelRatio: 0.02 });
 });
 
