@@ -288,6 +288,12 @@ pub fn spawn_sync(library_dir: &Path, gateway: Option<Box<dyn SourceGateway + Se
                         outcome.merged, outcome.pushed
                     );
                 }
+                // MyAnimeList next: push this profile's queued chapter
+                // counts, then pull the list and let it win. Same thread, so
+                // it reuses the just-refreshed session and never races the
+                // progress merge above (which it must follow: MAL has the
+                // last word on chapter counts).
+                mal_sweep(&account);
                 // Book places ride the same sweep. Best-effort: a project
                 // without migration 0007 answers 404 and the manga sync above
                 // still counts.
@@ -327,6 +333,88 @@ pub fn spawn_sync(library_dir: &Path, gateway: Option<Box<dyn SourceGateway + Se
             publish_pages_sweep(&library_dir, gateway.as_ref(), &account, now());
         }
     });
+}
+
+/// Set by "Sync now": the next MyAnimeList run ignores the failure backoff.
+static MANUAL_MAL: AtomicBool = AtomicBool::new(false);
+
+/// "Sync now": a full reconcile, MyAnimeList included even while it is
+/// backing off from a failure.
+pub fn sync_now(library_dir: &Path, gateway: Option<Box<dyn SourceGateway + Send>>) {
+    MANUAL_MAL.store(true, Ordering::Release);
+    spawn_sync(library_dir, gateway);
+}
+
+/// The gideon-sync site that holds the MyAnimeList connection
+/// (`GIDEON_SYNC_SITE` overrides it, e.g. for a preview deployment).
+fn mal_site() -> String {
+    env_or("GIDEON_SYNC_SITE", gideon_sync::mal::DEFAULT_SITE)
+}
+
+/// One MyAnimeList reconcile on the sync thread. Best-effort: a failure is
+/// recorded (with backoff) in the profile's `mal_state.json` and the queue
+/// is kept for the next trigger. Never logs tokens — errors here are status
+/// codes and transport messages only.
+fn mal_sweep(account: &Account) {
+    let manual = MANUAL_MAL.swap(false, Ordering::AcqRel);
+    let mut page_count = |path: &Path| {
+        gideon_core::CbzDocument::open(path)
+            .ok()
+            .map(|d| d.page_count())
+    };
+    match account.sync_mal(now(), &mal_site(), manual, &mut page_count) {
+        Ok(o) if o.skipped => {}
+        Ok(o) => {
+            if o.pushed + o.raised + o.lowered > 0 {
+                eprintln!(
+                    "sync: MyAnimeList — pushed {}, {} chapter(s) marked read, {} unread, {} waiting",
+                    o.pushed, o.raised, o.lowered, o.pending
+                );
+            }
+        }
+        Err(gideon_sync::mal::MalError::NotLinked) => {}
+        Err(e) => eprintln!("sync: MyAnimeList sync didn't finish ({e}); queue kept"),
+    }
+}
+
+/// Record a chapter's progress change for MyAnimeList (see
+/// [`Account::note_chapter`]): queues only when the change carried the
+/// chapter past half its pages, or explicitly un-read a chapter that
+/// counted. Local file reads only — fine on the UI thread.
+pub fn note_chapter(
+    library_dir: &Path,
+    chapter_key: &str,
+    before: Option<gideon_core::ReadingProgress>,
+    unread: bool,
+) {
+    if let Some(account) = account(library_dir) {
+        account.note_chapter(chapter_key, before, now(), unread);
+    }
+}
+
+/// The MyAnimeList line for the account screen: when the list last synced
+/// and how many series are waiting to reach it. `None` when signed out.
+pub fn mal_status_line(library_dir: &Path) -> Option<String> {
+    let account = account(library_dir)?;
+    if !account.is_signed_in() {
+        return None;
+    }
+    let state = account.mal_state();
+    let pending = account.mal_pending();
+    Some(mal_line(&state, pending, now()))
+}
+
+fn mal_line(state: &gideon_sync::mal::MalState, pending: usize, now: u64) -> String {
+    let base = match (state.linked, state.last_synced) {
+        (Some(false), _) => "MyAnimeList: connect it on the web".to_string(),
+        (_, Some(at)) => format!("MyAnimeList: last synced {}", ago(now.saturating_sub(at))),
+        (_, None) => "MyAnimeList: not synced yet".to_string(),
+    };
+    match pending {
+        0 => base,
+        1 => format!("{base} · 1 update waiting"),
+        n => format!("{base} · {n} updates waiting"),
+    }
 }
 
 /// Download, validate and place every `kind = file` send, returning the sends
@@ -577,6 +665,30 @@ mod tests {
         let c = config().expect("build default config exists");
         assert!(c.url.starts_with("https://") && c.url.ends_with(".supabase.co"));
         assert!(c.anon_key.starts_with("eyJ"), "anon key is a JWT");
+    }
+
+    #[test]
+    fn mal_line_says_when_and_what_is_waiting() {
+        use gideon_sync::mal::MalState;
+        let never = MalState::default();
+        assert_eq!(mal_line(&never, 0, 100), "MyAnimeList: not synced yet");
+        let synced = MalState {
+            last_synced: Some(1000),
+            linked: Some(true),
+            ..MalState::default()
+        };
+        assert_eq!(
+            mal_line(&synced, 2, 1000 + 300),
+            "MyAnimeList: last synced 5 min ago · 2 updates waiting"
+        );
+        let unlinked = MalState {
+            linked: Some(false),
+            ..MalState::default()
+        };
+        assert_eq!(
+            mal_line(&unlinked, 0, 5),
+            "MyAnimeList: connect it on the web"
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ use gideon_core::{BookPlace, BookPlaces, ProgressStore};
 use serde::{Deserialize, Serialize};
 
 pub mod account;
+pub mod mal;
 pub mod supabase;
 
 #[derive(Debug, thiserror::Error)]

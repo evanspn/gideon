@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 
 use std::collections::BTreeMap;
 
-use gideon_core::{BookPlaces, ProgressStore};
+use gideon_core::{BookPlaces, ProgressStore, ReadingProgress, SeriesIndex};
+
+use crate::mal::{MalError, MalQueue, MalState, SeriesChapters, SiteTransport};
 
 use crate::supabase::{
     AuthClient, RemoteCatalog, SendItem, Session, SupabaseConfig, SupabaseTransport,
@@ -113,6 +115,10 @@ impl Account {
             // new account (in either direction).
             let _ = std::fs::remove_file(self.progress_path());
             let _ = std::fs::remove_file(self.state_path());
+            // …and the previous account's MyAnimeList queue, which must
+            // never reach the new account's list.
+            let _ = std::fs::remove_file(self.dir.join(crate::mal::QUEUE_FILE));
+            let _ = std::fs::remove_file(self.dir.join(crate::mal::STATE_FILE));
         }
         self.write_owner(&session.email)?;
         self.save_session(&session)?;
@@ -152,8 +158,14 @@ impl Account {
         let mut store = ProgressStore::load(&self.progress_path()).unwrap_or_default();
         let mut state = self.load_state();
 
+        let before = store.clone_progress();
         let transport = SupabaseTransport::new(self.config.clone(), session.access_token.clone());
         let outcome = Syncer::new(transport).sync(&mut store, &mut state)?;
+        // A chapter another gideon surface (the web reader) read past the
+        // MyAnimeList threshold arrives here as a pulled page: queue it for
+        // MAL like a chapter read on this device. Only once this profile has
+        // been baselined — the first MAL sync offers everything anyway.
+        self.queue_crossings(&before, &store, now);
 
         // Persist only after a clean reconcile, so a mid-sync failure never
         // corrupts the local store or advances the cursor past unmerged rows.
@@ -306,6 +318,214 @@ impl Account {
         self.save_state(&state)
     }
 
+    // --- MyAnimeList ------------------------------------------------------
+
+    fn library_dir(&self) -> PathBuf {
+        self.dir.parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+
+    fn mal_queue_path(&self) -> PathBuf {
+        self.dir.join(crate::mal::QUEUE_FILE)
+    }
+
+    fn mal_state_path(&self) -> PathBuf {
+        self.dir.join(crate::mal::STATE_FILE)
+    }
+
+    /// This profile's MyAnimeList reconcile bookkeeping.
+    pub fn mal_state(&self) -> MalState {
+        MalState::load(&self.mal_state_path())
+    }
+
+    /// How many series have changes waiting to reach MyAnimeList.
+    pub fn mal_pending(&self) -> usize {
+        MalQueue::load(&self.mal_queue_path()).len()
+    }
+
+    /// Every library series with a MyAnimeList id, its chapter files numbered
+    /// (see [`gideon_core::chapter::chapter_numbers`]), with the series' final
+    /// chapter count when MAL knows it. Series without an id — no confident
+    /// match and no override — sync through gideon's own sync only.
+    pub fn mal_series(&self) -> Vec<(SeriesChapters, Option<u32>)> {
+        let library = self.library_dir();
+        SeriesIndex::load(&library)
+            .iter()
+            .filter_map(|(dir, r)| {
+                let mal_id = r.mal_id()?;
+                let total = r.meta.as_ref().and_then(|m| m.total_chapters);
+                Some((series_chapters(&library, dir, mal_id)?, total))
+            })
+            .collect()
+    }
+
+    /// Record a change to `chapter_key`'s progress for MyAnimeList. `before`
+    /// is the chapter's progress before the change. Queues an update only when
+    /// the change carried the chapter across [`crate::mal::MAL_READ_THRESHOLD`]
+    /// (`unread == false`), or when a chapter that counted was explicitly
+    /// marked unread (`unread == true`, which may lower MAL). A no-op for
+    /// signed-out profiles and series without a MAL id. Local and cheap (a
+    /// few small file reads); safe on the UI thread.
+    pub fn note_chapter(
+        &self,
+        chapter_key: &str,
+        before: Option<ReadingProgress>,
+        now: u64,
+        unread: bool,
+    ) {
+        if !self.is_signed_in() {
+            return;
+        }
+        let store = ProgressStore::load(&self.progress_path()).unwrap_or_default();
+        let after = store.get(chapter_key);
+        let relevant = if unread {
+            before.as_ref().is_some_and(crate::mal::counts_as_read)
+        } else {
+            crate::mal::crossed_threshold(before.as_ref(), after.as_ref())
+        };
+        if !relevant {
+            return;
+        }
+        let series_dir = chapter_key.split('/').next().unwrap_or(chapter_key);
+        let library = self.library_dir();
+        let Some(r) = SeriesIndex::load(&library).get(series_dir).cloned() else {
+            return;
+        };
+        let Some(mal_id) = r.mal_id() else {
+            return;
+        };
+        let Some(series) = series_chapters(&library, series_dir, mal_id) else {
+            return;
+        };
+        let total = r.meta.as_ref().and_then(|m| m.total_chapters);
+        if let Some(update) = crate::mal::update_for(&store, &series, total, now, unread) {
+            let _ = MalQueue::modify(&self.mal_queue_path(), |q| q.enqueue(update));
+        }
+    }
+
+    /// Queue every mapped chapter that crossed the threshold between `before`
+    /// and `after` (a Supabase merge), once the profile is baselined.
+    fn queue_crossings(
+        &self,
+        before: &BTreeMap<String, ReadingProgress>,
+        after: &ProgressStore,
+        now: u64,
+    ) {
+        if !self.mal_state().baselined {
+            return;
+        }
+        let crossed: Vec<&str> = after
+            .entries()
+            .filter(|(k, p)| crate::mal::crossed_threshold(before.get(*k), Some(p)))
+            .map(|(k, _)| k)
+            .collect();
+        if crossed.is_empty() {
+            return;
+        }
+        let series = self.mal_series();
+        let _ = MalQueue::modify(&self.mal_queue_path(), |q| {
+            for (s, total) in &series {
+                if crossed
+                    .iter()
+                    .any(|k| s.chapters.iter().any(|(c, _)| c == k))
+                {
+                    if let Some(u) = crate::mal::update_for(after, s, *total, now, false) {
+                        q.enqueue(u);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Reconcile this profile with MyAnimeList: push the queue, then pull the
+    /// list and apply it locally (MAL wins). Automatic runs respect the
+    /// backoff a failure scheduled; `manual` ("Sync now") goes regardless.
+    /// Blocking network I/O — call it from a background thread only.
+    ///
+    /// `page_count` reads a chapter's page count from its file, for chapters
+    /// MAL marks read that were never opened here.
+    pub fn sync_mal(
+        &self,
+        now: u64,
+        site: &str,
+        manual: bool,
+        page_count: &mut dyn FnMut(&Path) -> Option<usize>,
+    ) -> std::result::Result<MalOutcome, MalError> {
+        let state_path = self.mal_state_path();
+        let mut state = MalState::load(&state_path);
+        if !manual && !state.due(now) {
+            return Ok(MalOutcome {
+                skipped: true,
+                ..MalOutcome::default()
+            });
+        }
+        let session = self
+            .ensure_fresh_session(now)
+            .map_err(|e| MalError::Transport(e.to_string()))?;
+        let library = self.library_dir();
+        let series = self.mal_series();
+        let queue_path = self.mal_queue_path();
+
+        if !state.baselined {
+            let store = ProgressStore::load(&self.progress_path()).unwrap_or_default();
+            let plain: Vec<SeriesChapters> = series.iter().map(|(s, _)| s.clone()).collect();
+            let updates = crate::mal::baseline_updates(&store, &plain, now);
+            let _ = MalQueue::modify(&queue_path, |q| {
+                for u in updates {
+                    q.enqueue(u);
+                }
+            });
+        }
+
+        let pending = MalQueue::load(&queue_path).pending();
+        let report = crate::mal::reconcile_authed(
+            session.access_token.clone(),
+            |token: &str| SiteTransport::new(site, token),
+            || {
+                AuthClient::new(self.config.clone())
+                    .refresh(&session, now)
+                    .and_then(|fresh| {
+                        self.save_session(&fresh)?;
+                        Ok(fresh.access_token)
+                    })
+                    .map_err(|_| MalError::Unauthorized)
+            },
+            &pending,
+        );
+        let _ = MalQueue::modify(&queue_path, |q| q.ack(&report.acked));
+
+        let mut outcome = MalOutcome {
+            pushed: report.applied,
+            pending: MalQueue::load(&queue_path).len(),
+            ..MalOutcome::default()
+        };
+        if let Some(entries) = &report.entries {
+            let plain: Vec<SeriesChapters> = series.into_iter().map(|(s, _)| s).collect();
+            let still_pending = MalQueue::load(&queue_path).ids();
+            let applied = ProgressStore::modify(&self.progress_path(), |store| {
+                let r = crate::mal::apply_mal(store, &plain, entries, &still_pending, &mut |key| {
+                    page_count(&library.join(key))
+                });
+                (r.changed(), r)
+            })
+            .map_err(|e| MalError::Transport(e.to_string()))?;
+            outcome.raised = applied.raised;
+            outcome.lowered = applied.lowered;
+            outcome.pulled = entries.len();
+        }
+        match report.error {
+            None => {
+                state.record_success(now);
+                state.save(&state_path).ok();
+                Ok(outcome)
+            }
+            Some(e) => {
+                state.record_failure(now, &e);
+                state.save(&state_path).ok();
+                Err(e)
+            }
+        }
+    }
+
     fn load_state(&self) -> SyncState {
         std::fs::read(self.state_path())
             .ok()
@@ -349,6 +569,135 @@ mod tests {
             expires_at: 9_999_999_999,
             email: email.into(),
         }
+    }
+
+    /// A library with series "Matched" (Jikan id 2), "Pinned" (wrong match
+    /// 99 overridden to 7), "OptedOut" (override 0) and "Unmatched" (no id),
+    /// each with three chapters; the profile is signed in.
+    fn mal_library() -> (tempfile::TempDir, Account) {
+        let lib = tempfile::tempdir().unwrap();
+        let mut index = SeriesIndex::default();
+        for (dir, id) in [
+            ("Matched", Some(2)),
+            ("Pinned", Some(99)),
+            ("OptedOut", Some(3)),
+            ("Unmatched", None),
+        ] {
+            for n in 1..=3 {
+                std::fs::create_dir_all(lib.path().join(dir)).unwrap();
+                std::fs::write(lib.path().join(dir).join(format!("Chapter {n}.cbz")), b"").unwrap();
+            }
+            index.record(
+                dir,
+                gideon_core::SeriesRef {
+                    manga_title: dir.into(),
+                    meta: id.map(|id| gideon_core::SeriesMeta {
+                        score: Some(8.0),
+                        mal_id: Some(id),
+                        total_chapters: Some(3),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        index.set_mal_override("Pinned", Some(7));
+        index.set_mal_override("OptedOut", Some(0));
+        index.save(lib.path()).unwrap();
+        let acct = Account::new(config(), lib.path().join(".gideon"));
+        acct.save_session(&session("a@example.com")).unwrap();
+        (lib, acct)
+    }
+
+    fn read_pages(
+        acct: &Account,
+        key: &str,
+        current: usize,
+        total: usize,
+    ) -> Option<ReadingProgress> {
+        let mut store = ProgressStore::load(&acct.progress_path()).unwrap_or_default();
+        let before = store.get(key);
+        store.update(key, current, total);
+        store.merge_save(&acct.progress_path()).unwrap();
+        acct.note_chapter(key, before, 100, false);
+        before
+    }
+
+    #[test]
+    fn mapping_falls_back_override_then_match_and_skips_the_rest() {
+        let (_lib, acct) = mal_library();
+        let mut ids: Vec<(String, u32)> = acct
+            .mal_series()
+            .into_iter()
+            .map(|(s, _)| (s.series_dir, s.mal_id))
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![("Matched".into(), 2), ("Pinned".into(), 7)],
+            "override beats the match; opted-out and unmatched series stay off MAL"
+        );
+        for dir in ["Unmatched", "OptedOut"] {
+            read_pages(&acct, &format!("{dir}/Chapter 1.cbz"), 9, 10);
+        }
+        assert_eq!(
+            acct.mal_pending(),
+            0,
+            "nothing queued for series without an id"
+        );
+        read_pages(&acct, "Pinned/Chapter 1.cbz", 9, 10);
+        let q = MalQueue::load(&acct.mal_queue_path()).pending();
+        assert_eq!(q.len(), 1);
+        assert_eq!(
+            q[0].mal_id, 7,
+            "queued under the pinned id, not the wrong match"
+        );
+    }
+
+    #[test]
+    fn only_a_chapter_crossing_half_is_queued() {
+        let (_lib, acct) = mal_library();
+        read_pages(&acct, "Matched/Chapter 1.cbz", 0, 20); // the wrong chapter, backed out
+        assert_eq!(acct.mal_pending(), 0);
+        read_pages(&acct, "Matched/Chapter 1.cbz", 9, 20); // 10 of 20
+        let q = MalQueue::load(&acct.mal_queue_path()).pending();
+        assert_eq!((q[0].mal_id, q[0].chapters_read), (2, 1));
+        // Finishing the last chapter of a 3-chapter series completes it.
+        read_pages(&acct, "Matched/Chapter 2.cbz", 9, 10);
+        read_pages(&acct, "Matched/Chapter 3.cbz", 5, 10);
+        let q = MalQueue::load(&acct.mal_queue_path()).pending();
+        assert_eq!(q.len(), 1, "coalesced per series");
+        assert_eq!(q[0].chapters_read, 3);
+        assert_eq!(q[0].status.as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn mark_unread_queues_an_explicit_decrease_only_for_a_counted_chapter() {
+        let (_lib, acct) = mal_library();
+        let path = acct.progress_path();
+        let mut store = ProgressStore::default();
+        store.update("Matched/Chapter 1.cbz", 9, 10);
+        store.update("Matched/Chapter 2.cbz", 9, 10);
+        store.update("Matched/Chapter 3.cbz", 0, 10);
+        store.save(&path).unwrap();
+        // Unread a chapter that never counted: nothing to tell MAL.
+        let before = store.get("Matched/Chapter 3.cbz");
+        ProgressStore::forget(&path, "Matched/Chapter 3.cbz").unwrap();
+        acct.note_chapter("Matched/Chapter 3.cbz", before, 5, true);
+        assert_eq!(acct.mal_pending(), 0);
+        let before = store.get("Matched/Chapter 2.cbz");
+        ProgressStore::forget(&path, "Matched/Chapter 2.cbz").unwrap();
+        acct.note_chapter("Matched/Chapter 2.cbz", before, 6, true);
+        let q = MalQueue::load(&acct.mal_queue_path()).pending();
+        assert_eq!((q[0].chapters_read, q[0].allow_decrease), (1, true));
+    }
+
+    #[test]
+    fn signed_out_profiles_queue_nothing() {
+        let (_lib, acct) = mal_library();
+        acct.sign_out().unwrap();
+        read_pages(&acct, "Matched/Chapter 1.cbz", 9, 10);
+        assert_eq!(acct.mal_pending(), 0);
     }
 
     #[test]
@@ -539,4 +888,47 @@ mod tests {
         store.save(&acct.progress_path()).unwrap();
         assert!(acct.has_unpushed());
     }
+}
+
+/// What one [`Account::sync_mal`] did, for the log and the UI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MalOutcome {
+    /// The run was skipped: still backing off from a failure.
+    pub skipped: bool,
+    /// Updates written to MAL.
+    pub pushed: usize,
+    /// Entries in the pulled MAL list.
+    pub pulled: usize,
+    /// Local chapters marked read / unread to match MAL.
+    pub raised: usize,
+    pub lowered: usize,
+    /// Series still waiting to reach MAL.
+    pub pending: usize,
+}
+
+/// A series directory's chapter files (direct children ending `.cbz`) in
+/// natural order, numbered. `None` when the directory has none.
+fn series_chapters(library: &Path, series_dir: &str, mal_id: u32) -> Option<SeriesChapters> {
+    let mut names: Vec<String> = std::fs::read_dir(library.join(series_dir))
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.') && n.to_ascii_lowercase().ends_with(".cbz"))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort_by(|a, b| gideon_core::natsort::natural_cmp(a, b));
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let numbers = gideon_core::chapter::chapter_numbers(&refs);
+    Some(SeriesChapters {
+        series_dir: series_dir.to_string(),
+        mal_id,
+        chapters: names
+            .iter()
+            .zip(numbers)
+            .map(|(n, num)| (format!("{series_dir}/{n}"), num))
+            .collect(),
+    })
 }
