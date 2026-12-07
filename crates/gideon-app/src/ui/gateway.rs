@@ -508,6 +508,13 @@ impl SourceGateway for AidokuGateway {
     fn install_update(&self) -> Result<String> {
         use gideon_sources::update;
 
+        // The release is the Kobo (ARM) build, swapped in for the running
+        // binary: anywhere else that leaves a binary that cannot exec. The
+        // desktop UI never offers updates; this is the last line.
+        if cfg!(all(feature = "desktop", not(feature = "kobo"))) {
+            anyhow::bail!("Updates are Kobo-only — rebuild from source.");
+        }
+
         let Some(release) = latest_release()? else {
             return Ok("Already up to date.".to_string());
         };

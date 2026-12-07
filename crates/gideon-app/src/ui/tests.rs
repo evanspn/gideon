@@ -62,6 +62,8 @@ struct FakeGateway {
     update_message: String,
     update_available: bool,
     installs: std::cell::Cell<usize>,
+    /// How many update checks reached the gateway.
+    update_checks: std::cell::Cell<usize>,
     /// How many cover downloads were requested.
     covers: std::cell::Cell<usize>,
     /// Source ids passed to `uninstall_source`, in order.
@@ -91,6 +93,7 @@ impl Default for FakeGateway {
             update_message: "up to date".to_string(),
             update_available: false,
             installs: std::cell::Cell::new(0),
+            update_checks: std::cell::Cell::new(0),
             covers: std::cell::Cell::new(0),
             uninstalled: RefCell::new(Vec::new()),
             catalogs: Vec::new(),
@@ -219,6 +222,7 @@ impl SourceGateway for FakeGateway {
     }
 
     fn check_updates(&self) -> Result<super::gateway::UpdateCheck> {
+        self.update_checks.set(self.update_checks.get() + 1);
         Ok(super::gateway::UpdateCheck {
             message: self.update_message.clone(),
             available: self.update_available,
@@ -5733,6 +5737,88 @@ fn update_prompt_installs_on_tap() {
         1,
         "tap on prompt should install"
     );
+}
+
+#[test]
+fn a_build_without_updates_never_checks_stages_or_installs_one() {
+    // The desktop build: the updater downloads the Kobo ARM binary and swaps
+    // it in for the running one, which would leave a Mac with a binary it
+    // cannot exec. The Discover card says why instead, and nothing reaches
+    // the gateway's update calls.
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = FakeGateway {
+        update_available: true,
+        update_message: "Update available: 0.0.0 -> 9.9.9.".into(),
+        ..FakeGateway::default()
+    };
+    let mut app = app(dir.path(), gateway, vec![nav_discover(), tap_card(4)]).with_updates(false);
+    assert!(
+        app.discover_cards()
+            .iter()
+            .any(|(title, detail)| *title == "Check for updates"
+                && *detail == UPDATES_UNAVAILABLE_DETAIL),
+        "the card says updates are Kobo-only: {:?}",
+        app.discover_cards()
+    );
+    assert_eq!(
+        app.run().unwrap(),
+        Exit::Close,
+        "no restart into a new binary"
+    );
+    let Screen::Message { title, body } = app.screen() else {
+        panic!("expected the updates message, got {:?}", app.screen());
+    };
+    assert_eq!(title, "Updates");
+    assert!(body.contains("Kobo-only"), "{body}");
+    assert!(body.contains("rebuild from source"), "{body}");
+    assert_eq!(app.gateway().update_checks.get(), 0, "never checked");
+    assert_eq!(app.gateway().installs.get(), 0, "never installed");
+
+    // Defence in depth: even an update prompt that somehow got on screen
+    // refuses to install.
+    let mut app = app_with_prompt(dir.path(), false);
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    assert_eq!(app.gateway().installs.get(), 0, "the prompt never installs");
+    let Screen::Message { body, .. } = app.screen() else {
+        panic!("expected the updates message, got {:?}", app.screen());
+    };
+    assert!(body.contains("Kobo-only"), "{body}");
+}
+
+/// An app showing an update prompt, then a tap on it.
+fn app_with_prompt(library: &Path, updates: bool) -> UiApp<MemoryDisplay, FakeInput, FakeGateway> {
+    let mut app = app(library, FakeGateway::default(), vec![tap_row(0)]).with_updates(updates);
+    app.stack.push(Screen::UpdatePrompt {
+        body: "Update available.".into(),
+    });
+    app
+}
+
+#[test]
+fn the_kobo_build_still_offers_and_installs_updates() {
+    // The Kobo build never calls `with_updates`: updates stay on, the card
+    // reads as before, and the check and install go through the gateway.
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = FakeGateway {
+        update_available: true,
+        update_message: "Update available: 0.0.0 -> 9.9.9.".into(),
+        ..FakeGateway::default()
+    };
+    let mut app = app(dir.path(), gateway, vec![nav_discover(), tap_card(4)]);
+    assert!(app
+        .discover_cards()
+        .contains(&("Check for updates", "download the newest gideon")));
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    assert!(
+        matches!(app.screen(), Screen::UpdatePrompt { .. }),
+        "got {:?}",
+        app.screen()
+    );
+    assert_eq!(app.gateway().update_checks.get(), 1);
+
+    let mut app = app_with_prompt(dir.path(), true);
+    assert_eq!(app.run().unwrap(), Exit::Restart);
+    assert_eq!(app.gateway().installs.get(), 1);
 }
 
 // --- popular manga (MyAnimeList tab) ---
