@@ -104,11 +104,25 @@ fn frame(app: &UiApp<CaptureDisplay, FakeInput, FakeGateway>) -> u64 {
     fnv(app.display().last.as_ref().expect("a frame was drawn"))
 }
 
-/// Hashes recorded on the commit before the desktop layout (e7eaed0).
-const TODAY: u64 = 0x49c641373284f843;
+/// The frame with its title bar blanked: Today's and Discover's title
+/// carries the app version ("gideon v1.2.0 — …"), which the release
+/// workflow bumps before it runs the tests. The other frames keep the bar,
+/// so its drawing stays pinned.
+fn frame_without_title(app: &UiApp<CaptureDisplay, FakeInput, FakeGateway>) -> u64 {
+    let mut page = app.display().last.clone().expect("a frame was drawn");
+    let rows = UiLayout::new(W, H).content_top() as usize;
+    let end = (rows * page.width as usize * 3).min(page.pixels.len());
+    page.pixels[..end].fill(0xFF);
+    fnv(&page)
+}
+
+/// Hashes recorded on the commit before the desktop layout (e7eaed0);
+/// TODAY and DISCOVER without their title bars (see `frame_without_title`),
+/// recorded when the full frames still matched e7eaed0's.
+const TODAY: u64 = 0x6410b6dceeab1770;
 const SHELF: u64 = 0xf8a2de1e887abf0d;
 const LIST: u64 = 0xd3048da848b3a301;
-const DISCOVER: u64 = 0xa41433df860cd18f;
+const DISCOVER: u64 = 0xb28eb94438c02fa0;
 const SETTINGS: u64 = 0x2228a1bb5dc0b02f;
 const BOOK_SHEET: u64 = 0x14df0c8b853a4098;
 
@@ -120,7 +134,7 @@ fn kobo_frames_are_unchanged_by_the_desktop_layout() {
 
     let mut app = kobo_app(&lib).with_start(StartScreen::Today);
     app.render_once().unwrap();
-    got.push(("TODAY", frame(&app), TODAY));
+    got.push(("TODAY", frame_without_title(&app), TODAY));
 
     let mut app = kobo_app(&lib).with_start(StartScreen::Library);
     app.render_once().unwrap();
@@ -144,7 +158,7 @@ fn kobo_frames_are_unchanged_by_the_desktop_layout() {
 
     let mut app = kobo_app(&lib);
     app.goto_root(Screen::Home).unwrap();
-    got.push(("DISCOVER", frame(&app), DISCOVER));
+    got.push(("DISCOVER", frame_without_title(&app), DISCOVER));
 
     let mut app = kobo_app(&lib);
     app.goto_root(Screen::Settings).unwrap();
