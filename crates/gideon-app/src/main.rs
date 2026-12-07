@@ -141,9 +141,11 @@ enum Command {
     /// Browse the library and manga sources on the device's touch screen
     /// (or, in `desktop` builds, in a window with the mouse as the finger).
     Browse {
-        /// Library directory.
-        #[arg(long, default_value = "/mnt/onboard/Manga")]
-        library: PathBuf,
+        /// Library directory. Default: /mnt/onboard/Manga; desktop builds:
+        /// GIDEON_LIBRARY, else the folder used last, else ~/Documents/Manga
+        /// if it exists, else ~/Documents/gideon/Manga (created).
+        #[arg(long)]
+        library: Option<PathBuf>,
         /// Render a screen to a PNG and exit (headless desktop
         /// verification; no device needed).
         #[arg(long)]
@@ -168,6 +170,15 @@ enum Command {
 
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 use desktop::DesktopArgs;
+
+/// `browse` without `--library`: the Kobo's library folder, or on the
+/// desktop the resolved (and, the first time, created) one.
+fn default_browse_library() -> Result<PathBuf> {
+    #[cfg(all(feature = "desktop", target_os = "macos", not(feature = "kobo")))]
+    return desktop::default_library();
+    #[cfg(not(all(feature = "desktop", target_os = "macos", not(feature = "kobo"))))]
+    Ok(PathBuf::from("/mnt/onboard/Manga"))
+}
 
 /// Desktop-window options; none outside `desktop` builds on macOS.
 #[cfg(not(all(feature = "desktop", target_os = "macos")))]
@@ -218,11 +229,14 @@ enum MangaCommand {
 }
 
 fn main() -> Result<()> {
-    // Opened as gideon.app: log to a file, and with no arguments (a Finder
-    // launch) browse the user's library. With arguments the CLI is as usual.
+    // Opened as gideon.app: log to a file. With no arguments (a Finder
+    // launch, or the desktop binary run bare) browse the user's library in a
+    // window. With arguments the CLI is as usual.
     #[cfg(all(feature = "desktop", target_os = "macos", not(feature = "kobo")))]
-    if desktop::in_app_bundle() {
-        desktop::log_to_file();
+    {
+        if desktop::in_app_bundle() {
+            desktop::log_to_file();
+        }
         if desktop::user_args().is_empty() {
             return desktop::app_main();
         }
@@ -283,7 +297,13 @@ fn main() -> Result<()> {
             screenshot,
             screen,
             desktop,
-        } => cmd_browse(library, screenshot, screen.as_deref(), desktop),
+        } => {
+            let library = match library {
+                Some(library) => library,
+                None => default_browse_library()?,
+            };
+            cmd_browse(library, screenshot, screen.as_deref(), desktop)
+        }
         Command::Read {
             path,
             progress_file,

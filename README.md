@@ -184,15 +184,19 @@ The app is ad-hoc signed but **not notarized**, so Gatekeeper blocks a
 downloaded copy the first time: right-click it > Open > Open, or run
 `xattr -dr com.apple.quarantine /Applications/gideon.app` once.
 
-Opened from Finder (no arguments) it browses a library folder, the first of:
+Opened from Finder (no arguments), or with `browse` and no `--library`, it
+browses a library folder, the first of:
 
 1. `GIDEON_LIBRARY`, if set;
-2. the folder chosen on an earlier launch, stored in
-   `~/Library/Application Support/gideon/desktop-library` (one path; delete
-   the file to choose again);
+2. the folder used on an earlier launch, stored in
+   `~/Library/Application Support/gideon/desktop-library` (one path; edit
+   or delete the file to change it), if it still exists;
 3. `~/Documents/Manga`, if it exists;
-4. otherwise a folder picker (AppleScript `choose folder`), and the choice
-   is stored as in 2. Cancelling quits.
+4. otherwise `~/Documents/gideon/Manga`, created (with `Books/` beside it,
+   as on the Kobo) and stored as in 2.
+
+It never asks for a folder. Downloads from Discover and the sources land in
+that library; drop `.cbz` files into it from Finder to add your own.
 
 Output goes to `~/Library/Logs/gideon/gideon.log` (rotated at 1 MB to
 `gideon.log.1`). With arguments the binary is the usual CLI, e.g.

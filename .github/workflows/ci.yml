@@ -176,6 +176,18 @@ jobs:
           # The right size is not enough: a blank (one-colour) frame passes
           # that. Require real content.
           python3 ci/png_colors.py "$RUNNER_TEMP/first-frame.png" --min 16
+      # No --library and nothing known: the managed default library is
+      # created (and stored) without a prompt, under a scratch HOME.
+      - name: Default library (no --library)
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          home="$RUNNER_TEMP/home"
+          mkdir -p "$home"
+          HOME="$home" GIDEON_DATA_DIR="$RUNNER_TEMP/data-default" ./target/release/gideon browse \
+            --screen library --screenshot "$RUNNER_TEMP/default-library.png"
+          test -d "$home/Documents/gideon/Manga"
+          test -d "$home/Documents/gideon/Books"
+          grep -qx "$home/Documents/gideon/Manga" "$RUNNER_TEMP/data-default/desktop-library"
       # Drive the real app headlessly through scripted taps, swipes and keys
       # (ci/desktop-e2e/*.gdscript), each against a fresh fixture library.
       - name: Desktop e2e scripts (headless)

@@ -27,8 +27,9 @@
 //!
 //! Opened as `gideon.app` (scripts/package-macos.sh) there is no terminal:
 //! output goes to `~/Library/Logs/gideon/gideon.log`, and with no arguments
-//! the app browses a library resolved by [`resolve_library`], asking for a
-//! folder (and remembering it) only when none is known.
+//! the app browses a library resolved by [`resolve_library`], creating a
+//! managed one (`~/Documents/gideon/Manga`) when none is known. It never
+//! prompts for a folder.
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -239,15 +240,25 @@ fn stderr_is_char_device() -> bool {
 enum LibrarySource {
     /// `GIDEON_LIBRARY`.
     Env,
-    /// The folder picked on an earlier launch ([`STORED_LIBRARY_FILE`]).
+    /// The folder stored on an earlier launch ([`STORED_LIBRARY_FILE`]).
     Stored,
-    /// `~/Documents/Manga`.
+    /// An existing `~/Documents/Manga`.
     Documents,
+    /// The managed default, [`DEFAULT_LIBRARY`] under the home folder.
+    Default,
 }
 
-/// The library for a no-argument launch, in order: `GIDEON_LIBRARY` (taken
-/// as given), the stored folder if it still exists, `~/Documents/Manga` if
-/// it exists. `None`: ask the user.
+/// The managed library a desktop launch creates when it knows of no other,
+/// relative to the home folder. Laid out like the Kobo's `/mnt/onboard`:
+/// manga in `Manga/`, books in `Books/` beside it (`ui::books_dir_for`). In
+/// Documents rather than Application Support so CBZs can be dropped in from
+/// Finder.
+const DEFAULT_LIBRARY: &str = "Documents/gideon/Manga";
+
+/// The library for a launch without `--library`, in order: `GIDEON_LIBRARY`
+/// (taken as given), the stored folder if it still exists,
+/// `~/Documents/Manga` if it exists, else the managed default
+/// ([`DEFAULT_LIBRARY`]). `None` only without a home folder.
 fn resolve_library(
     env: Option<PathBuf>,
     stored: Option<PathBuf>,
@@ -260,9 +271,12 @@ fn resolve_library(
     if let Some(stored) = stored.filter(|p| is_dir(p)) {
         return Some((stored, LibrarySource::Stored));
     }
-    home.map(|h| h.join("Documents").join("Manga"))
-        .filter(|p| is_dir(p))
-        .map(|p| (p, LibrarySource::Documents))
+    let home = home.filter(|h| !h.as_os_str().is_empty())?;
+    let documents = home.join("Documents").join("Manga");
+    if is_dir(&documents) {
+        return Some((documents, LibrarySource::Documents));
+    }
+    Some((home.join(DEFAULT_LIBRARY), LibrarySource::Default))
 }
 
 fn read_stored_library(data_dir: &Path) -> Option<PathBuf> {
@@ -280,54 +294,44 @@ fn store_library(data_dir: &Path, library: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ask for a library folder with the native picker (AppleScript's `choose
-/// folder`, no extra dependency). `None` if the user cancels.
-fn pick_library() -> Result<Option<PathBuf>> {
-    let out = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            "activate",
-            "-e",
-            "POSIX path of (choose folder with prompt \"Choose your manga library folder for gideon\")",
-        ])
-        .output()
-        .context("couldn't run osascript for the folder picker")?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || path.is_empty() {
-        return Ok(None);
+/// [`resolve_library`] against the real filesystem: creating the managed
+/// default (its `Manga/` and `Books/` folders) and storing it the first time.
+/// Never prompts.
+fn library_for(
+    data_dir: &Path,
+    env: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<(PathBuf, LibrarySource)> {
+    let (library, source) = resolve_library(env, read_stored_library(data_dir), home, Path::is_dir)
+        .context("no library: set GIDEON_LIBRARY or HOME, or pass --library")?;
+    if source == LibrarySource::Default {
+        for dir in [library.clone(), ui::books_dir_for(&library)] {
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("couldn't create {}", dir.display()))?;
+        }
+        store_library(data_dir, &library)?;
     }
-    Ok(Some(PathBuf::from(path)))
+    Ok((library, source))
 }
 
-/// `gideon.app` opened without arguments (from Finder): browse the
-/// library [`resolve_library`] finds, or one the user picks, in a window.
-pub fn app_main() -> Result<()> {
+/// The library for `browse` without `--library` (and for `gideon.app`
+/// opened from Finder): see [`library_for`].
+pub fn default_library() -> Result<PathBuf> {
     let data_dir = data_dir();
-    let resolved = resolve_library(
+    let (library, source) = library_for(
+        &data_dir,
         std::env::var_os("GIDEON_LIBRARY").map(PathBuf::from),
-        read_stored_library(&data_dir),
         std::env::var_os("HOME").map(PathBuf::from),
-        Path::is_dir,
-    );
-    let library = match resolved {
-        Some((library, source)) => {
-            eprintln!("gideon: library {} ({source:?})", library.display());
-            library
-        }
-        None => match pick_library()? {
-            Some(library) => {
-                store_library(&data_dir, &library)?;
-                eprintln!("gideon: library {} (picked, stored)", library.display());
-                library
-            }
-            None => {
-                eprintln!("gideon: no library folder chosen; quitting");
-                return Ok(());
-            }
-        },
-    };
+    )?;
+    eprintln!("gideon: library {} ({source:?})", library.display());
     eprintln!("gideon: data dir {}", data_dir.display());
-    browse(library, None, None, DesktopArgs::default())
+    Ok(library)
+}
+
+/// `gideon.app` opened without arguments (from Finder), or the desktop
+/// binary run with none: browse the [`default_library`] in a window.
+pub fn app_main() -> Result<()> {
+    browse(default_library()?, None, None, DesktopArgs::default())
 }
 
 /// A parsed `--script` and where its shots go.
@@ -1283,10 +1287,11 @@ mod tests {
     }
 
     #[test]
-    fn app_library_resolves_env_then_stored_then_documents() {
+    fn app_library_resolves_env_then_stored_then_documents_then_default() {
         let p = PathBuf::from;
         let home = Some(p("/Users/me"));
         let docs = p("/Users/me/Documents/Manga");
+        let default = p("/Users/me/Documents/gideon/Manga");
         let all_exist = |_: &Path| true;
         let none_exist = |_: &Path| false;
 
@@ -1316,12 +1321,70 @@ mod tests {
             resolve_library(None, Some(p("/stored")), home.clone(), only_docs),
             Some((docs, LibrarySource::Documents))
         );
-        // Nothing known: ask.
+        // Nothing known: the managed default, never a prompt.
         assert_eq!(
             resolve_library(None, Some(p("/stored")), home, none_exist),
-            None
+            Some((default, LibrarySource::Default))
         );
+        // No home folder at all: nothing to fall back on.
         assert_eq!(resolve_library(None, None, None, all_exist), None);
+    }
+
+    #[test]
+    fn first_launch_creates_and_stores_the_default_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let data = tmp.path().join("data");
+
+        let (library, source) = library_for(&data, None, Some(home.clone())).unwrap();
+        assert_eq!(source, LibrarySource::Default);
+        assert_eq!(library, home.join("Documents/gideon/Manga"));
+        assert!(library.is_dir(), "Manga/ is created");
+        assert!(
+            home.join("Documents/gideon/Books").is_dir(),
+            "Books/ beside it, as on the Kobo"
+        );
+        assert_eq!(
+            ui::books_dir_for(&library),
+            home.join("Documents/gideon/Books")
+        );
+        assert_eq!(read_stored_library(&data), Some(library.clone()));
+
+        // The next launch finds it stored.
+        assert_eq!(
+            library_for(&data, None, Some(home.clone())).unwrap(),
+            (library, LibrarySource::Stored)
+        );
+    }
+
+    #[test]
+    fn an_existing_documents_manga_is_used_and_nothing_is_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let docs = home.join("Documents/Manga");
+        std::fs::create_dir_all(&docs).unwrap();
+        let data = tmp.path().join("data");
+
+        assert_eq!(
+            library_for(&data, None, Some(home.clone())).unwrap(),
+            (docs, LibrarySource::Documents)
+        );
+        assert!(!home.join("Documents/gideon").exists());
+        assert_eq!(read_stored_library(&data), None);
+    }
+
+    #[test]
+    fn gideon_library_is_taken_as_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let env = tmp.path().join("elsewhere");
+        assert_eq!(
+            library_for(&data, Some(env.clone()), Some(home.clone())).unwrap(),
+            (env, LibrarySource::Env)
+        );
+        assert!(!home.exists(), "nothing created under HOME");
     }
 
     #[test]

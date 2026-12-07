@@ -8116,6 +8116,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let nav = self.screen_has_nav();
         let mut chrome = compose_chrome_paged(l, "", page, page_count, !nav, 0, !nav);
         draw_library_tabs(&mut chrome, l, LibraryTab::Manga);
+        // The desktop's first launch lands on an empty managed library: say
+        // where manga goes, as the cover shelf does.
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
+        if items.is_empty() {
+            self.draw_empty_library_hint(&mut chrome);
+        }
         let mut canvas = RgbPage::from_gray(&chrome);
         let row_h = self.list_row_height();
 
@@ -9091,6 +9097,43 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         rows
     }
 
+    /// The second line of the empty Library: where CBZs go. On the Kobo the
+    /// Manga folder over USB; on the desktop, the library's real path.
+    fn empty_library_hint(&self) -> String {
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
+        {
+            let path = self.library_dir.display().to_string();
+            let home = std::env::var("HOME").unwrap_or_default();
+            let path = match path.strip_prefix(&home) {
+                Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+                _ => path,
+            };
+            format!("or copy .cbz files into {path}")
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "macos")))]
+        "or copy .cbz files into the Manga folder over USB.".to_string()
+    }
+
+    /// "No manga yet" and where CBZs go, in the first two content rows.
+    fn draw_empty_library_hint(&self, canvas: &mut GrayPage) {
+        let l = &self.layout;
+        let lines = [
+            "No manga yet — download chapters via Browse sources,".to_string(),
+            self.empty_library_hint(),
+        ];
+        for (row, line) in lines.iter().enumerate() {
+            draw_text(
+                canvas,
+                l.pad,
+                l.row_top(row) + (l.row_h - l.text_px as u32) / 2,
+                l.text_px,
+                line,
+                l.width - 2 * l.pad,
+                false,
+            );
+        }
+    }
+
     fn compose_library(&self, items: &[SeriesCard], page: usize) -> Result<GrayPage> {
         let l = &self.layout;
         let shelf = self.shelf_layout();
@@ -9101,24 +9144,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let mut canvas = compose_chrome_paged(l, "", page, page_count, !nav, 0, !nav);
         draw_library_tabs(&mut canvas, l, LibraryTab::Manga);
         if items.is_empty() {
-            draw_text(
-                &mut canvas,
-                l.pad,
-                l.row_top(0) + (l.row_h - l.text_px as u32) / 2,
-                l.text_px,
-                "No manga yet — download chapters via Browse sources,",
-                l.width - 2 * l.pad,
-                false,
-            );
-            draw_text(
-                &mut canvas,
-                l.pad,
-                l.row_top(1) + (l.row_h - l.text_px as u32) / 2,
-                l.text_px,
-                "or copy .cbz files into the Manga folder over USB.",
-                l.width - 2 * l.pad,
-                false,
-            );
+            self.draw_empty_library_hint(&mut canvas);
             return Ok(canvas);
         }
 
