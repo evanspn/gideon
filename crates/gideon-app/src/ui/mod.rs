@@ -2081,13 +2081,32 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         Err(e) => break Err(e),
                     }
                 }
-            } else if self.desk.is_some() && self.desk_covers_pending() {
+            } else if self.desk.is_some()
+                && (self.desk_covers_pending() || self.desk_update_running())
+            {
                 // The desktop's source lists repaint as their covers come
-                // in (`desk::covers`): wait in short ticks until they have.
-                match self.input.poll_event(std::time::Duration::from_millis(150)) {
-                    Ok(Some(event)) => Ok(event),
+                // in (`desk::covers`), and an update's progress sheet as its
+                // download moves (`desk::update`): wait in short ticks until
+                // they are done.
+                let tick = if self.desk_update_running() {
+                    desk::update::TICK
+                } else {
+                    std::time::Duration::from_millis(150)
+                };
+                match self.input.poll_event(tick) {
+                    // A pointer that keeps moving must not hold the sheet
+                    // still: look at the download before the event too.
+                    Ok(Some(event)) => {
+                        if let Err(e) = self.desk_update_tick() {
+                            self.show_error(&e)?;
+                        }
+                        Ok(event)
+                    }
                     Ok(None) => {
                         if let Err(e) = self.desk_covers_arrived() {
+                            self.show_error(&e)?;
+                        }
+                        if let Err(e) = self.desk_update_tick() {
                             self.show_error(&e)?;
                         }
                         continue;
@@ -6189,8 +6208,20 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// The desktop download: the .dmg goes to ~/Downloads and opens; the
     /// user drags gideon into Applications. Nothing replaces this app.
     fn download_dmg_update(&mut self) -> Result<Flow> {
+        // The desktop window shows it as a sheet with a progress bar and a
+        // Cancel button while it runs off the UI thread (`desk::update`).
+        if self.desk.is_some() {
+            return self.desk_start_update_download();
+        }
         self.show_status(&["Downloading update…"])?;
-        let body = match self.gateway.download_dmg_update() {
+        let result = self.gateway.download_dmg_update();
+        self.finish_dmg_download(result)?;
+        Ok(Flow::Continue)
+    }
+
+    /// What a finished .dmg download says, in place of the update prompt.
+    fn finish_dmg_download(&mut self, result: Result<(String, PathBuf)>) -> Result<()> {
+        let body = match result {
             Ok((v, path)) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 format!(
@@ -6203,12 +6234,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 format!("The download failed: {e:#}")
             }
         };
-        self.pop()?; // leave the prompt
+        if matches!(self.stack.last(), Some(Screen::UpdatePrompt { .. })) {
+            self.pop()?; // leave the prompt
+        }
         self.push(Screen::Message {
             title: "Updates".to_string(),
             body,
-        })?;
-        Ok(Flow::Continue)
+        })
     }
 
     /// Install the update; on success the app restarts itself in place so

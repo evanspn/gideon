@@ -3,7 +3,8 @@
 //! Typed: naming a new profile, naming the default profile, signing in
 //! (email, then password), a highlight's note, a manga search and a book
 //! catalogue's search (the Internet Archive's with its recent searches).
-//! Alerts: an error or info message, the update prompt and the confirmation
+//! Alerts: an error or info message, the update prompt (a progress bar
+//! and Cancel while its download runs, see `update`) and the confirmation
 //! before a source is removed.
 //!
 //! On a Kobo each is a full screen (with an on-screen keyboard, or a
@@ -63,6 +64,8 @@ pub(in crate::ui) struct DialogLayout {
     pub note: Rect,
     /// The note, wrapped to the sheet.
     pub note_lines: Vec<String>,
+    /// An update download's progress bar, between the title and the note.
+    pub progress: Rect,
     pub field: Rect,
     /// A catalogue search's recent searches, one row each, and their label.
     pub recent_label: Rect,
@@ -175,7 +178,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         let screen = self.stack.last()?;
         let alert = is_alert(screen);
-        let (_, note, action, cancel) = dialog_words(screen);
+        let downloading = self.desk_update_sheet();
+        let (_, note, action, cancel) = self.dialog_words_now(screen);
         let pad = g.px(PAD_PT);
         let w = g.px(PANEL_W_PT).min(g.width.saturating_sub(g.px(16.0)));
         let x = g.width.saturating_sub(w) / 2;
@@ -186,7 +190,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // is one line about the field.
         let note_px = g.pxf(NOTE_PX_PT);
         let line_h = g.px(18.0);
-        let note_lines: Vec<String> = if alert {
+        let note_lines: Vec<String> = if alert && !downloading {
             note.lines()
                 .flat_map(|line| wrap_text(note_px, line, inner))
                 .take(ALERT_LINES)
@@ -194,9 +198,20 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         } else {
             vec![note]
         };
+        // A download's bar sits under the title, the bytes so far under it.
+        let progress = if downloading {
+            Rect::new(x + pad, title.bottom() + g.px(12.0), inner, g.px(6.0))
+        } else {
+            Rect::new(x + pad, title.bottom(), inner, 0)
+        };
+        let note_top = if downloading {
+            progress.bottom() + g.px(8.0)
+        } else {
+            title.bottom() + g.px(4.0)
+        };
         let note = Rect::new(
             x + pad,
-            title.bottom() + g.px(4.0),
+            note_top,
             inner,
             line_h * note_lines.len().max(1) as u32,
         );
@@ -235,15 +250,21 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         };
         let by = below + g.px(20.0);
         let bw = |s: &str| (measure_text(g.pxf(13.0), s, true) + g.px(32.0)).max(g.px(84.0));
-        let action = Rect::new(
-            (x + w).saturating_sub(pad + bw(action)),
-            by,
-            bw(action),
-            g.px(BUTTON_H_PT),
-        );
+        // A download's sheet has no default button: Cancel stands alone.
+        let action = if action.is_empty() {
+            Rect::new((x + w).saturating_sub(pad), by, 0, g.px(BUTTON_H_PT))
+        } else {
+            Rect::new(
+                (x + w).saturating_sub(pad + bw(action)),
+                by,
+                bw(action),
+                g.px(BUTTON_H_PT),
+            )
+        };
+        let gap = if action.is_empty() { 0 } else { g.px(10.0) };
         let cancel = match cancel {
             Some(label) => Rect::new(
-                action.x.saturating_sub(g.px(10.0) + bw(label)),
+                action.x.saturating_sub(gap + bw(label)),
                 by,
                 bw(label),
                 g.px(BUTTON_H_PT),
@@ -256,6 +277,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             title,
             note,
             note_lines,
+            progress,
             field,
             recent_label,
             recent,
@@ -282,7 +304,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             return;
         };
         let t = self.desk_theme();
-        let (title, _, action, cancel_label) = dialog_words(screen);
+        let (title, _, action, cancel_label) = self.dialog_words_now(screen);
         let p = lay.panel;
         fill_rect_rgb(frame, p.x, p.y, p.w, p.h, WHITE);
         stroke_rect_color(frame, p, 1, [0x88; 3]);
@@ -300,8 +322,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         );
         let note_px = g.pxf(NOTE_PX_PT);
         let line_h = lay.note.h / lay.note_lines.len().max(1) as u32;
-        // An alert's text is the message itself: black, not a muted aside.
-        let note_color = if is_alert(screen) { BLACK } else { MUTED };
+        // An alert's text is the message itself: black, not a muted aside
+        // (a download's byte count is an aside).
+        let note_color = if is_alert(screen) && lay.progress.is_empty() {
+            BLACK
+        } else {
+            MUTED
+        };
+        self.draw_desk_dialog_progress(frame, &lay);
         for (i, line) in lay.note_lines.iter().enumerate() {
             text(
                 frame,
@@ -408,6 +436,62 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
     }
 
+    /// An update download's bar: a track, filled in the accent to the
+    /// share received, or a sliding segment while the size is unknown.
+    fn draw_desk_dialog_progress(&self, frame: &mut RgbPage, lay: &DialogLayout) {
+        let b = lay.progress;
+        if b.is_empty() {
+            return;
+        }
+        let Some((received, total)) = self.desk_update_progress() else {
+            return;
+        };
+        let t = self.desk_theme();
+        fill_rect_rgb(frame, b.x, b.y, b.w, b.h, [0xE4; 3]);
+        stroke_rect_color(frame, b, 1, [0xC4; 3]);
+        match super::update::share(received, total) {
+            Some(share) => {
+                let fill = (u64::from(b.w) * u64::from(share) / 1000) as u32;
+                fill_rect_rgb(frame, b.x, b.y, fill, b.h, t.accent);
+            }
+            None => {
+                let step = self
+                    .desk
+                    .as_ref()
+                    .and_then(|d| d.update.as_ref())
+                    .map_or(0, |u| u.step);
+                let seg = b.w / 4;
+                let travel = b.w + seg;
+                let end = travel * (step + 1) / super::update::STEPS;
+                let start = end.saturating_sub(seg);
+                let end = end.min(b.w);
+                if end > start {
+                    fill_rect_rgb(frame, b.x + start, b.y, end - start, b.h, t.accent);
+                }
+            }
+        }
+    }
+
+    /// The sheet's words, with an update download's in place of the
+    /// update alert's while one runs.
+    pub(in crate::ui) fn dialog_words_now(
+        &self,
+        screen: &Screen,
+    ) -> (String, String, &'static str, Option<&'static str>) {
+        match screen {
+            Screen::UpdatePrompt { body } if self.desk_update_sheet() => {
+                let (received, total) = self.desk_update_progress().unwrap_or((0, None));
+                (
+                    super::update::download_title(body),
+                    super::update::progress_line(received, total),
+                    "",
+                    Some("Cancel"),
+                )
+            }
+            _ => dialog_words(screen),
+        }
+    }
+
     /// Cancel (when the sheet has one), and the default button in the
     /// accent.
     fn draw_desk_dialog_buttons(
@@ -432,6 +516,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             centered_text(frame, c, g.pxf(13.0), label, false, BLACK);
         }
         let a = lay.action;
+        if a.is_empty() {
+            return;
+        }
         fill_rect_rgb(frame, a.x, a.y, a.w, a.h, t.accent);
         centered_text(frame, a, g.pxf(13.0), action, true, WHITE);
     }
@@ -548,6 +635,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// The default button: a typed screen's action, as its keyboard's
     /// action key; an alert's answer.
     fn desk_dialog_default(&mut self) -> Result<Flow> {
+        // A download's sheet has only Cancel: Return does nothing.
+        if self.desk_update_sheet() {
+            return Ok(Flow::Continue);
+        }
         match self.stack.last().cloned() {
             // Leaving it, without a Forward back into it.
             Some(Screen::Message { .. }) => self.pop().map(|_| Flow::Continue),
@@ -562,6 +653,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Cancel: an alert is left (no Forward back into it), a typed screen
     /// goes Back.
     fn desk_dialog_cancel(&mut self) -> Result<Flow> {
+        if self.desk_update_sheet() {
+            return self.desk_cancel_update();
+        }
         if self.stack.last().is_some_and(is_alert) {
             return self.pop().map(|_| Flow::Continue);
         }

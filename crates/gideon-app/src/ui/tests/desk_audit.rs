@@ -344,6 +344,169 @@ fn shots() {
     }
 }
 
+/// Look at the running update download until it has ended, as the event
+/// loop's ticks do.
+fn finish_download(app: &mut AuditApp) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.desk_update_running() {
+        assert!(std::time::Instant::now() < deadline, "the download ends");
+        app.desk_update_tick().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Wait until the fake download has reported `want`.
+fn await_progress(app: &AuditApp, want: (u64, Option<u64>)) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.desk_update_progress() != Some(want) {
+        assert!(std::time::Instant::now() < deadline, "progress arrives");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// An update app whose download reports `progress`, then waits on the
+/// returned switch (or a cancel).
+fn downloading_app(
+    root: &Path,
+    progress: Option<(u64, Option<u64>)>,
+) -> (AuditApp, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let mut app = audit_app(root);
+    let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    app.gateway.dmg_progress = progress;
+    app.gateway.dmg_hold = Some(std::sync::Arc::clone(&hold));
+    app.stack = vec![Screen::Stats];
+    app.push(Screen::UpdatePrompt {
+        body: "gideon v9.9.9 is available.\nClick to Download, or Back for Not now.".into(),
+    })
+    .unwrap();
+    (app, hold)
+}
+
+#[test]
+fn the_update_download_is_a_progress_sheet_that_cancels() {
+    use std::sync::atomic::Ordering;
+    let tmp = tempfile::tempdir().unwrap();
+
+    // The size is known: a determinate bar, filled to the share received.
+    let (mut app, _hold) = downloading_app(tmp.path(), Some((12_400_000, Some(38_000_000))));
+    key(&mut app, DeskKey::Enter);
+    assert!(
+        app.desk_update_running(),
+        "Download starts it off the UI thread"
+    );
+    assert!(
+        matches!(app.stack.last(), Some(Screen::UpdatePrompt { .. })),
+        "no blank Kobo status page: the sheet stays"
+    );
+    await_progress(&app, (12_400_000, Some(38_000_000)));
+    app.render_current(RefreshMode::Partial).unwrap();
+    assert!(app.desk_dialog_open());
+    let g = app.desk_geom().unwrap();
+    let lay = app.desk_dialog_layout(&g).unwrap();
+    let screen = app.stack.last().unwrap().clone();
+    let (title, note, _, cancel) = app.dialog_words_now(&screen);
+    assert_eq!(title, "Downloading gideon v9.9.9\u{2026}");
+    assert_eq!(note, "12.4 MB of 38.0 MB");
+    assert_eq!(cancel, Some("Cancel"));
+    assert_eq!(lay.panel.y, g.toolbar.bottom(), "it hangs from the toolbar");
+    assert!(lay.action.is_empty(), "no default button, Cancel alone");
+    assert!(!lay.cancel.is_empty());
+    let b = lay.progress;
+    assert!(!b.is_empty(), "a progress bar");
+    let mid = b.y + b.h / 2;
+    // 12.4 of 38 MB is about a third: accent at a quarter, track at a half.
+    assert!(near(pixel(&app, b.x + b.w / 4, mid), ACCENT, 6));
+    assert!(near(pixel(&app, b.x + b.w / 2, mid), [0xE4; 3], 6));
+    // The window behind is dimmed.
+    assert!(pixel(&app, 5, g.height - 5)[0] < 0xC0);
+    // Return does nothing: it is not a default button.
+    key(&mut app, DeskKey::Enter);
+    assert!(app.desk_update_running());
+    // Esc cancels: the download stops and the window is back, with no
+    // message and no Forward into the sheet.
+    key(&mut app, DeskKey::Escape);
+    assert!(!app.desk_update_running());
+    assert!(matches!(app.stack.last(), Some(Screen::Stats)));
+    assert!(app.desk.as_ref().unwrap().forward.is_empty());
+    let saw = std::sync::Arc::clone(&app.gateway().dmg_saw_cancel);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !saw.load(Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "the job stops");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    app.desk_update_tick().unwrap();
+    assert!(matches!(app.stack.last(), Some(Screen::Stats)));
+
+    // No size: a sliding segment that moves on, and the Cancel button
+    // (⌘. too) cancels.
+    let (mut app, _hold) = downloading_app(tmp.path(), None);
+    key(&mut app, DeskKey::Enter);
+    await_progress(&app, (0, None));
+    let lay = app.desk_dialog_layout(&g).unwrap();
+    let b = lay.progress;
+    let mid = b.y + b.h / 2;
+    let row = |app: &AuditApp| -> Vec<bool> {
+        (b.x..b.right())
+            .map(|x| near(pixel(app, x, mid), ACCENT, 6))
+            .collect()
+    };
+    app.render_current(RefreshMode::Partial).unwrap();
+    let first = row(&app);
+    let lit = first.iter().filter(|&&on| on).count() as u32;
+    assert!(lit > 0 && lit < b.w / 2, "a segment, not a filled bar");
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    app.desk_update_tick().unwrap();
+    assert_ne!(row(&app), first, "the segment slides");
+    click(&mut app, lay.cancel.x + 5, lay.cancel.y + 5);
+    assert!(!app.desk_update_running());
+    assert!(matches!(app.stack.last(), Some(Screen::Stats)));
+    let (mut app, _hold) = downloading_app(tmp.path(), None);
+    key(&mut app, DeskKey::Enter);
+    route(
+        &mut app,
+        UiEvent::Key {
+            key: DeskKey::Char('.'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::NONE
+            },
+        },
+    );
+    assert!(!app.desk_update_running());
+    assert!(matches!(app.stack.last(), Some(Screen::Stats)));
+
+    // It finishes: the existing flow, the prompt gives way to the message,
+    // an alert sheet of its own.
+    let (mut app, hold) = downloading_app(tmp.path(), Some((5_000, Some(5_000))));
+    key(&mut app, DeskKey::Enter);
+    hold.store(false, Ordering::SeqCst);
+    finish_download(&mut app);
+    let Some(Screen::Message { title, body }) = app.stack.last() else {
+        panic!("the download's message, got {:?}", app.stack.last());
+    };
+    assert_eq!(title, "Updates");
+    assert!(
+        body.contains("gideon-desktop-macos-arm64-v9.9.9.dmg"),
+        "{body}"
+    );
+    assert_eq!(app.stack.len(), 2, "the prompt is gone");
+    assert!(app.desk_dialog_open());
+
+    // It fails: the failure is the alert sheet.
+    let (mut app, hold) = downloading_app(tmp.path(), None);
+    app.gateway.dmg_latest = None;
+    key(&mut app, DeskKey::Enter);
+    hold.store(false, Ordering::SeqCst);
+    finish_download(&mut app);
+    let Some(Screen::Message { body, .. }) = app.stack.last() else {
+        panic!("the failure message, got {:?}", app.stack.last());
+    };
+    assert!(body.starts_with("The download failed"), "{body}");
+    assert!(app.desk_dialog_open());
+    let lay = app.desk_dialog_layout(&g).unwrap();
+    assert!(lay.progress.is_empty(), "a plain alert again");
+}
+
 #[test]
 fn messages_and_the_update_prompt_are_alert_sheets_with_an_accent_default_button() {
     let tmp = tempfile::tempdir().unwrap();
@@ -418,6 +581,7 @@ fn messages_and_the_update_prompt_are_alert_sheets_with_an_accent_default_button
     app.push(prompt).unwrap();
     key(&mut app, DeskKey::Enter);
     assert_eq!(app.gateway().dmg_downloads.get(), 1);
+    finish_download(&mut app);
     // What the download says is an alert of its own.
     assert!(matches!(app.stack.last(), Some(Screen::Message { title, .. }) if title == "Updates"));
     assert!(app.desk_dialog_open());

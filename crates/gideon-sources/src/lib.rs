@@ -19,7 +19,7 @@ pub mod update;
 
 pub use cleanup::{plan_finished_cleanup, run_finished_cleanup, CleanupCandidate, CleanupSummary};
 pub use download::pages_to_cbz;
-pub use fetch::{FakeFetcher, FetchPolicy, Fetcher, UreqFetcher};
+pub use fetch::{FakeFetcher, FetchPolicy, Fetcher, Transfer, UreqFetcher};
 pub use list::{
     parse_source_list, resolve_icon_url, resolve_package_url, SourceInformation, SourceLists,
     DEFAULT_SOURCE_LISTS,
@@ -35,6 +35,10 @@ pub enum Error {
     /// can show it verbatim instead of a raw library error.
     #[error("no network connection — check that Wi-Fi is on, then try again")]
     Offline,
+
+    /// The user stopped a download (see [`fetch::Transfer::cancel`]).
+    #[error("the download was cancelled")]
+    Cancelled,
 
     #[error("failed to fetch {url}: {message}")]
     Fetch { url: String, message: String },

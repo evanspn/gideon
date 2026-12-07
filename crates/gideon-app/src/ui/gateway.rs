@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use gideon_aidoku::source::Source;
 use gideon_sources::update::UpdateAsset;
 use gideon_sources::{catalog, opds};
-use gideon_sources::{Fetcher, UreqFetcher};
+use gideon_sources::{Fetcher, Transfer, UreqFetcher};
 use url::Url;
 
 use crate::manga;
@@ -228,7 +228,18 @@ pub trait SourceGateway {
     fn download_dmg_update(&self) -> Result<(String, PathBuf)> {
         anyhow::bail!("desktop updates are not supported by this gateway")
     }
+
+    /// Desktop: the same download, as a job to run off the UI thread. It
+    /// reports its progress into the [`Transfer`] it is given and stops,
+    /// with [`gideon_sources::Error::Cancelled`], once that is cancelled.
+    fn dmg_update_job(&self) -> DmgJob {
+        Box::new(|_| anyhow::bail!("desktop updates are not supported by this gateway"))
+    }
 }
+
+/// A desktop update download to run on its own thread (see
+/// [`SourceGateway::dmg_update_job`]): the version and the saved file.
+pub type DmgJob = Box<dyn FnOnce(&Transfer) -> Result<(String, PathBuf)> + Send>;
 
 /// Result of a desktop (.dmg) update check.
 #[derive(Debug, Clone, PartialEq)]
@@ -579,19 +590,29 @@ impl SourceGateway for AidokuGateway {
     }
 
     fn download_dmg_update(&self) -> Result<(String, PathBuf)> {
-        use gideon_sources::update;
-        let Some(release) = latest_release_for(UpdateAsset::MacDmg, &desktop_version())? else {
-            anyhow::bail!("no newer release to download");
-        };
-        let home = std::env::var_os("HOME").context("HOME is not set")?;
-        let dir = update::downloads_dir(Path::new(&home));
-        let path = update::download_dmg(&UreqFetcher::new(), &release, &dir)?;
-        // Finder mounts it and shows the drag-to-Applications window. The
-        // app wrote the file itself, so it carries no quarantine flag.
-        if let Err(e) = std::process::Command::new("open").arg(&path).spawn() {
-            eprintln!("gideon: couldn't open {}: {e}", path.display());
-        }
-        Ok((release.version, path))
+        (self.dmg_update_job())(&Transfer::new())
+    }
+
+    fn dmg_update_job(&self) -> DmgJob {
+        Box::new(|transfer| {
+            use gideon_sources::update;
+            let Some(release) = latest_release_for(UpdateAsset::MacDmg, &desktop_version())? else {
+                anyhow::bail!("no newer release to download");
+            };
+            let home = std::env::var_os("HOME").context("HOME is not set")?;
+            let dir = update::downloads_dir(Path::new(&home));
+            let bytes = UreqFetcher::new().get_with_transfer(&release.asset_url, transfer)?;
+            if transfer.is_cancelled() {
+                return Err(gideon_sources::Error::Cancelled.into());
+            }
+            let path = update::save_dmg(&release, &bytes, &dir)?;
+            // Finder mounts it and shows the drag-to-Applications window. The
+            // app wrote the file itself, so it carries no quarantine flag.
+            if let Err(e) = std::process::Command::new("open").arg(&path).spawn() {
+                eprintln!("gideon: couldn't open {}: {e}", path.display());
+            }
+            Ok((release.version, path))
+        })
     }
 
     fn metadata_fetcher(&self) -> Option<Box<dyn Fetcher + Send>> {

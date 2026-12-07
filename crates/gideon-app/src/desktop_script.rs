@@ -30,6 +30,8 @@
 //! expect-flushes full|partial # every flush since the last input began
 //! expect-pixel X Y #rrggbb [tol]
 //! expect-changed              # the newest frame differs from the last shot
+//! wait-pixel X Y #rrggbb [tol] [timeout_ms]  # until a frame has it there
+//!                             # (default 10000; for work of unknown length)
 //! quit
 //! ```
 //!
@@ -56,6 +58,8 @@ const SWIPE_MS: u64 = 300;
 const HOLD_MS: u64 = 1000;
 /// Default `wait-frame` timeout.
 const WAIT_FRAME_MS: u64 = 5000;
+/// Default `wait-pixel` timeout.
+const WAIT_PIXEL_MS: u64 = 10_000;
 /// A step of a `swipe`: one motion report per (roughly) display frame.
 const SWIPE_STEP: Duration = Duration::from_millis(16);
 /// After a flush, wait this long for more before calling the screen
@@ -109,6 +113,14 @@ pub enum Command {
         tol: u8,
     },
     ExpectChanged,
+    /// Wait until the newest frame has `rgb` at (x, y), or fail.
+    WaitPixel {
+        x: u32,
+        y: u32,
+        rgb: u32,
+        tol: u8,
+        ms: u64,
+    },
     Quit,
     RightClick {
         x: u32,
@@ -421,6 +433,22 @@ fn parse_command(text: &str) -> std::result::Result<Command, String> {
                 tol: u8::try_from(tol).map_err(|_| "expect-pixel: tolerance is 0-255")?,
             }
         }
+        "wait-pixel" => {
+            arity(3, 5)?;
+            let hex = args[2]
+                .strip_prefix('#')
+                .filter(|h| h.len() == 6)
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .ok_or_else(|| format!("wait-pixel: {:?} is not #rrggbb", args[2]))?;
+            let tol = optional(3, "tolerance", 0)?;
+            Command::WaitPixel {
+                x: coord(0, "x")?,
+                y: coord(1, "y")?,
+                rgb: hex,
+                tol: u8::try_from(tol).map_err(|_| "wait-pixel: tolerance is 0-255")?,
+                ms: optional(4, "timeout", WAIT_PIXEL_MS)?,
+            }
+        }
         "expect-changed" => {
             arity(0, 0)?;
             Command::ExpectChanged
@@ -432,6 +460,15 @@ fn parse_command(text: &str) -> std::result::Result<Command, String> {
         other => return Err(format!("unknown command {other:?}")),
     };
     Ok(command)
+}
+
+/// Whether two `0xRRGGBB` colours are within `tol` in every channel.
+fn pixel_close(got: u32, want: u32, tol: u8) -> bool {
+    [16, 8, 0].iter().all(|&shift| {
+        let a = (got >> shift) & 0xFF;
+        let b = (want >> shift) & 0xFF;
+        a.abs_diff(b) <= u32::from(tol)
+    })
 }
 
 /// Every flush the app makes, as the script sees it.
@@ -761,16 +798,33 @@ impl<'a> Runner<'a> {
                 self.check_point(x, y)?;
                 let frame = self.frame()?;
                 let got = frame.pixels[(y * frame.width + x) as usize];
-                let close = [16, 8, 0].iter().all(|&shift| {
-                    let a = (got >> shift) & 0xFF;
-                    let b = (rgb >> shift) & 0xFF;
-                    a.abs_diff(b) <= u32::from(tol)
-                });
-                if !close {
+                if !pixel_close(got, rgb, tol) {
                     return Err(format!(
                         "pixel ({x}, {y}) is #{got:06x}, expected #{rgb:06x} (tolerance {tol})"
                     ));
                 }
+            }
+            Command::WaitPixel { x, y, rgb, tol, ms } => {
+                self.check_point(x, y)?;
+                let deadline = Instant::now() + Duration::from_millis(ms);
+                loop {
+                    let got = self
+                        .watch
+                        .latest()
+                        .map(|f| f.pixels[(y * f.width + x) as usize]);
+                    if got.is_some_and(|got| pixel_close(got, rgb, tol)) {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        let got = got.map_or("no frame".into(), |g| format!("#{g:06x}"));
+                        return Err(format!(
+                            "pixel ({x}, {y}) is {got} after {ms} ms, waited for #{rgb:06x} \
+                             (tolerance {tol})"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                self.seen = self.watch.flushes();
             }
             Command::ExpectChanged => {
                 let frame = self.frame()?;
@@ -940,6 +994,26 @@ mod tests {
             }
         );
         assert_eq!(one("expect-changed"), Command::ExpectChanged);
+        assert_eq!(
+            one("wait-pixel 1 2 #a85f38 8 20000"),
+            Command::WaitPixel {
+                x: 1,
+                y: 2,
+                rgb: 0xA85F38,
+                tol: 8,
+                ms: 20_000
+            }
+        );
+        assert_eq!(
+            one("wait-pixel 1 2 #000000"),
+            Command::WaitPixel {
+                x: 1,
+                y: 2,
+                rgb: 0,
+                tol: 0,
+                ms: WAIT_PIXEL_MS
+            }
+        );
         assert_eq!(one("quit"), Command::Quit);
         assert_eq!(one("rclick 5 6"), Command::RightClick { x: 5, y: 6 });
         assert_eq!(one("hover 5 6"), Command::Hover { x: 5, y: 6 });
