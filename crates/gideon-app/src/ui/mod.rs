@@ -3419,11 +3419,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if matches!(self.sheet, Some(Sheet::QuickSettings)) {
             return self.overlay_quick_settings(canvas);
         }
+        // The desktop draws these as popovers over the window instead
+        // (`desk::sheets`, `desk::chrome`).
+        if self.layout.desk
+            && matches!(
+                self.sheet,
+                Some(Sheet::BookDownload { .. } | Sheet::SavedWord { .. })
+            )
+        {
+            return;
+        }
         if matches!(self.sheet, Some(Sheet::BookDownload { .. })) {
             return self.overlay_book_download(canvas);
         }
-        // The desktop draws these as a popover over the window instead
-        // (`desk::chrome`).
         if self.text_popover_open() {
             return;
         }
@@ -3767,6 +3775,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if rows.get(index).is_none() {
             return Ok(Flow::Continue);
         }
+        self.tap_sheet_row(index)
+    }
+
+    /// Row `index` of the open sheet ([`Self::sheet_rows`]) was chosen: on
+    /// the Kobo by a tap, on the desktop from the menu it is shown as.
+    fn tap_sheet_row(&mut self, index: usize) -> Result<Flow> {
         match self.sheet.clone() {
             Some(Sheet::Book {
                 entry,
@@ -8785,6 +8799,25 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 );
             } else {
                 for source in &sources {
+                    // The desktop lists them as rows (it scrolls, so all of
+                    // them): the name, a chevron, a hairline under each.
+                    if l.desk {
+                        let ty = y + line_h.saturating_sub(l.text_px as u32 + 4) / 2;
+                        draw_text(&mut layer, l.pad, ty, l.text_px, &source.name, inner, true);
+                        let cw = measure_text(l.text_px, "\u{203A}", false);
+                        draw_text(
+                            &mut layer,
+                            (l.pad + inner).saturating_sub(cw),
+                            ty,
+                            l.text_px,
+                            "\u{203A}",
+                            cw + 1,
+                            false,
+                        );
+                        hline(&mut layer, y + line_h - 1, 0xE3);
+                        y += line_h;
+                        continue;
+                    }
                     if y + line_h > l.nav_top() {
                         break;
                     }
@@ -8830,6 +8863,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// One line per source in the strip. Small, because the strip is a
     /// reference, not the main event — but a finger still has to hit it.
     fn discover_source_line_h(&self) -> u32 {
+        // The desktop's are list rows.
+        if self.layout.desk {
+            return self.layout.row_h;
+        }
         self.layout.row_h * 3 / 4
     }
 

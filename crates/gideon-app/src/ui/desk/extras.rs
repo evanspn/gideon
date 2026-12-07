@@ -13,6 +13,26 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What `open` would be asked to open; recorded instead in tests.
+    pub(in crate::ui) static OPENED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Open `path` in the app the Mac opens its kind of file with (Preview,
+/// for a PDF).
+fn open_with_default_app(path: &Path) {
+    #[cfg(test)]
+    OPENED.with(|r| r.borrow_mut().push(path.to_path_buf()));
+    #[cfg(all(not(test), target_os = "macos"))]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(not(test), not(target_os = "macos")))]
+    let _ = path;
+}
+
 /// Select `path` in a Finder window.
 fn reveal_in_finder(path: &Path) {
     #[cfg(test)]
@@ -117,6 +137,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             reveal_in_finder(&path);
         }
         // The menu closed over a window that did not move.
+        self.render_current(RefreshMode::Partial)?;
+        Ok(Flow::Continue)
+    }
+
+    /// A book gideon does not read (a PDF), in the Mac's own app for it.
+    pub(in crate::ui) fn desk_open_file(&mut self, entry: &Entry) -> Result<Flow> {
+        if let Some(path) = self.desk_entry_path(entry) {
+            open_with_default_app(&path);
+        }
         self.render_current(RefreshMode::Partial)?;
         Ok(Flow::Continue)
     }

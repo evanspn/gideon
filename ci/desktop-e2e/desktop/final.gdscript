@@ -1,0 +1,107 @@
+# fixture: --long --pdf --words
+# The last Kobo screens gone from the desktop layout at 1440x900: a PDF's
+# actions and a delete's confirmation are menus at the click, a text
+# selection's highlight choices are a menu at the end of the drag, the
+# typed screens are sheets over the dimmed window, Discover and the long
+# lists start at the top of the window (no blank strip). Ink & Rust accent
+# #a85f38, wash #f2e7e2.
+
+# A PDF: Return opens its menu under the row, "Open with Default App" first.
+dkey cmd+3
+wait-frame
+dkey cmd+f
+wait-frame
+type "Moss"
+wait-frame
+dkey enter
+wait-frame
+tap 600 85
+wait-frame
+dkey enter
+wait-frame
+expect-flush partial
+shot pdf.png
+expect-pixel 274 129 #a85f38 8
+expect-pixel 460 138 #f2e7e2 8
+# Delete this book: the confirmation, a menu where it was chosen.
+dkey down
+wait-frame
+dkey down
+wait-frame
+dkey enter
+wait-frame
+shot pdf-delete.png
+expect-pixel 278 190 #a85f38 8
+dkey esc
+wait-frame
+
+# A selection in a book: hold, drag, and the highlight menu at the drag's
+# end; Esc takes it and the selection away.
+dkey cmd+f
+wait-frame
+dkey cmd+a
+type "Long Field"
+wait-frame
+dkey enter
+wait-frame
+tap 600 85
+wait-frame
+dkey enter
+wait-frame
+select 200 148 560 172
+wait-frame
+shot highlight.png
+expect-pixel 300 130 #000000 8
+expect-pixel 566 186 #a85f38 8
+dkey esc
+wait-frame
+expect-flush full
+shot highlight-closed.png
+expect-pixel 300 130 #ffffff 8
+expect-pixel 566 186 #ffffff 8
+dkey cmd+[
+wait-frame
+
+# Discover: the cards start under the toolbar, with no blank strip.
+dkey cmd+4
+wait-frame
+shot discover.png
+expect-pixel 233 60 #a85f38 8
+
+# Long Road's 60 chapters: the first row is at the top of the window.
+dkey cmd+2
+wait-frame
+dkey cmd+f
+wait-frame
+type "Long"
+wait-frame
+tap 600 80
+wait-frame
+tap 1326 258
+wait-frame
+shot chapters.png
+scroll 800 400 500
+wait-frame
+expect-flush partial
+expect-changed
+
+# New profile: a sheet under the toolbar, the window dimmed behind it;
+# Return creates it.
+tap 100 877
+wait-frame
+dkey up
+wait-frame
+dkey up
+wait-frame
+dkey enter
+wait-frame
+type "Club"
+wait-frame
+shot new-profile.png
+expect-pixel 700 46 #a85f38 8
+expect-pixel 100 600 #999999 8
+dkey enter
+wait-frame
+shot new-profile-done.png
+expect-pixel 100 600 #ffffff 8
+quit

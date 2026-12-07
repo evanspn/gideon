@@ -96,16 +96,9 @@ fn a_long_chapter_list_scrolls_by_the_pixel_with_no_pager() {
     assert_eq!(app.desk_list_rows(), Some(60));
     assert!(app.desk_list_max_scroll() > 0);
 
-    // No "‹ 1/3 ›": the strip over the rows is blank, at every column.
-    let g = app.desk_geom().unwrap();
-    let strip_y = g.content.y + l.title_h / 2;
-    for x in (g.content.x..g.content.right()).step_by(4) {
-        assert_eq!(
-            app.display().pixel(x, strip_y),
-            0xFF,
-            "nothing drawn in the strip at x={x}"
-        );
-    }
+    // No "‹ 1/3 ›" and no strip it sat in: the first row is at the top
+    // of the window (`desk_final` checks the pixels).
+    assert_eq!(app.desk_list_point(10, 2), Some((10, l.title_h + 2)));
 
     // The wheel moves it by exactly what it is given, partially.
     app.display_mut().flushes.clear();
@@ -126,7 +119,7 @@ fn a_long_chapter_list_scrolls_by_the_pixel_with_no_pager() {
     // A click lands on the row drawn under it, on whatever Kobo page
     // holds it.
     let per = l.rows_per_page();
-    let scroll = l.title_h + 20 * l.row_h - 7;
+    let scroll = 20 * l.row_h - 7;
     app.desk_set_list_scroll(scroll);
     let (_, y) = app.desk_list_point(10, 12).unwrap();
     let k = 20 + ((12 - 7) / l.row_h) as usize;

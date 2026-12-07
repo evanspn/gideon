@@ -352,7 +352,7 @@ pub(in crate::ui) fn entry_spec(screen: &Screen) -> Option<(&'static str, bool)>
 }
 
 /// The text a text-entry screen edits.
-fn entry_text(screen: &mut Screen) -> Option<&mut String> {
+pub(super) fn entry_text(screen: &mut Screen) -> Option<&mut String> {
     match screen {
         Screen::Search { query, .. } | Screen::BookSearch { query, .. } => Some(query),
         Screen::NewProfile { name } | Screen::ConvertDefault { name } => Some(name),
@@ -366,7 +366,7 @@ fn entry_text(screen: &mut Screen) -> Option<&mut String> {
 }
 
 /// What a field shows: its text, or a password's mask.
-fn shown(text: &str, masked: bool) -> String {
+pub(super) fn shown(text: &str, masked: bool) -> String {
     if masked {
         text.chars().map(|_| MASK).collect()
     } else {
@@ -376,7 +376,7 @@ fn shown(text: &str, masked: bool) -> String {
 
 /// `byte` in `text` as the matching byte offset in `shown` (the same
 /// character count; a mask is one character per character).
-fn shown_offset(text: &str, shown: &str, byte: usize) -> usize {
+pub(super) fn shown_offset(text: &str, shown: &str, byte: usize) -> usize {
     let n = text[..byte.min(text.len())].chars().count();
     shown.char_indices().nth(n).map_or(shown.len(), |(i, _)| i)
 }
@@ -384,7 +384,7 @@ fn shown_offset(text: &str, shown: &str, byte: usize) -> usize {
 /// The part of `shown` a field of width `room` shows, as a byte range, so
 /// the caret at `caret` (a byte offset into `shown`) stays in view: the
 /// start while it fits, else scrolled just far enough.
-fn visible(px: f32, shown: &str, caret: usize, room: u32) -> (usize, usize) {
+pub(super) fn visible(px: f32, shown: &str, caret: usize, room: u32) -> (usize, usize) {
     let mut start = 0;
     while start < caret && measure_text(px, &shown[start..caret], false) > room {
         start = next_char(shown, start);
@@ -401,7 +401,7 @@ fn visible(px: f32, shown: &str, caret: usize, room: u32) -> (usize, usize) {
 }
 
 /// The caret position nearest `x` pixels into a field's visible text.
-fn offset_at(px: f32, shown: &str, start: usize, x: u32) -> usize {
+pub(super) fn offset_at(px: f32, shown: &str, start: usize, x: u32) -> usize {
     let mut best = start;
     let mut i = start;
     while i < shown.len() {
@@ -418,7 +418,7 @@ fn offset_at(px: f32, shown: &str, start: usize, x: u32) -> usize {
 }
 
 /// A field's text in `shown` back to the byte offset in `text`.
-fn text_offset(text: &str, shown: &str, byte: usize) -> usize {
+pub(super) fn text_offset(text: &str, shown: &str, byte: usize) -> usize {
     let n = shown[..byte.min(shown.len())].chars().count();
     text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)
 }

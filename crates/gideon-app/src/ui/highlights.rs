@@ -560,7 +560,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         widgets::overlay_ink(canvas, &p.ink);
     }
 
-    fn close_highlight_sheet(&mut self) -> Result<Flow> {
+    pub(super) fn close_highlight_sheet(&mut self) -> Result<Flow> {
         self.sheet = None;
         self.selection = None;
         // The sheet held part of the page stale, and the page's bands may
@@ -579,11 +579,45 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if y < top {
             return self.close_highlight_sheet();
         }
+        if let Some(c) = colors.iter().position(|r| hit(*r, x, y)) {
+            return self.highlight_pick(c, existing);
+        }
+        if let Some(a) = actions.iter().position(|r| hit(*r, x, y)) {
+            return self.highlight_pick(3 + a, existing);
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// The highlight sheet's choices, in order: the three colours, then its
+    /// two actions (Define / Add a note, or Add / Edit note and Remove).
+    /// The labels, for the desktop's menu.
+    pub(super) fn highlight_choices(&self, existing: Option<usize>) -> Vec<String> {
+        let (_, current) = self.highlight_subject(existing);
+        let mut out: Vec<String> = gideon_core::HIGHLIGHT_COLORS
+            .iter()
+            .map(|c| title_case(c))
+            .collect();
+        let (left, right) = match &current {
+            Some(h) if !h.note.is_empty() => ("Edit note\u{2026}", "Remove"),
+            Some(_) => ("Add a note\u{2026}", "Remove"),
+            None => ("Define", "Add a note\u{2026}"),
+        };
+        out.push(left.to_string());
+        out.push(right.to_string());
+        out
+    }
+
+    /// The highlight in question's current colour, if it is saved.
+    pub(super) fn highlight_color_now(&self, existing: Option<usize>) -> Option<String> {
+        self.highlight_subject(existing).1.map(|h| h.color)
+    }
+
+    /// Do choice `i` of [`Self::highlight_choices`].
+    pub(super) fn highlight_pick(&mut self, i: usize, existing: Option<usize>) -> Result<Flow> {
         let Some((key, _)) = self.reader_book() else {
             return self.close_highlight_sheet();
         };
-        if let Some(c) = colors.iter().position(|r| hit(*r, x, y)) {
-            let color = gideon_core::HIGHLIGHT_COLORS[c];
+        if let Some(&color) = gideon_core::HIGHLIGHT_COLORS.get(i) {
             match existing {
                 Some(i) => {
                     let mut places = gideon_core::BookPlaces::load(&self.books_dir);
@@ -596,7 +630,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             }
             return self.close_highlight_sheet();
         }
-        if hit(actions[0], x, y) {
+        if i == 3 {
             return match existing {
                 // Define: the first word of the selection.
                 None => {
@@ -613,7 +647,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 Some(i) => self.open_highlight_note(i),
             };
         }
-        if hit(actions[1], x, y) {
+        if i == 4 {
             return match existing {
                 // Add a note: keep it (yellow, the first colour), then type.
                 None => match self.save_selection(gideon_core::HIGHLIGHT_COLORS[0]) {

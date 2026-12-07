@@ -13,6 +13,7 @@
 //! tap X Y                     # a click: down, 60 ms, up
 //! swipe X1 Y1 X2 Y2 [ms]      # a drag (default 300 ms)
 //! hold X Y [ms]               # a long-press (default 1000 ms)
+//! select X1 Y1 X2 Y2          # a long-press at 1, then a drag to 2 (text)
 //! key left|right|up|down|pageup|pagedown|space|enter|esc
 //! rclick X Y                  # desktop layout: a right-click
 //! hover X Y                   # desktop layout: the pointer moves here
@@ -89,6 +90,11 @@ pub enum Command {
         x: u32,
         y: u32,
         ms: u64,
+    },
+    /// Press and hold, then drag: a text selection.
+    Select {
+        from: (u32, u32),
+        to: (u32, u32),
     },
     Key(Key),
     Wait(u64),
@@ -301,6 +307,13 @@ fn parse_command(text: &str) -> std::result::Result<Command, String> {
                 x: coord(0, "x")?,
                 y: coord(1, "y")?,
                 ms: optional(2, "duration", HOLD_MS)?,
+            }
+        }
+        "select" => {
+            arity(4, 4)?;
+            Command::Select {
+                from: (coord(0, "x1")?, coord(1, "y1")?),
+                to: (coord(2, "x2")?, coord(3, "y2")?),
             }
         }
         "rclick" => {
@@ -619,6 +632,28 @@ impl<'a> Runner<'a> {
                 };
                 for i in 1..=steps {
                     std::thread::sleep(Duration::from_millis(ms / steps));
+                    self.send(PointerEvent::Move {
+                        x: lerp(from.0, to.0, i),
+                        y: lerp(from.1, to.1, i),
+                    })?;
+                }
+                self.send(PointerEvent::Up { x: to.0, y: to.1 })?;
+            }
+            Command::Select { from, to } => {
+                self.check_point(from.0, from.1)?;
+                self.check_point(to.0, to.1)?;
+                self.input_begins();
+                self.send(PointerEvent::Down {
+                    x: from.0,
+                    y: from.1,
+                })?;
+                std::thread::sleep(Duration::from_millis(HOLD_MS));
+                let steps = (SWIPE_MS / SWIPE_STEP.as_millis() as u64).max(1);
+                let lerp = |a: u32, b: u32, i: u64| -> u32 {
+                    (i64::from(a) + (i64::from(b) - i64::from(a)) * i as i64 / steps as i64) as u32
+                };
+                for i in 1..=steps {
+                    std::thread::sleep(SWIPE_STEP);
                     self.send(PointerEvent::Move {
                         x: lerp(from.0, to.0, i),
                         y: lerp(from.1, to.1, i),

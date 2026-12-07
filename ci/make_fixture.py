@@ -17,6 +17,12 @@ chapter list is longer than any window and has to scroll.
 
 --sends (with --rich) queues two sends from the web (the bell's list):
 <output-dir>/.gideon/sends.json, as a sync would have cached it.
+
+--pdf adds a PDF beside the books (Books/Rosa Lind/Field Guide to Moss.pdf),
+which gideon lists but does not read.
+
+--words saves 40 looked-up words (Books/.gideon-words.json), so the Words
+list is longer than any window and has to scroll.
 """
 
 import json
@@ -217,6 +223,10 @@ def epub(path: str, title: str, author: str, cover: bytes = b"", paragraphs: lis
             z.writestr("OEBPS/Images/cover.png", cover)
 
 
+WORDS = ["lantern", "harbour", "meadow", "quill", "ember", "tide", "bramble", "cinder",
+         "fathom", "gale"]
+
+
 LONG_SERIES = ("Long Road", 60, 0, "Publishing", 7.9, ["Adventure"],
                ((70, 50, 30), (230, 210, 180), (40, 120, 160)))
 
@@ -370,6 +380,30 @@ def main() -> None:
         os.makedirs(os.path.join(out_dir, ".gideon"), exist_ok=True)
         with open(os.path.join(out_dir, ".gideon", "sends.json"), "w") as f:
             json.dump(sends, f)
+    books_root = os.path.join(os.path.dirname(out_dir.rstrip("/")), "Books")
+    if "--pdf" in sys.argv[2:]:
+        d = os.path.join(books_root, "Rosa Lind")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "Field Guide to Moss.pdf"), "wb") as f:
+            f.write(b"%PDF-1.4\n%%EOF\n")
+    if "--words" in sys.argv[2:]:
+        now = int(time.time())
+        words = [
+            {
+                "word": f"{w}{'' if i < len(WORDS) else i}",
+                "gloss": f"a sample definition of {w}",
+                "context": f"The {w} was there all along.",
+                "book": "Kurt Vonnegut/book-0001.epub",
+                "title": "Slaughterhouse-Five",
+                "chapter": 0,
+                "block": 1,
+                "saved_at": now - 600 * i,
+            }
+            for i, w in enumerate((WORDS * 4)[:40])
+        ]
+        os.makedirs(books_root, exist_ok=True)
+        with open(os.path.join(books_root, ".gideon-words.json"), "w") as f:
+            json.dump({"words": words}, f)
 
 
 if __name__ == "__main__":
