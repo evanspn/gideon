@@ -14,6 +14,7 @@ use super::gateway::{BookEntry, BookFeed, BookOpened, SearchLink};
 use super::*;
 
 mod desk_dark;
+mod desk_extras;
 mod desk_layout;
 mod desk_phase2;
 mod desk_text;

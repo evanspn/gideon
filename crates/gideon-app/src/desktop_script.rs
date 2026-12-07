@@ -123,6 +123,9 @@ pub enum Command {
     Appearance(bool),
     /// Typed text, a key per character, as the window sends them.
     Type(String),
+    /// Files dropped on the window (paths as written, relative to the
+    /// directory gideon runs in).
+    Drop(Vec<PathBuf>),
 }
 
 /// `[cmd+][alt+][shift+][ctrl+]NAME` for `dkey`.
@@ -332,6 +335,12 @@ fn parse_command(text: &str) -> std::result::Result<Command, String> {
                 other => return Err(format!("appearance: {other:?} is not dark or light")),
             })
         }
+        "drop" => {
+            if args.is_empty() {
+                return Err("drop: expected one or more files".into());
+            }
+            Command::Drop(args.iter().map(PathBuf::from).collect())
+        }
         "dkey" => {
             arity(1, 1)?;
             let (key, mods) = parse_desk_key(args[0])?;
@@ -498,6 +507,8 @@ pub struct Runner<'a> {
     input_mark: u64,
     /// Pixels of the last `shot` (or of the settled first frame).
     reference: Option<Vec<u32>>,
+    /// The manga library, for `drop`.
+    library: Option<PathBuf>,
 }
 
 impl<'a> Runner<'a> {
@@ -515,7 +526,14 @@ impl<'a> Runner<'a> {
             seen: 0,
             input_mark: 0,
             reference: None,
+            library: None,
         }
+    }
+
+    /// The manga library the app runs on, for `drop`.
+    pub fn with_library(mut self, library: PathBuf) -> Self {
+        self.library = Some(library);
+        self
     }
 
     /// Run every line. The sender is dropped on return, which (once the
@@ -658,6 +676,15 @@ impl<'a> Runner<'a> {
                     // About a fast typist's pace, so each key repaints.
                     std::thread::sleep(Duration::from_millis(15));
                 }
+            }
+            Command::Drop(ref files) => {
+                let library = self
+                    .library
+                    .clone()
+                    .ok_or("drop: no library to import into")?;
+                self.input_begins();
+                // What the window does with a drop, on this thread.
+                self.send(crate::desktop::import_dropped(files, &library))?;
             }
             Command::Wait(ms) => std::thread::sleep(Duration::from_millis(ms)),
             Command::WaitFrame(ms) => {

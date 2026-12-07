@@ -438,6 +438,7 @@ fn run_script_headless(
     job: ScriptJob,
     first_frame: Option<&Path>,
 ) -> Result<()> {
+    let script_library = library.clone();
     let watch = Arc::new(desktop_script::FrameWatch::default());
     let first: Arc<Mutex<Option<Frame>>> = Arc::default();
     let (sender, input) = input_channel();
@@ -463,8 +464,9 @@ fn run_script_headless(
         )?
     };
     let panel = (profile.width, profile.height);
-    let result =
-        desktop_script::Runner::new(sender, &watch, job.out_dir.clone(), panel).run(&job.lines);
+    let result = desktop_script::Runner::new(sender, &watch, job.out_dir.clone(), panel)
+        .with_library(script_library)
+        .run(&job.lines);
     // The runner dropped the only sender: the app is winding down.
     let app = join_within(worker, CLOSE_GRACE);
     if let (Some(out), Some(frame)) = (first_frame, first.lock().unwrap().take()) {
@@ -777,6 +779,8 @@ fn run_window(
         launch_update_check: true,
         ..AppLayout::fixed(layout)
     };
+    // The app thread takes `library`; the window and a script import into it.
+    let window_library = library.clone();
     let scale = app_layout.scale.clone();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     {
@@ -841,12 +845,14 @@ fn run_window(
             let out_dir = job.out_dir.clone();
             let panel = (profile.width, profile.height);
             let done = proxy.clone();
+            let script_library = window_library.clone();
             Some(
                 std::thread::Builder::new()
                     .name("gideon-script".into())
                     .spawn(move || {
-                        let result =
-                            desktop_script::Runner::new(sender, &watch, out_dir, panel).run(&lines);
+                        let result = desktop_script::Runner::new(sender, &watch, out_dir, panel)
+                            .with_library(script_library)
+                            .run(&lines);
                         let _ = done.send_event(UserEvent::ScriptDone);
                         result
                     })?,
@@ -886,6 +892,8 @@ fn run_window(
         next_test_size: None,
         desktop: layout == Layout::Desktop,
         ui_scale: scale,
+        library: window_library,
+        dropped: Vec::new(),
         _proxy: proxy,
     };
     event_loop.run_app(&mut window_app)?;
@@ -1147,6 +1155,20 @@ impl ResizeDebounce {
     }
 }
 
+/// Copy dropped files into the library and say what arrived, as the app
+/// hears it. Shared by the window and the `drop` script command.
+pub(crate) fn import_dropped(files: &[PathBuf], library: &Path) -> PointerEvent {
+    let books = ui::books_dir_for(library);
+    let got = crate::import::import_files(files, library, &books);
+    for (file, why) in &got.skipped {
+        eprintln!("gideon: not imported: {} ({why})", file.display());
+    }
+    PointerEvent::Imported {
+        manga: u32::try_from(got.manga).unwrap_or(u32::MAX),
+        books: u32::try_from(got.books).unwrap_or(u32::MAX),
+    }
+}
+
 /// What the app thread tells the window.
 #[derive(Debug)]
 enum UserEvent {
@@ -1211,6 +1233,11 @@ struct WindowApp {
     desktop: bool,
     /// The window's scale factor, for the desktop layout's points.
     ui_scale: SharedScale,
+    /// The manga library, where dropped files are copied.
+    library: PathBuf,
+    /// Files dropped since the event loop last went idle: one drag of
+    /// several files is one import.
+    dropped: Vec<PathBuf>,
     _proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -1732,6 +1759,23 @@ impl ApplicationHandler<UserEvent> for WindowApp {
         }
     }
 
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.dropped.is_empty() {
+            return;
+        }
+        let files = std::mem::take(&mut self.dropped);
+        let Some(sender) = self.sender.clone() else {
+            return;
+        };
+        let library = self.library.clone();
+        // Copying a large archive must not stall the window.
+        let _ = std::thread::Builder::new()
+            .name("gideon-import".into())
+            .spawn(move || {
+                sender.send(import_dropped(&files, &library));
+            });
+    }
+
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached { .. } = cause {
             if let Some(since) = self.closing_since {
@@ -1780,6 +1824,7 @@ impl ApplicationHandler<UserEvent> for WindowApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => self.close(event_loop),
+            WindowEvent::DroppedFile(path) if self.desktop => self.dropped.push(path),
             WindowEvent::RedrawRequested => self.redraw(),
             // A move to a screen with another scale factor changes the
             // physical size too (a Resized follows): re-render sharp.

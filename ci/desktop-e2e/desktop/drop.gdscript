@@ -1,0 +1,14 @@
+# Dropping a .cbz on the window copies it into the library and shows the
+# Manga list, with a note at the foot of the window ("Added 1 manga").
+dkey cmd+4
+wait-frame
+drop ci/desktop-e2e/drop/Dropped.cbz
+wait-frame
+shot dropped.png
+# The note: a black pill centred under the content, white text.
+expect-pixel 770 855 #000000 8
+# The next click puts it away.
+tap 1000 600
+wait-frame
+expect-pixel 770 855 #ffffff 8
+quit

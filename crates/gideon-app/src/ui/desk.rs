@@ -33,6 +33,7 @@ use super::*;
 
 pub(super) mod appearance;
 mod book;
+pub(super) mod extras;
 pub(super) mod field;
 pub(super) mod reader;
 pub(super) mod today;
@@ -451,6 +452,12 @@ pub(super) enum MenuAction {
     SeriesSheet(usize),
     /// One of a book sheet's rows, by its label (`book_file_action`).
     Book(String),
+    /// Select the series folder or book file in Finder.
+    ShowInFinder,
+    /// Finish every chapter of the series.
+    MarkSeriesRead,
+    /// Fetch the next N chapters past the furthest one downloaded.
+    DownloadNext(usize),
 }
 
 /// An open context menu: the Kobo long-press sheet's actions at the
@@ -545,6 +552,9 @@ pub(super) struct DeskState {
     pub forward: Vec<Screen>,
     /// The next push is ⌘] itself, which must not clear `forward`.
     pub going_forward: bool,
+    /// A one-line note at the foot of the window (what an action did),
+    /// until the next click or key.
+    pub notice: Option<String>,
     /// `DeskPrefs::book_columns == "two"`, read once.
     pub book_two: std::cell::Cell<Option<bool>>,
     /// macOS is in dark mode (the window's theme; false headless).
@@ -582,6 +592,7 @@ impl DeskState {
             opening_book: false,
             forward: Vec::new(),
             going_forward: false,
+            notice: None,
             book_two: std::cell::Cell::new(None),
             system_dark: false,
             dark: std::cell::Cell::new(None),
@@ -938,6 +949,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         self.draw_desk_toolbar(&mut frame, &g);
         self.draw_desk_sidebar(&mut frame, &g);
+        self.draw_desk_notice(&mut frame, &g);
         if let Some(menu) = self.desk.as_ref().and_then(|d| d.menu.clone()) {
             self.draw_desk_menu(&mut frame, &g, &menu);
         }
@@ -2237,6 +2249,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let Some(g) = self.desk_geom() else {
             return Routed::Pass(event);
         };
+        if matches!(
+            event,
+            UiEvent::Tap { .. } | UiEvent::Key { .. } | UiEvent::ContextClick { .. }
+        ) {
+            if let Some(desk) = self.desk.as_mut() {
+                desk.notice = None;
+            }
+        }
         let local = |x: u32, y: u32| -> Option<(u32, u32)> {
             g.content
                 .contains(x, y)
@@ -2350,6 +2370,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             UiEvent::Scroll { x, y, dy } => Routed::Done(self.desk_scroll_by(&g, x, y, dy)),
             UiEvent::Key { key, mods } => Routed::Done(self.desk_key(key, mods)),
             UiEvent::Text { ch } => Routed::Done(self.desk_text(ch)),
+            UiEvent::Imported { manga, books } => Routed::Done(self.desk_imported(manga, books)),
             other => Routed::Pass(other),
         }
     }
@@ -2720,6 +2741,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
             }
         }
+        rows.extend(self.desk_extra_rows(entry));
         rows
     }
 
@@ -2814,6 +2836,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 Some(book) => self.book_file_action(book.clone(), Some(&label)),
                 None => Ok(Flow::Continue),
             },
+            (MenuAction::ShowInFinder, _) => self.desk_show_in_finder(&entry),
+            (MenuAction::MarkSeriesRead, Entry::Series(card)) => self.desk_mark_series_read(card),
+            (MenuAction::DownloadNext(n), Entry::Series(card)) => self.desk_download_next(card, n),
             _ => self
                 .render_current(RefreshMode::Partial)
                 .map(|_| Flow::Continue),
