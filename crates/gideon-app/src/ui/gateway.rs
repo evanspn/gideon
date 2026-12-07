@@ -150,6 +150,14 @@ pub trait SourceGateway {
         None
     }
 
+    /// The fetcher best-effort MyAnimeList metadata lookups go through, run on
+    /// the app's metadata thread. `None` (the default) turns the lookups off,
+    /// which keeps every test gateway off the real network; a test that wants
+    /// them injects a fake here.
+    fn metadata_fetcher(&self) -> Option<Box<dyn Fetcher + Send>> {
+        None
+    }
+
     // --- books (OPDS catalogues) ---
     //
     // Books are not manga: they come from OPDS catalogues rather than Aidoku
@@ -538,6 +546,10 @@ impl SourceGateway for AidokuGateway {
             "Updated to {}.\nClose gideon and reopen it to use the new version.",
             release.version
         ))
+    }
+
+    fn metadata_fetcher(&self) -> Option<Box<dyn Fetcher + Send>> {
+        Some(Box::new(manga::metadata_fetcher()))
     }
 
     fn background_clone(&self) -> Option<Box<dyn SourceGateway + Send>> {

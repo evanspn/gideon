@@ -15,6 +15,7 @@ mod book_search;
 mod gateway;
 mod highlights;
 mod layout;
+mod metadata;
 mod text_sheet;
 mod words;
 
@@ -178,6 +179,7 @@ use gideon_render::{
 };
 
 use crate::reader::Reader;
+use metadata::MetadataQueue;
 
 /// Discover's rows: finding something NEW to read. Library, Settings and
 /// Reading stats used to sit here too, back when this screen was the whole
@@ -1546,6 +1548,10 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// pre-download thread and the foreground download path never clobber
     /// each other's entries.
     index_guard: Arc<Mutex<()>>,
+    /// The MyAnimeList metadata thread, fed by every chapter download and by
+    /// the library backfill. Inert when the gateway has no metadata fetcher
+    /// (tests), so nothing reaches the real network.
+    metadata: MetadataQueue,
     /// Background chapter pre-downloader, built lazily on first use from
     /// [`SourceGateway::background_clone`]. `None` until then — and stays
     /// `None` for gateways without background support (tests), which fall
@@ -1590,6 +1596,8 @@ struct CoverCache {
 impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     pub fn new(display: D, input: I, gateway: G, library_dir: PathBuf) -> Self {
         let layout = UiLayout::new(display.width(), display.height());
+        let index_guard = Arc::new(Mutex::new(()));
+        let metadata = MetadataQueue::spawn(gateway.metadata_fetcher(), Arc::clone(&index_guard));
         Self {
             display,
             input,
@@ -1641,7 +1649,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             selection_paints: 0,
             settings_page: 0,
             progress_cache: std::cell::RefCell::new(None),
-            index_guard: Arc::new(Mutex::new(())),
+            index_guard,
+            metadata,
             predownloader: None,
             lookahead: None,
             recent_searches: Vec::new(),
@@ -4695,11 +4704,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if missing.is_empty() {
             return;
         }
-        let library_dir = self.library_dir.clone();
-        std::thread::spawn(move || {
-            gideon_device::power::lower_current_thread_to_idle();
-            crate::manga::backfill_series_metadata(&library_dir, &missing, METADATA_BACKFILL_BATCH);
-        });
+        self.metadata
+            .request_backfill(&self.library_dir, missing, METADATA_BACKFILL_BATCH);
     }
 
     fn build_source_rows(&self) -> Result<Vec<SourceRow>> {
@@ -5960,6 +5966,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         record_chapter_in_index(
             &self.library_dir,
             &self.index_guard,
+            &self.metadata,
             source,
             manga,
             &chapter.id,
@@ -6077,6 +6084,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 gateway,
                 self.library_dir.clone(),
                 Arc::clone(&self.index_guard),
+                self.metadata.clone(),
                 storage_limit,
             ));
             return true;
@@ -6126,6 +6134,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             &self.gateway,
             &self.library_dir,
             &self.index_guard,
+            &self.metadata,
             self.settings_dir.as_deref(),
         );
     }
@@ -6138,6 +6147,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         gateway: &G,
         library_dir: &Path,
         index_guard: &Arc<Mutex<()>>,
+        metadata: &MetadataQueue,
         settings_dir: Option<&Path>,
     ) {
         let Some(plan) = lookahead else {
@@ -6156,6 +6166,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     gateway,
                     library_dir.to_path_buf(),
                     Arc::clone(index_guard),
+                    metadata.clone(),
                     settings.storage_size_limit.bytes(),
                 ));
             }
@@ -7115,6 +7126,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             &self.gateway,
                             &self.library_dir,
                             &self.index_guard,
+                            &self.metadata,
                             self.settings_dir.as_deref(),
                         );
                         // Anything the pre-sleep flush couldn't send goes out
@@ -11801,6 +11813,7 @@ impl Predownloader {
         gateway: Box<dyn SourceGateway + Send>,
         library_dir: PathBuf,
         index_guard: Arc<Mutex<()>>,
+        metadata: MetadataQueue,
         storage_limit: u64,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<PreloadJob>();
@@ -11882,6 +11895,7 @@ impl Predownloader {
                             record_chapter_in_index(
                                 &library_dir,
                                 &index_guard,
+                                &metadata,
                                 &job.source,
                                 &job.manga,
                                 &job.chapter_id,
@@ -12120,6 +12134,7 @@ fn chapter_on_disk(
 fn record_chapter_in_index(
     library_dir: &Path,
     guard: &Mutex<()>,
+    metadata: &MetadataQueue,
     source: &SourceEntry,
     manga: &MangaEntry,
     chapter_id: &str,
@@ -12148,14 +12163,12 @@ fn record_chapter_in_index(
     if let Err(e) = index.save(library_dir) {
         eprintln!("gideon: couldn't save the series index: {e}");
     }
-    // Drop the index guard before the metadata lookup: it reloads and saves
-    // the index itself, and it may touch the network. Holding the lock across
-    // a request would stall every other download's bookkeeping behind it.
     drop(_g);
-    // Best-effort, and deliberately after the chapter is safely on disk: this
-    // can't fail the download, and it no-ops when offline, when the series
-    // already has metadata, or when MyAnimeList has never heard of it.
-    crate::manga::cache_series_metadata(library_dir, &dir);
+    // Best-effort, and only queued: the lookup runs on the metadata thread,
+    // never in front of the next chapter of a batch (a blackholed MyAnimeList
+    // used to hold the batch here for ~90 s). It no-ops when offline, when the
+    // series already has metadata, or when MyAnimeList has never heard of it.
+    metadata.request_series(library_dir, &dir);
 }
 
 /// Card name for a library entry: "Series — Chapter" when it lives in a
