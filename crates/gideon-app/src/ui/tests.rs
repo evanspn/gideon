@@ -2459,7 +2459,15 @@ fn predownload_window_does_not_march_through_the_series() {
     for id in ["c2", "c3"] {
         let path = lib.join(format!("Manga One/{id}.cbz"));
         make_cbz(&path, 2);
-        record_chapter_in_index(&lib, &guard, &source, &manga, id, &path);
+        record_chapter_in_index(
+            &lib,
+            &guard,
+            &MetadataQueue::default(),
+            &source,
+            &manga,
+            id,
+            &path,
+        );
     }
 
     // Re-trigger from the SAME chapter: the window is satisfied, so nothing new
@@ -2485,6 +2493,10 @@ struct BgGateway {
     pages: usize,
     delay_ms: u64,
     started: Option<std::sync::mpsc::Sender<String>>,
+    /// The fetcher the app's MyAnimeList lookups go through. `None` (as for
+    /// every other test gateway) means no lookups at all — no test reaches
+    /// the real network.
+    metadata: Option<BlockingMetaFetcher>,
 }
 
 impl BgGateway {
@@ -2494,7 +2506,25 @@ impl BgGateway {
             pages,
             delay_ms: 0,
             started: None,
+            metadata: None,
         }
+    }
+}
+
+/// A metadata fetcher that reports each request and then hangs until the test
+/// releases it (by dropping the sender) — MyAnimeList on a network where it is
+/// blackholed, minus the minute and a half of waiting.
+#[derive(Clone)]
+struct BlockingMetaFetcher {
+    started: std::sync::mpsc::Sender<String>,
+    release: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl gideon_sources::Fetcher for BlockingMetaFetcher {
+    fn get(&self, url: &url::Url) -> gideon_sources::Result<Vec<u8>> {
+        let _ = self.started.send(url.to_string());
+        let _ = self.release.lock().unwrap().recv();
+        Err(gideon_sources::Error::Offline)
     }
 }
 
@@ -2546,6 +2576,11 @@ impl SourceGateway for BgGateway {
     }
     fn background_clone(&self) -> Option<Box<dyn SourceGateway + Send>> {
         Some(Box::new(self.clone()))
+    }
+    fn metadata_fetcher(&self) -> Option<Box<dyn gideon_sources::Fetcher + Send>> {
+        self.metadata
+            .clone()
+            .map(|f| Box::new(f) as Box<dyn gideon_sources::Fetcher + Send>)
     }
     fn check_updates(&self) -> Result<super::gateway::UpdateCheck> {
         Ok(super::gateway::UpdateCheck {
@@ -2633,6 +2668,7 @@ fn leaving_a_manga_cancels_its_queued_pre_downloads() {
         pages: 2,
         delay_ms: 300, // hold c2 open long enough to cancel the rest
         started: Some(started_tx),
+        metadata: None,
     };
     let mut app = UiApp::new(
         MemoryDisplay::new(W, H),
@@ -2975,6 +3011,7 @@ fn download_from_here_queues_a_persistent_batch_that_survives_leaving() {
         pages: 2,
         delay_ms: 40, // keep the batch in flight while we leave the manga
         started: Some(started_tx),
+        metadata: None,
     };
     let mut app = UiApp::new(
         MemoryDisplay::new(W, H),
@@ -3048,6 +3085,93 @@ fn download_from_here_queues_a_persistent_batch_that_survives_leaving() {
         app.downloaded_chapter_path(&source, &manga, "c6").is_none(),
         "only the requested five chapters were queued"
     );
+}
+
+#[test]
+fn a_hung_metadata_lookup_never_holds_up_a_queued_batch() {
+    // MyAnimeList metadata is a nicety. On a network where api.jikan.moe is
+    // unreachable, the lookup after a series' first chapter used to run on the
+    // download worker itself and hold every later chapter of the batch for
+    // about 90 s. Here the lookup hangs outright: the batch must land anyway.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    std::fs::create_dir_all(&lib).unwrap();
+
+    let (meta_started_tx, meta_started_rx) = std::sync::mpsc::channel::<String>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let mut gateway = BgGateway::new("Hung Lookup Manga", 2);
+    gateway.metadata = Some(BlockingMetaFetcher {
+        started: meta_started_tx,
+        release: std::sync::Arc::new(std::sync::Mutex::new(release_rx)),
+    });
+    let mut app = UiApp::new(
+        MemoryDisplay::new(W, H),
+        FakeInput::new(vec![]),
+        gateway,
+        lib.clone(),
+    );
+
+    let source = SourceEntry {
+        id: "src".into(),
+        name: "Src".into(),
+    };
+    // A title of its own: the "already looked up" set is process-wide.
+    let manga = MangaEntry {
+        id: "hung".into(),
+        title: "Hung Lookup Manga".into(),
+        cover_url: None,
+    };
+    let chapters: Vec<ChapterEntry> = (1..=6)
+        .map(|i| ChapterEntry {
+            id: format!("c{i}"),
+            num: Some(i as f32),
+            title: None,
+            lang: Some("en".into()),
+        })
+        .collect();
+    app.stack.push(Screen::ChapterList {
+        source: source.clone(),
+        manga: manga.clone(),
+        chapters: chapters.clone(),
+        page: 0,
+        sort: ChapterSort::default(),
+    });
+
+    // ⋮ on c1 → "Download from here…" → "Download 5 chapters".
+    let (kx, ky) = tap_row_kebab(0);
+    app.activate(0, kx, ky).unwrap();
+    let UiEvent::Tap { x, y } = tap_row(1) else {
+        unreachable!()
+    };
+    app.activate(1, x, y).unwrap();
+    let UiEvent::Tap { x, y } = tap_row(0) else {
+        unreachable!()
+    };
+    app.activate(0, x, y).unwrap();
+
+    // The lookup still happens — on its own thread — and is now stuck.
+    let url = meta_started_rx
+        .recv_timeout(WORKER_WAIT)
+        .expect("the series' metadata is still looked up");
+    assert!(url.contains("api.jikan.moe"), "a MyAnimeList search: {url}");
+
+    // Every chapter of the batch lands while it is stuck.
+    let all_landed = wait_for(|| {
+        (1..=5).all(|i| {
+            app.downloaded_chapter_path(&source, &manga, &format!("c{i}"))
+                .is_some()
+        })
+    });
+    assert!(
+        all_landed,
+        "a hung metadata lookup must not hold up the chapters queued behind it"
+    );
+    assert!(
+        meta_started_rx.try_recv().is_err(),
+        "one lookup per series, not one per chapter"
+    );
+
+    drop(release_tx); // let the lookup fail, as a timeout would
 }
 
 /// How long a test may wait for the background download worker.
