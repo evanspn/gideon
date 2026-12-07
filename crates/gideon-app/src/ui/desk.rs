@@ -33,6 +33,7 @@ use super::*;
 
 pub(super) mod appearance;
 mod book;
+pub(super) mod field;
 pub(super) mod reader;
 pub(super) mod today;
 
@@ -546,6 +547,10 @@ pub(super) struct DeskState {
     /// Whether frames are drawn dark, from Appearance and `system_dark`;
     /// cleared whenever either changes.
     pub dark: std::cell::Cell<Option<bool>>,
+    /// The caret of the field that last had the keyboard.
+    pub field: Option<(field::FieldOwner, field::Caret)>,
+    /// ⌘C / ⌘X / ⌘V's pasteboard.
+    pub clipboard: Box<dyn field::Clipboard>,
 }
 
 impl DeskState {
@@ -573,6 +578,8 @@ impl DeskState {
             book_two: std::cell::Cell::new(None),
             system_dark: false,
             dark: std::cell::Cell::new(None),
+            field: None,
+            clipboard: Box::new(field::SystemClipboard),
         }
     }
 
@@ -1166,10 +1173,23 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             MUTED,
                         );
                     } else {
-                        let w = text(frame, lx, ty, px, &filter, room, false, BLACK);
-                        if searching {
-                            fill_rect_rgb(frame, lx + w + 1, ty, stroke(g), px as u32 + 2, BLACK);
+                        let caret = self.desk_caret(field::FieldOwner::Filter, &filter);
+                        let view = field::filter_view(px, &filter, caret, room);
+                        if let Some((a, b)) = view.selection.filter(|_| searching) {
+                            let wash = t.accent_wash();
+                            fill_rect_rgb(frame, lx + a, ty, b - a, px as u32 + 2, wash);
                         }
+                        text(frame, lx, ty, px, &view.shown, room + 2, false, BLACK);
+                    }
+                    let caret_shown = searching
+                        && self
+                            .desk_caret(field::FieldOwner::Filter, &filter)
+                            .selection()
+                            .is_none();
+                    if caret_shown {
+                        let caret = self.desk_caret(field::FieldOwner::Filter, &filter);
+                        let at = field::filter_view(px, &filter, caret, room).caret_x;
+                        fill_rect_rgb(frame, lx + at, ty, stroke(g), px as u32 + 2, BLACK);
                     }
                     text(
                         frame,
@@ -2226,6 +2246,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 if self.desk.as_ref().is_some_and(|d| d.menu.is_some()) {
                     return Routed::Done(self.desk_tap_menu(x, y));
                 }
+                // A click anywhere but the toolbar takes the keyboard away
+                // from the Library search (the toolbar decides for itself).
+                if !g.toolbar.contains(x, y) && self.desk.as_ref().is_some_and(|d| d.searching) {
+                    if let Some(desk) = self.desk.as_mut() {
+                        desk.searching = false;
+                    }
+                    if let Err(e) = self.render_current(RefreshMode::Partial) {
+                        return Routed::Done(Err(e));
+                    }
+                }
                 if g.toolbar.contains(x, y) {
                     return Routed::Done(self.desk_tap_toolbar(&g, x, y));
                 }
@@ -2249,6 +2279,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 if self.sheet.is_none() && self.screen_has_nav() && ly >= self.layout.nav_top() {
                     return Routed::Done(Ok(Flow::Continue));
+                }
+                if self.sheet.is_none() {
+                    if let Some(result) = self.desk_tap_entry(lx, ly) {
+                        return Routed::Done(result);
+                    }
                 }
                 Routed::Pass(UiEvent::Tap { x: lx, y: ly })
             }
@@ -2307,6 +2342,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             UiEvent::Appearance { dark } => Routed::Done(self.desk_system_appearance(dark)),
             UiEvent::Scroll { x, y, dy } => Routed::Done(self.desk_scroll_by(&g, x, y, dy)),
             UiEvent::Key { key, mods } => Routed::Done(self.desk_key(key, mods)),
+            UiEvent::Text { ch } => Routed::Done(self.desk_text(ch)),
             other => Routed::Pass(other),
         }
     }
@@ -2395,8 +2431,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 Ok(Flow::Continue)
             }
             Tool::Search => {
-                if let Some(desk) = self.desk.as_mut() {
-                    desk.searching = true;
+                // The caret goes where the click was, as in any Mac field.
+                if let Some((_, r)) = self
+                    .desk_toolbar_layout(g)
+                    .into_iter()
+                    .find(|(t, _)| *t == Tool::Search)
+                {
+                    let px = g.pxf(12.0);
+                    let lx = r.x + g.px(8.0) + g.px(9.0) + g.px(7.0);
+                    let kw = measure_text(g.pxf(11.0), "\u{2318}F", false);
+                    let room = r.w.saturating_sub(g.px(24.0) + kw);
+                    self.desk_click_filter(px, room, x.saturating_sub(lx));
                 }
                 self.render_current(RefreshMode::Partial)?;
                 Ok(Flow::Continue)
@@ -2916,6 +2961,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 _ => Ok(Flow::Continue),
             };
         }
+        // A text field has the keyboard: it takes every key but the ⌘
+        // shortcuts that are not its own (so letters, Space, the arrows
+        // and the page keys never navigate while typing).
+        if let Some(result) = self.desk_field_key(key, mods) {
+            return result;
+        }
         if mods.cmd {
             if let DeskKey::Char(c) = key {
                 let c = c.to_ascii_lowercase();
@@ -2938,8 +2989,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                                 };
                             self.desk_goto(dest)?;
                         }
+                        // As in Finder: the search, its text selected.
+                        self.desk_focus_filter();
                         if let Some(desk) = self.desk.as_mut() {
-                            desk.searching = true;
+                            desk.field = Some((
+                                field::FieldOwner::Filter,
+                                field::Caret {
+                                    pos: desk.filter.len(),
+                                    anchor: Some(0),
+                                },
+                            ));
                         }
                         self.render_current(RefreshMode::Partial)?;
                         return Ok(Flow::Continue);
@@ -2957,45 +3016,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if key == DeskKey::Enter && self.desk_today_active() && self.sheet.is_none() {
             return self.desk_resume();
         }
-        // Typing into the Library search.
-        if self.desk_library_active() && self.desk.as_ref().is_some_and(|d| d.searching) {
-            let mut changed = true;
-            match key {
-                DeskKey::Char(c) if !mods.ctrl => {
-                    let c = if mods.shift {
-                        c.to_ascii_uppercase()
-                    } else {
-                        c
-                    };
-                    if let Some(desk) = self.desk.as_mut() {
-                        desk.filter.push(c);
-                    }
-                }
-                DeskKey::Space => {
-                    if let Some(desk) = self.desk.as_mut() {
-                        desk.filter.push(' ');
-                    }
-                }
-                DeskKey::Backspace => {
-                    if let Some(desk) = self.desk.as_mut() {
-                        desk.filter.pop();
-                    }
-                }
-                DeskKey::Escape => return self.desk_back(),
-                DeskKey::Enter | DeskKey::Tab => {
-                    if let Some(desk) = self.desk.as_mut() {
-                        desk.searching = false;
-                    }
-                }
-                _ => changed = false,
-            }
-            if changed {
-                if let Some(desk) = self.desk.as_mut() {
-                    desk.manga_scroll = 0;
-                    desk.book_scroll = 0;
-                }
-                self.render_current(RefreshMode::Partial)?;
-                return Ok(Flow::Continue);
+        // Typing on the Library with nothing focused starts a search with
+        // that letter, as Finder's type-select does.
+        if let DeskKey::Char(c) = key {
+            if !mods.ctrl && self.desk_can_type_select() {
+                return self.desk_text(c);
             }
         }
         if key == DeskKey::Escape {

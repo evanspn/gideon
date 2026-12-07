@@ -92,6 +92,12 @@ pub enum UiEvent {
     /// The Kobo-layout desktop window still sends arrows and page keys as
     /// Bluetooth-remote turns instead.
     Key { key: DeskKey, mods: Mods },
+    /// Desktop layout only: one character of text to type into the focused
+    /// field — what an input method committed (an accent from a dead key,
+    /// a CJK conversion), or a key whose text is more than one character.
+    /// A plain key's character arrives as a [`DeskKey::Char`], because it
+    /// is also a shortcut where no field has the keyboard.
+    Text { ch: char },
 }
 
 /// A key on a desktop keyboard ([`UiEvent::Key`]).
@@ -105,6 +111,8 @@ pub enum DeskKey {
     Escape,
     Tab,
     Backspace,
+    /// The forward delete key (fn-Backspace on a laptop).
+    Delete,
     Space,
     PageUp,
     PageDown,

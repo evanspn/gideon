@@ -1,0 +1,64 @@
+# Text fields on the desktop at 1440x900: the Mac's keyboard types into
+# them, and no on-screen keyboard is drawn.
+
+# The Library search: typing with nothing focused starts it (type-select),
+# and the list filters as you type. Before: Iron Orchard's progress bar is
+# the second row's.
+dkey cmd+2
+wait-frame
+expect-pixel 300 188 #a85f38 8
+type "Glass"
+wait-frame
+wait 300
+expect-flush partial
+# Only Glasswing is left: its bar in the first row, nothing in the second.
+expect-pixel 300 108 #a85f38 8
+expect-pixel 300 188 #ffffff 8
+# The search box has the accent border and a caret after the text.
+expect-pixel 1189 30 #a85f38 8
+shot library-search.png
+# Backspace edits the filter; Esc clears it and every series returns.
+dkey backspace
+wait-frame
+dkey alt+backspace
+wait-frame
+dkey esc
+wait-frame
+expect-pixel 300 188 #a85f38 8
+
+# The free-books search (Discover > Books > Search all free books): a field
+# with a caret and a Search button, and no keyboard under it.
+dkey cmd+4
+wait-frame
+tap 1100 300
+wait-frame
+tap 500 118
+wait-frame
+wait 300
+type "Moby Dick"
+wait-frame
+wait 300
+expect-flush partial
+shot book-search.png
+# Where the Kobo draws its keyboard, the desktop leaves the page empty.
+expect-pixel 800 700 #ffffff 4
+expect-pixel 300 800 #ffffff 4
+# Space and the arrows edit; Esc cancels back to the catalogue list.
+dkey cmd+left
+wait-frame
+dkey esc
+wait-frame
+expect-pixel 300 118 #000000 160
+
+# Dark appearance: the field follows the frame's mapping (dark paper,
+# light text and caret).
+tap 500 118
+wait-frame
+appearance dark
+wait-frame
+type "Moby"
+wait-frame
+wait 300
+expect-pixel 800 700 #1c1c1e 4
+shot book-search-dark.png
+quit

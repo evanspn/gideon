@@ -61,7 +61,7 @@ use gideon_render::FitMode;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
-    ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+    ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -1270,7 +1270,8 @@ fn desk_key(code: KeyCode, text: Option<&str>, mods: Mods) -> Option<DeskKey> {
         KeyCode::Enter | KeyCode::NumpadEnter => DeskKey::Enter,
         KeyCode::Escape => DeskKey::Escape,
         KeyCode::Tab => DeskKey::Tab,
-        KeyCode::Backspace | KeyCode::Delete => DeskKey::Backspace,
+        KeyCode::Backspace => DeskKey::Backspace,
+        KeyCode::Delete => DeskKey::Delete,
         KeyCode::Space => DeskKey::Space,
         KeyCode::PageUp => DeskKey::PageUp,
         KeyCode::PageDown => DeskKey::PageDown,
@@ -1283,6 +1284,17 @@ fn desk_key(code: KeyCode, text: Option<&str>, mods: Mods) -> Option<DeskKey> {
             DeskKey::Char(c)
         }
     })
+}
+
+/// A key whose text is more than one character (some layouts type two at
+/// once): typed as text, since no single [`DeskKey::Char`] can carry it.
+/// `None` for everything else, which [`desk_key`] maps.
+fn typed_text(code: KeyCode, text: Option<&str>, mods: Mods) -> Option<Vec<char>> {
+    if mods.cmd || mods.ctrl || matches!(code, KeyCode::Space | KeyCode::Tab) {
+        return None;
+    }
+    let chars: Vec<char> = text?.chars().filter(|c| !c.is_control()).collect();
+    (chars.len() > 1).then_some(chars)
 }
 
 /// The unshifted US character a key position stands for.
@@ -1649,7 +1661,12 @@ impl ApplicationHandler<UserEvent> for WindowApp {
             }
         }
         self.ui_scale.set(window.scale_factor());
+        // The desktop layout's text fields take the input method's text:
+        // dead-key accents and CJK conversions arrive as `Ime::Commit`.
+        // Plain keys still come as key events (winit forwards any key the
+        // input method did not compose).
         if self.desktop {
+            window.set_ime_allowed(true);
             // Appearance → System follows macOS from the first frame.
             let dark = window.theme() == Some(winit::window::Theme::Dark);
             self.send(PointerEvent::Appearance { dark });
@@ -1829,8 +1846,19 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                 // ⌘W and ⌘Q close; Esc is the app's Back and never quits.
                 if mods.cmd && matches!(code, KeyCode::KeyW | KeyCode::KeyQ) {
                     self.close(event_loop);
+                } else if let Some(chars) = typed_text(code, text.as_deref(), mods) {
+                    for ch in chars {
+                        self.send(PointerEvent::Text(ch));
+                    }
                 } else if let Some(key) = desk_key(code, text.as_deref(), mods) {
                     self.send(PointerEvent::DeskKey { key, mods });
+                }
+            }
+            // An input method finished composing (an accent from a dead
+            // key, a CJK conversion): type what it produced.
+            WindowEvent::Ime(Ime::Commit(text)) if self.desktop => {
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    self.send(PointerEvent::Text(ch));
                 }
             }
             WindowEvent::KeyboardInput {

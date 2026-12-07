@@ -157,6 +157,9 @@ pub enum PointerEvent {
     /// Desktop layout: a key with its modifiers, passed through as
     /// [`UiEvent::Key`] rather than the remote table.
     DeskKey { key: DeskKey, mods: Mods },
+    /// Desktop layout: a character of typed text (an input method's
+    /// commit), passed through as [`UiEvent::Text`].
+    Text(char),
 }
 
 /// The window's end of the input channel. Cheap to clone; dropping every
@@ -261,6 +264,9 @@ impl DesktopInput {
             }
             PointerEvent::DeskKey { key, mods } => {
                 self.pending.push_back(UiEvent::Key { key, mods });
+            }
+            PointerEvent::Text(ch) => {
+                self.pending.push_back(UiEvent::Text { ch });
             }
             PointerEvent::Resize { width, height } => {
                 // The newest size replaces any still waiting: the app lays
@@ -900,6 +906,25 @@ mod tests {
                     key: DeskKey::Char('2'),
                     mods: Mods::CMD
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn typed_text_passes_through_in_order() {
+        // An input method's commit ("é" from a dead key, then a CJK word)
+        // arrives one character at a time, in order, and is never merged.
+        let got = feed(&[
+            (PointerEvent::Text('\u{e9}'), 0),
+            (PointerEvent::Text('\u{65e5}'), 1),
+            (PointerEvent::Text('\u{672c}'), 2),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                UiEvent::Text { ch: '\u{e9}' },
+                UiEvent::Text { ch: '\u{65e5}' },
+                UiEvent::Text { ch: '\u{672c}' },
             ]
         );
     }
