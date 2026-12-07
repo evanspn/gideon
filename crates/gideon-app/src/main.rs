@@ -21,6 +21,9 @@ mod mal;
 // of the Kobo device paths).
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 mod desktop;
+// `browse --script`: drive the desktop build from a script (e2e checks).
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+mod desktop_script;
 mod manga;
 mod reader;
 // Reading-progress sync wiring (gideon-sync bridge). Exercised by tests and the

@@ -42,7 +42,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::{data_dir, ui};
+use crate::{data_dir, desktop_script, ui};
 
 /// Desktop-only `browse` options.
 #[derive(clap::Args, Debug, Clone)]
@@ -59,6 +59,17 @@ pub struct DesktopArgs {
     /// refresh, none on Partial.
     #[arg(long)]
     pub eink: bool,
+    /// Drive the app from a script (see `desktop_script`): taps, swipes,
+    /// keys, shots and expectations. Exits non-zero on the first failed
+    /// expectation.
+    #[arg(long)]
+    pub script: Option<PathBuf>,
+    /// Where `--script` writes its shots (default: a fresh temp dir).
+    #[arg(long, requires = "script")]
+    pub script_out: Option<PathBuf>,
+    /// Run `--script` without a window.
+    #[arg(long, requires = "script")]
+    pub headless: bool,
 }
 
 impl DesktopArgs {
@@ -89,10 +100,107 @@ pub fn browse(
 ) -> Result<()> {
     let profile = args.profile()?;
     let start = screen.map(crate::parse_start_screen).transpose()?;
-    match screenshot {
-        Some(out) => screenshot_first_frame(library, profile, start, &out),
-        None => run_window(library, profile, start, args),
+    let script = args
+        .script
+        .as_deref()
+        .map(|path| -> Result<ScriptJob> {
+            let lines = desktop_script::load(path)?;
+            let out_dir = desktop_script::out_dir(args.script_out.as_deref())?;
+            println!(
+                "script {}: shots go to {}",
+                path.display(),
+                out_dir.display()
+            );
+            Ok(ScriptJob {
+                path: path.to_path_buf(),
+                lines,
+                out_dir,
+            })
+        })
+        .transpose()?;
+    match (script, screenshot) {
+        (Some(job), screenshot) if args.headless || screenshot.is_some() => {
+            run_script_headless(library, profile, start, job, screenshot.as_deref())
+        }
+        (None, Some(out)) => screenshot_first_frame(library, profile, start, &out),
+        (script, _) => run_window(library, profile, start, args, script),
     }
+}
+
+/// A parsed `--script` and where its shots go.
+struct ScriptJob {
+    path: PathBuf,
+    lines: Vec<desktop_script::Line>,
+    out_dir: PathBuf,
+}
+
+/// `--script` without a window: the app on a worker thread, the script on
+/// this one, both talking through the same input channel and frame sink the
+/// window uses. `--screenshot` additionally saves the first frame.
+fn run_script_headless(
+    library: PathBuf,
+    profile: DeviceProfile,
+    start: Option<ui::StartScreen>,
+    job: ScriptJob,
+    first_frame: Option<&Path>,
+) -> Result<()> {
+    let watch = Arc::new(desktop_script::FrameWatch::default());
+    let first: Arc<Mutex<Option<Frame>>> = Arc::default();
+    let (sender, input) = input_channel();
+    let worker = {
+        let watch = watch.clone();
+        let first = first.clone();
+        std::thread::Builder::new()
+            .name("gideon-app".into())
+            .spawn(move || {
+                let sink: FrameSink = Box::new(move |frame: Frame| {
+                    first.lock().unwrap().get_or_insert_with(|| frame.clone());
+                    watch.record(frame);
+                });
+                run_app(&library, profile, start, sink, input)
+            })?
+    };
+    let panel = (profile.width, profile.height);
+    let result =
+        desktop_script::Runner::new(sender, &watch, job.out_dir.clone(), panel).run(&job.lines);
+    // The runner dropped the only sender: the app is winding down.
+    let app = join_within(worker, CLOSE_GRACE);
+    if let (Some(out), Some(frame)) = (first_frame, first.lock().unwrap().take()) {
+        image::RgbImage::from_raw(frame.width, frame.height, frame.to_rgb8())
+            .context("frame has unexpected size")?
+            .save(out)?;
+        println!("Rendered the first frame to {}", out.display());
+    }
+    finish_script(&job, result, &watch, app)
+}
+
+/// Join the app thread if it ends within `grace` (it may be mid-download).
+fn join_within(worker: std::thread::JoinHandle<Result<()>>, grace: Duration) -> Option<Result<()>> {
+    let until = Instant::now() + grace;
+    while !worker.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    worker.is_finished().then(|| {
+        worker
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("the app thread panicked")))
+    })
+}
+
+/// Report a finished script; a failure exits the process non-zero.
+fn finish_script(
+    job: &ScriptJob,
+    result: std::result::Result<desktop_script::Ending, desktop_script::Failure>,
+    watch: &desktop_script::FrameWatch,
+    app: Option<Result<()>>,
+) -> Result<()> {
+    if let Some(Err(e)) = &app {
+        eprintln!("gideon: the app ended with an error: {e:#}");
+    }
+    if desktop_script::report(&job.path, result, watch, &job.out_dir).is_err() {
+        std::process::exit(1);
+    }
+    app.unwrap_or(Ok(()))
 }
 
 /// Fixed battery level shown on the desktop.
@@ -212,6 +320,8 @@ enum UserEvent {
     Frame,
     /// The app loop ended (closed from the UI, or after the window closed).
     AppExited,
+    /// The `--script` finished: close the window.
+    ScriptDone,
 }
 
 /// The newest frame not yet presented. Frames replace each other (only the
@@ -227,6 +337,7 @@ fn run_window(
     profile: DeviceProfile,
     start: Option<ui::StartScreen>,
     args: DesktopArgs,
+    script: Option<ScriptJob>,
 ) -> Result<()> {
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     {
@@ -240,15 +351,18 @@ fn run_window(
     let proxy = event_loop.create_proxy();
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (sender, input) = input_channel();
+    let watch = Arc::new(desktop_script::FrameWatch::default());
 
     let worker = {
         let shared = shared.clone();
+        let watch = watch.clone();
         let frame_proxy = proxy.clone();
         let exit_proxy = proxy.clone();
         std::thread::Builder::new()
             .name("gideon-app".into())
             .spawn(move || {
                 let sink: FrameSink = Box::new(move |frame: Frame| {
+                    watch.record(frame.clone());
                     {
                         let mut s = shared.lock().unwrap();
                         let keep_full =
@@ -270,6 +384,30 @@ fn run_window(
             })?
     };
 
+    // The script drives the app through its own clone of the window's
+    // sender, then asks the window to close.
+    let script_thread = match &script {
+        Some(job) => {
+            let sender = sender.clone();
+            let watch = watch.clone();
+            let lines = job.lines.clone();
+            let out_dir = job.out_dir.clone();
+            let panel = (profile.width, profile.height);
+            let done = proxy.clone();
+            Some(
+                std::thread::Builder::new()
+                    .name("gideon-script".into())
+                    .spawn(move || {
+                        let result =
+                            desktop_script::Runner::new(sender, &watch, out_dir, panel).run(&lines);
+                        let _ = done.send_event(UserEvent::ScriptDone);
+                        result
+                    })?,
+            )
+        }
+        None => None,
+    };
+
     let mut window_app = WindowApp {
         profile,
         scale: args.scale,
@@ -288,15 +426,27 @@ fn run_window(
         _proxy: proxy,
     };
     event_loop.run_app(&mut window_app)?;
+    drop(window_app);
 
     // The app normally finished first (that is what ends the loop); after a
     // forced quit it may still be mid-download, and the process exit ends it.
-    if worker.is_finished() {
+    let app = worker.is_finished().then(|| {
         worker
             .join()
-            .map_err(|_| anyhow!("the app thread panicked"))??;
+            .unwrap_or_else(|_| Err(anyhow!("the app thread panicked")))
+    });
+    match (script, script_thread) {
+        (Some(job), Some(thread)) => {
+            let result = thread.join().unwrap_or_else(|_| {
+                Err(desktop_script::Failure {
+                    line: 0,
+                    message: "the script thread panicked".into(),
+                })
+            });
+            finish_script(&job, result, &watch, app)
+        }
+        _ => app.unwrap_or(Ok(())),
     }
-    Ok(())
 }
 
 struct WindowApp {
@@ -525,6 +675,7 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                 }
             }
             UserEvent::AppExited => event_loop.exit(),
+            UserEvent::ScriptDone => self.close(event_loop),
         }
     }
 
@@ -630,6 +781,9 @@ mod tests {
             device: d.into(),
             scale: None,
             eink: false,
+            script: None,
+            script_out: None,
+            headless: false,
         };
         assert_eq!(
             args("libra-colour").profile().unwrap(),
