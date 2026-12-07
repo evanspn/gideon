@@ -3004,9 +3004,8 @@ fn blend_ink(canvas: &mut RgbPage, layer: &GrayPage, ox: u32, oy: u32, color: [u
             }
             let a = 255 - g;
             let idx = ((y * canvas.width + x) * 3) as usize;
-            for c in 0..3 {
-                let d = canvas.pixels[idx + c] as u32;
-                canvas.pixels[idx + c] = ((d * g + color[c] as u32 * a) / 255) as u8;
+            for (dst, ink) in canvas.pixels[idx..idx + 3].iter_mut().zip(color) {
+                *dst = ((*dst as u32 * g + ink as u32 * a) / 255) as u8;
             }
         }
     }
