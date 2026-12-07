@@ -26,6 +26,8 @@ export function fakeBackend() {
     lists: new Map(),
     // mal_id → num_chapters (the series' final count; 0 = ongoing).
     catalog: new Map(),
+    // mal_id → MAL's alternative_titles ({ en, ja, synonyms }).
+    altTitles: new Map(),
     calls: [],
     // Set to make MAL answer 429 for the next N API calls.
     rateLimitNext: 0,
@@ -151,6 +153,7 @@ export function fakeBackend() {
               title: `Manga ${id}`,
               ...(b.catalog.has(id) ? { num_chapters: b.catalog.get(id) } : {}),
               main_picture: { medium: `https://cdn.myanimelist.net/images/manga/${id}.jpg` },
+              ...(b.altTitles.has(id) ? { alternative_titles: b.altTitles.get(id) } : {}),
             },
             list_status: ls,
           })),

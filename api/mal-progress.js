@@ -9,7 +9,8 @@
 //
 //   GET    /api/mal-progress               → { linked, username, entries, matches, origins }
 //            entries: [{ mal_id, title, chapters_read, status, score,
-//            num_chapters (0 = ongoing), cover_url }] — the whole list, so
+//            num_chapters (0 = ongoing), cover_url, alt_titles (English
+//            title and synonyms) }] — the whole list, so
 //            every device's Library can show each series, downloaded or not.
 //            matches: [{ series, mal_id, source, confidence }] — which MAL
 //            entry each library series (folder name) is; mal_id null = "not
@@ -48,6 +49,23 @@ function malStatusError(res) {
   return new HttpError(502, `MyAnimeList error (${res.status})`);
 }
 
+// MAL's English title and synonyms, for a device's source search when the
+// main (usually romanised) title finds nothing. Japanese is left out: no
+// source searches in it. At most 8, deduplicated, never the main title.
+function altTitles(node) {
+  const alt = node.alternative_titles || {};
+  const seen = new Set([String(node.title || "").trim().toLowerCase()]);
+  const out = [];
+  for (const t of [alt.en, ...(Array.isArray(alt.synonyms) ? alt.synonyms : [])]) {
+    const s = typeof t === "string" ? t.trim() : "";
+    if (!s || seen.has(s.toLowerCase())) continue;
+    seen.add(s.toLowerCase());
+    out.push(s);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 async function pull(user, ctx) {
   const entries = [];
   let offset = 0;
@@ -55,7 +73,7 @@ async function pull(user, ctx) {
     const res = await malFetch(
       user,
       ctx,
-      `users/@me/mangalist?fields=list_status,num_chapters&limit=1000&nsfw=true&offset=${offset}`
+      `users/@me/mangalist?fields=list_status,num_chapters,alternative_titles&limit=1000&nsfw=true&offset=${offset}`
     );
     if (!res.ok) throw malStatusError(res);
     const d = await res.json().catch(() => ({}));
@@ -71,6 +89,7 @@ async function pull(user, ctx) {
         updated_at: ls.updated_at || null,
         num_chapters: Number.isInteger(e.node.num_chapters) ? e.node.num_chapters : 0,
         cover_url: e.node.main_picture?.medium || e.node.main_picture?.large || null,
+        alt_titles: altTitles(e.node),
       });
     }
     if (!d.paging?.next || !(d.data || []).length) break;

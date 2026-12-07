@@ -73,6 +73,9 @@ pub struct ShelfEntry {
     /// The origin's MyAnimeList match was a low-confidence automatic one
     /// (0.75–0.9): the reader confirms the source before anything downloads.
     pub flagged: bool,
+    /// MAL's English title and synonyms (see [`ShelfEntry::search_titles`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_titles: Vec<String>,
 }
 
 impl ShelfEntry {
@@ -90,6 +93,18 @@ impl ShelfEntry {
         } else {
             self.chapters_read + 1
         }
+    }
+
+    /// What a source search for this entry tries, in order: MAL's title,
+    /// then its English title and synonyms. Blank and repeated titles
+    /// (ignoring case and spacing) are dropped.
+    pub fn search_titles(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        std::iter::once(&self.title)
+            .chain(self.alt_titles.iter())
+            .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
+            .collect()
     }
 
     /// "Reading", "On hold", "Plan to read", "Completed".
@@ -164,6 +179,7 @@ pub fn build_shelf(
                 cover_url: e.cover_url.clone(),
                 origin,
                 flagged,
+                alt_titles: e.alt_titles.clone(),
             }
         })
         .collect();
@@ -173,6 +189,36 @@ pub fn build_shelf(
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
     shelf
+}
+
+/// MAL's progress for the series that ARE on this device, by series folder:
+/// `mapped` is each local series' folder and the MAL id it maps to. A series
+/// MAL doesn't list is absent; a dropped one keeps its status (it is on the
+/// device, so it is in the Library anyway). Pure, like [`build_shelf`].
+pub fn local_progress(
+    entries: &[MalEntry],
+    mapped: &[(String, u32)],
+) -> BTreeMap<String, ShelfEntry> {
+    mapped
+        .iter()
+        .filter_map(|(dir, id)| {
+            let e = entries.iter().find(|e| e.mal_id == *id)?;
+            Some((
+                dir.clone(),
+                ShelfEntry {
+                    mal_id: e.mal_id,
+                    title: e.title.clone(),
+                    status: e.status.clone(),
+                    chapters_read: e.chapters_read,
+                    num_chapters: (e.num_chapters > 0).then_some(e.num_chapters),
+                    cover_url: e.cover_url.clone(),
+                    origin: None,
+                    flagged: false,
+                    alt_titles: Vec::new(),
+                },
+            ))
+        })
+        .collect()
 }
 
 /// The origin a MAL entry downloads from, and whether its match is flagged.
@@ -282,6 +328,7 @@ mod tests {
             score: 0,
             num_chapters: total,
             cover_url: None,
+            alt_titles: Vec::new(),
         }
     }
 
@@ -448,5 +495,45 @@ mod tests {
         let rows = origins_rows(&o);
         assert_eq!(rows[0]["series_key"], "A");
         assert_eq!(rows[1]["mal_id"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_search_tries_the_mal_title_then_english_and_synonyms_once_each() {
+        let mut entry = build_shelf(
+            &[MalEntry {
+                alt_titles: vec![
+                    "Tidewater  Saga".into(),
+                    "The Tide Saga".into(),
+                    " ".into(),
+                    "the tide saga".into(),
+                ],
+                ..e(1, "Tidewater Saga", 2, 9, "reading")
+            }],
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+        )
+        .remove(0);
+        assert_eq!(entry.search_titles(), ["Tidewater Saga", "The Tide Saga"]);
+        entry.alt_titles.clear();
+        assert_eq!(entry.search_titles(), ["Tidewater Saga"]);
+    }
+
+    #[test]
+    fn local_series_carry_mals_status_and_count() {
+        let list = [
+            e(1, "Harbor", 8, 30, "reading"),
+            e(2, "Orchard", 8, 8, "completed"),
+        ];
+        let mapped = [
+            ("Harbor Lights".to_string(), 1),
+            ("Not Listed".to_string(), 99),
+        ];
+        let got = local_progress(&list, &mapped);
+        assert_eq!(got.len(), 1);
+        let h = &got["Harbor Lights"];
+        assert_eq!(h.progress_label(), "Ch 8 of 30");
+        assert_eq!(h.status_label(), "Reading");
+        assert!(h.origin.is_none());
     }
 }

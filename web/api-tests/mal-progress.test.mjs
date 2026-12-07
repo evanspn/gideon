@@ -293,3 +293,17 @@ test("GET carries chapter totals, covers and the caller's series origins only", 
   const list = malCalls().find((c) => c.url.includes("mangalist"));
   assert.ok(list.url.includes("num_chapters"), "asks MAL for chapter totals");
 });
+
+test("GET carries MAL's English title and synonyms for the source search", async () => {
+  await linkAlice();
+  listOf("mal-alice").set(10, { num_chapters_read: 12, status: "reading", score: 0 });
+  listOf("mal-alice").set(11, { num_chapters_read: 0, status: "reading", score: 0 });
+  b.altTitles.set(10, { en: "Tide Saga", ja: "\u6f6e", synonyms: ["Tidewater", "tide saga", "", "Manga 10"] });
+  const res = await run({ headers: as("jwt-alice") });
+  assert.equal(res.statusCode, 200);
+  // English first, then synonyms; no Japanese, no blanks, no repeats, never the main title.
+  assert.deepEqual(res.body.entries.find((e) => e.mal_id === 10).alt_titles, ["Tide Saga", "Tidewater"]);
+  assert.deepEqual(res.body.entries.find((e) => e.mal_id === 11).alt_titles, []);
+  const list = malCalls().find((c) => c.url.includes("mangalist"));
+  assert.ok(list.url.includes("alternative_titles"), "asks MAL for the other titles");
+});

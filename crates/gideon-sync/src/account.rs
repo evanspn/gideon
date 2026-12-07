@@ -442,6 +442,25 @@ impl Account {
         ))
     }
 
+    /// MAL's status and count for each series on this device that maps to
+    /// a listed entry, by series folder (see
+    /// [`crate::mal_shelf::local_progress`]). `None` when there is no list.
+    pub fn mal_local_progress(
+        &self,
+    ) -> Option<std::collections::BTreeMap<String, crate::mal_shelf::ShelfEntry>> {
+        let list_path = self.dir.join(crate::mal::LIST_FILE);
+        if !list_path.exists() {
+            return None;
+        }
+        let entries = crate::mal::load_list(&list_path);
+        let mapped: Vec<(String, u32)> = self
+            .mal_series()
+            .into_iter()
+            .map(|(s, _)| (s.series_dir, s.mal_id))
+            .collect();
+        Some(crate::mal_shelf::local_progress(&entries, &mapped))
+    }
+
     /// Where this device's series came from, with the MAL id each maps to:
     /// those with chapters on the device (`on_device`), or those without.
     fn index_origins(&self, on_device: bool) -> Vec<crate::mal_shelf::SeriesOrigin> {
@@ -837,6 +856,7 @@ mod tests {
                 score: 0,
                 num_chapters: 0,
                 cover_url: None,
+                alt_titles: Vec::new(),
             })
             .collect();
         crate::mal::save_list(&acct.dir.join(crate::mal::LIST_FILE), &list).unwrap();
@@ -851,6 +871,7 @@ mod tests {
             score: 0,
             num_chapters: 40,
             cover_url: None,
+            alt_titles: Vec::new(),
         }
     }
 

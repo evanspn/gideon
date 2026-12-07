@@ -158,6 +158,10 @@ pub struct MalEntry {
     /// MAL's cover picture, for a series not on this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_url: Option<String>,
+    /// MAL's English title and synonyms: what a source search tries when
+    /// the main (usually romanised) title finds nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_titles: Vec<String>,
 }
 
 /// What the server did with one pushed update.
@@ -872,6 +876,7 @@ mod tests {
             score: 0,
             num_chapters: 0,
             cover_url: None,
+            alt_titles: Vec::new(),
         }
     }
 
