@@ -903,6 +903,14 @@ const MIN_WINDOW: (f64, f64) = (420.0, 560.0);
 /// A new window is this fraction of the screen's height, at the
 /// [`NATIVE_MAX_ASPECT`] (a portrait reading size).
 const DEFAULT_WINDOW_HEIGHT: f64 = 0.85;
+/// The desktop layout's opening aspect: a 16:10 landscape window, wide
+/// enough for the sidebar, the list and the inspector side by side (the
+/// width is capped to the screen).
+const DESKTOP_ASPECT: f64 = 1.6;
+/// The narrowest window (points) the desktop layout shows its full sidebar
+/// in; see `ui::desk`.
+#[cfg(test)]
+const FULL_SIDEBAR_POINTS: f64 = 980.0;
 /// Room the menu bar takes at the top of a screen (a notched MacBook's is
 /// the tallest), in points.
 const MENU_BAR_PT: f64 = 38.0;
@@ -1024,7 +1032,8 @@ impl ScreenRect {
 /// The native window's opening size (points) and outer position (physical
 /// pixels; `None` leaves it to macOS): `requested` (the test hook) or the
 /// `stored` size, else [`DEFAULT_WINDOW_HEIGHT`] of the screen at
-/// [`NATIVE_MAX_ASPECT`]; never smaller than [`MIN_WINDOW`] and always on
+/// `aspect` ([`NATIVE_MAX_ASPECT`] for the Kobo layout, [`DESKTOP_ASPECT`]
+/// for the desktop layout); never smaller than [`MIN_WINDOW`] and always on
 /// the visible part of a screen — the stored one's if it still exists
 /// (a monitor may have been unplugged since), else the main one.
 fn place_window(
@@ -1032,6 +1041,7 @@ fn place_window(
     requested: Option<(f64, f64)>,
     screens: &[ScreenRect],
     main: Option<ScreenRect>,
+    aspect: f64,
 ) -> ((f64, f64), Option<(i32, i32)>) {
     let on_screen = stored.and_then(|g| screens.iter().copied().find(|s| s.contains(g.x, g.y)));
     let Some(screen) = on_screen.or(main).or_else(|| screens.first().copied()) else {
@@ -1045,7 +1055,7 @@ fn place_window(
         .or(stored.map(|g| (g.width, g.height)))
         .unwrap_or_else(|| {
             let h = screen_h * DEFAULT_WINDOW_HEIGHT;
-            (h * NATIVE_MAX_ASPECT, h)
+            (h * aspect, h)
         });
     let w = w.min(max_w).max(MIN_WINDOW.0.min(max_w));
     let h = h.min(max_h).max(MIN_WINDOW.1.min(max_h));
@@ -1556,7 +1566,17 @@ impl WindowApp {
             .map(|m| ScreenRect::of(&m))
             .collect();
         let main = event_loop.primary_monitor().map(|m| ScreenRect::of(&m));
-        let ((w, h), position) = place_window(stored, requested, &screens, main);
+        let ((w, h), position) = place_window(
+            stored,
+            requested,
+            &screens,
+            main,
+            if self.desktop {
+                DESKTOP_ASPECT
+            } else {
+                NATIVE_MAX_ASPECT
+            },
+        );
         let mut attrs = Window::default_attributes()
             .with_title("gideon")
             .with_inner_size(LogicalSize::new(w, h))
@@ -2261,13 +2281,26 @@ mod tests {
     fn a_first_window_is_a_portrait_reading_size_centred_on_the_main_screen() {
         // A 1512x982-point Retina MacBook screen.
         let main = screen(0, 0, 3024, 1964, 2.0);
-        let ((w, h), pos) = place_window(None, None, &[main], Some(main));
+        let ((w, h), pos) = place_window(None, None, &[main], Some(main), NATIVE_MAX_ASPECT);
         assert!((h - 982.0 * DEFAULT_WINDOW_HEIGHT).abs() < 0.01, "{h}");
         assert!((w - h * 0.75).abs() < 0.01, "{w}");
         let (x, y) = pos.unwrap();
         let outer_w = (w * 2.0).round() as i32;
         assert!((x - (3024 - outer_w) / 2).abs() <= 1, "centred: {x}");
         assert!(y >= (MENU_BAR_PT * 2.0) as i32, "below the menu bar: {y}");
+    }
+
+    #[test]
+    fn the_desktop_layout_opens_a_landscape_window_capped_to_the_screen() {
+        let main = screen(0, 0, 3024, 1964, 2.0);
+        let ((w, h), _) = place_window(None, None, &[main], Some(main), DESKTOP_ASPECT);
+        assert!((h - 982.0 * DEFAULT_WINDOW_HEIGHT).abs() < 0.01, "{h}");
+        assert!((w - h * 1.6).abs() < 0.01, "{w}");
+        assert!(w >= FULL_SIDEBAR_POINTS, "wide enough for the full sidebar");
+        // A narrow screen caps the width.
+        let small = screen(0, 0, 1024, 768, 1.0);
+        let ((w, _), _) = place_window(None, None, &[small], Some(small), DESKTOP_ASPECT);
+        assert!(w <= 1024.0, "{w}");
     }
 
     #[test]
@@ -2283,7 +2316,7 @@ mod tests {
             height: 900.0,
         };
         assert_eq!(
-            place_window(Some(stored), None, &screens, Some(main)),
+            place_window(Some(stored), None, &screens, Some(main), NATIVE_MAX_ASPECT),
             ((700.0, 900.0), Some((3200, 0)))
         );
         // Hanging off the bottom right of it: pulled back on, and too tall
@@ -2294,14 +2327,15 @@ mod tests {
             width: 900.0,
             height: 2000.0,
         };
-        let ((w, h), pos) = place_window(Some(off), None, &screens, Some(main));
+        let ((w, h), pos) = place_window(Some(off), None, &screens, Some(main), NATIVE_MAX_ASPECT);
         assert_eq!(w, 900.0);
         assert_eq!(h, 1440.0 - MENU_BAR_PT - TITLE_BAR_PT);
         let (x, y) = pos.unwrap();
         assert_eq!(x, 3024 + 2560 - 900);
         assert_eq!(y, -200 + MENU_BAR_PT as i32);
         // That monitor is gone: the main screen instead, centred.
-        let ((w, _), pos) = place_window(Some(stored), None, &[main], Some(main));
+        let ((w, _), pos) =
+            place_window(Some(stored), None, &[main], Some(main), NATIVE_MAX_ASPECT);
         assert_eq!(w, 700.0);
         assert!(main.contains(pos.unwrap().0, pos.unwrap().1));
         // Never below the minimum.
@@ -2311,12 +2345,19 @@ mod tests {
             ..stored
         };
         assert_eq!(
-            place_window(Some(tiny), None, &screens, Some(main)).0,
+            place_window(Some(tiny), None, &screens, Some(main), NATIVE_MAX_ASPECT).0,
             MIN_WINDOW
         );
         // The test hook's size beats the stored one.
         assert_eq!(
-            place_window(Some(stored), Some((600.0, 800.0)), &screens, Some(main)).0,
+            place_window(
+                Some(stored),
+                Some((600.0, 800.0)),
+                &screens,
+                Some(main),
+                NATIVE_MAX_ASPECT
+            )
+            .0,
             (600.0, 800.0)
         );
     }
