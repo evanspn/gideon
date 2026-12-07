@@ -943,6 +943,18 @@ const TEST_SIZE_INTERVAL: Duration = Duration::from_millis(1500);
 /// File in the data dir with the native window's last frame: `x y w h`,
 /// the outer position in physical pixels and the inner size in points.
 const WINDOW_GEOMETRY_FILE: &str = "desktop-window";
+/// The same for the desktop (Library) layout. A layout keeps its own size:
+/// the Library wants a wide window, the native Kobo layout a portrait one,
+/// and switching between them should not hand either the other's shape.
+const DESK_WINDOW_GEOMETRY_FILE: &str = "desktop-window-library";
+
+fn geometry_file(desktop: bool) -> &'static str {
+    if desktop {
+        DESK_WINDOW_GEOMETRY_FILE
+    } else {
+        WINDOW_GEOMETRY_FILE
+    }
+}
 
 /// The framebuffer for a native window whose content area is `window`
 /// physical pixels: all of it, except that a window wider than
@@ -987,8 +999,18 @@ struct WindowGeometry {
     height: f64,
 }
 
-fn read_window_geometry(dir: &Path) -> Option<WindowGeometry> {
-    let text = std::fs::read_to_string(dir.join(WINDOW_GEOMETRY_FILE)).ok()?;
+fn read_window_geometry(dir: &Path, desktop: bool) -> Option<WindowGeometry> {
+    // Before the layouts kept separate frames there was only the one file,
+    // and the app (the desktop layout) wrote it: start from that.
+    let text = std::fs::read_to_string(dir.join(geometry_file(desktop)))
+        .or_else(|e| {
+            if desktop {
+                std::fs::read_to_string(dir.join(WINDOW_GEOMETRY_FILE))
+            } else {
+                Err(e)
+            }
+        })
+        .ok()?;
     let mut it = text.split_whitespace();
     let geometry = WindowGeometry {
         x: it.next()?.parse().ok()?,
@@ -999,10 +1021,10 @@ fn read_window_geometry(dir: &Path) -> Option<WindowGeometry> {
     (geometry.width.is_finite() && geometry.height.is_finite()).then_some(geometry)
 }
 
-fn store_window_geometry(dir: &Path, g: WindowGeometry) -> Result<()> {
+fn store_window_geometry(dir: &Path, desktop: bool, g: WindowGeometry) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(
-        dir.join(WINDOW_GEOMETRY_FILE),
+        dir.join(geometry_file(desktop)),
         format!("{} {} {:.0} {:.0}\n", g.x, g.y, g.width, g.height),
     )?;
     Ok(())
@@ -1452,7 +1474,7 @@ impl WindowApp {
             width: size.width,
             height: size.height,
         };
-        if let Err(e) = store_window_geometry(&dir, geometry) {
+        if let Err(e) = store_window_geometry(&dir, self.desktop, geometry) {
             eprintln!("gideon: couldn't save the window size: {e:#}");
         }
     }
@@ -1588,7 +1610,11 @@ impl WindowApp {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) -> winit::window::WindowAttributes {
-        let stored = self.geometry_dir.as_deref().and_then(read_window_geometry);
+        let desktop = self.desktop;
+        let stored = self
+            .geometry_dir
+            .as_deref()
+            .and_then(|dir| read_window_geometry(dir, desktop));
         let requested = self.test_sizes.pop_front();
         let screens: Vec<ScreenRect> = event_loop
             .available_monitors()
@@ -2422,17 +2448,28 @@ mod tests {
     #[test]
     fn window_geometry_round_trips() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_window_geometry(dir.path()), None);
+        assert_eq!(read_window_geometry(dir.path(), false), None);
         let g = WindowGeometry {
             x: -1200,
             y: 64,
             width: 720.0,
             height: 960.0,
         };
-        store_window_geometry(dir.path(), g).unwrap();
-        assert_eq!(read_window_geometry(dir.path()), Some(g));
+        store_window_geometry(dir.path(), false, g).unwrap();
+        assert_eq!(read_window_geometry(dir.path(), false), Some(g));
+        // The desktop layout starts from the old shared file…
+        assert_eq!(read_window_geometry(dir.path(), true), Some(g));
+        let wide = WindowGeometry {
+            width: 1440.0,
+            height: 900.0,
+            ..g
+        };
+        store_window_geometry(dir.path(), true, wide).unwrap();
+        // …then each layout keeps its own frame.
+        assert_eq!(read_window_geometry(dir.path(), true), Some(wide));
+        assert_eq!(read_window_geometry(dir.path(), false), Some(g));
         std::fs::write(dir.path().join(WINDOW_GEOMETRY_FILE), "garbage").unwrap();
-        assert_eq!(read_window_geometry(dir.path()), None);
+        assert_eq!(read_window_geometry(dir.path(), false), None);
     }
 
     #[test]
