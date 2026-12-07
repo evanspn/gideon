@@ -169,6 +169,17 @@ jobs:
           sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/first-frame.png" | tee "$RUNNER_TEMP/dims.txt"
           grep -q 'pixelWidth: 1264' "$RUNNER_TEMP/dims.txt"
           grep -q 'pixelHeight: 1680' "$RUNNER_TEMP/dims.txt"
+      # Drive the real app headlessly through scripted taps, swipes and keys
+      # (ci/desktop-e2e/*.gdscript), each against a fresh fixture library.
+      - name: Desktop e2e scripts (headless)
+        if: needs.changes.outputs.code == 'true'
+        run: ci/desktop-e2e/run.sh target/release/gideon "$RUNNER_TEMP/desktop-e2e"
+      - uses: actions/upload-artifact@v4
+        if: failure() && needs.changes.outputs.code == 'true'
+        with:
+          name: desktop-e2e-shots
+          path: ${{ runner.temp }}/desktop-e2e
+          if-no-files-found: ignore
       - name: Package
         if: needs.changes.outputs.code == 'true'
         run: |

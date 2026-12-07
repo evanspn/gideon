@@ -144,6 +144,16 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
 - Settings and sources live in `~/Library/Application Support/gideon`
   (override with `GIDEON_DATA_DIR`). Any folder of CBZs works as a library;
   `python3 ci/make_fixture.py path/to/manga` makes a small sample.
+- `--script flows.gdscript [--headless] [--script-out DIR]`: drive the app
+  from a script instead of the mouse — `tap X Y`, `swipe X1 Y1 X2 Y2 [ms]`,
+  `hold X Y [ms]`, `key left|right|pageup|pagedown|space|enter|esc`,
+  `wait MS`, `wait-frame [timeout_ms]`, `shot NAME.png`,
+  `expect-flush full|partial`, `expect-pixel X Y #rrggbb [tol]`,
+  `expect-changed`, `quit` (coordinates in panel pixels). The first failed
+  expectation saves `fail.png`, prints `FAIL line N: ...` and exits
+  non-zero. Works headless and in the live window, without OS-level mouse
+  injection. `ci/desktop-e2e/run.sh` runs the flows in `ci/desktop-e2e/`
+  (CI does too); details in `crates/gideon-app/src/desktop_script.rs`.
 - Battery, frontlight, suspend, Wi-Fi and Bluetooth are stubbed; source
   fetches use the Mac's network. None of the Kobo device code (framebuffer,
   evdev, MTK radios, suspend) runs.
