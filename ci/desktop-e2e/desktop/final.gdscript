@@ -51,7 +51,7 @@ wait-frame
 select 200 148 560 172
 wait-frame
 shot highlight.png
-expect-pixel 300 130 #000000 8
+expect-pixel 300 130 #cccccc 8
 expect-pixel 566 186 #a85f38 8
 dkey esc
 wait-frame

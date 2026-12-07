@@ -10315,7 +10315,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             false,
         );
         // The selection last, inverted over its words.
-        Self::paint_selection(&mut canvas, &marks);
+        Self::paint_selection(&mut canvas, &marks, l.desk);
         if self.load_settings().book_night {
             for p in &mut canvas.pixels {
                 *p = 255 - *p;

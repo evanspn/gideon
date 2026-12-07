@@ -603,6 +603,22 @@ fn a_pdf_and_a_highlight_open_menus_at_the_click() {
         menu_labels(&app),
         ["Yellow", "Blue", "Pink", "Define", "Add a note\u{2026}"]
     );
+    // The selection is a grey wash under black words, not inverted.
+    let marks = app.page_marks();
+    let (r, _) = marks
+        .iter()
+        .find(|(_, m)| *m == crate::ui::highlights::Mark::Selected)
+        .unwrap();
+    let page = app.compose_current().unwrap();
+    let px: Vec<u8> = (r.1..r.1 + r.3)
+        .flat_map(|y| (r.0..r.0 + r.2).map(move |x| (x, y)))
+        .map(|(x, y)| page.pixel(x, y))
+        .collect();
+    assert!(px.contains(&crate::ui::highlights::SELECTION_WASH));
+    assert!(px
+        .iter()
+        .all(|&p| p <= crate::ui::highlights::SELECTION_WASH));
+    assert!(px.iter().any(|&p| p < 0x40), "black words");
     let rect = app.desk.as_ref().unwrap().menu.as_ref().unwrap().rect;
     assert_eq!((rect.x, rect.y), (x1, y1));
     // Blue: saved in blue, the menu and the selection gone.
@@ -661,6 +677,23 @@ fn discover_and_a_sources_listings_scroll_as_desktop_lists() {
         app.desk_list_point(10, l.row_h + 3),
         Some((10, l.title_h + l.row_h + 3))
     );
+    // Search…: a sheet over the listings, Return runs it.
+    click(
+        &mut app,
+        g.content.x + 200,
+        g.content.y + 2 * l.row_h + l.row_h / 2,
+    );
+    assert!(matches!(app.stack.last(), Some(Screen::Search { .. })));
+    assert!(app.desk_dialog_open());
+    for c in "Long".chars() {
+        key(&mut app, DeskKey::Char(c));
+    }
+    key(&mut app, DeskKey::Enter);
+    assert!(!app.desk_dialog_open());
+    assert!(!matches!(app.stack.last(), Some(Screen::Search { .. })));
+    while matches!(app.stack.last(), Some(s) if !matches!(s, Screen::Listings { .. })) {
+        app.stack.pop();
+    }
     // Back to Discover: where it was.
     let _ = app.desk_back();
     assert_eq!(app.desk_discover_scroll(), app.desk_discover_max_scroll());

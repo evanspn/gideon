@@ -183,14 +183,15 @@ fn the_search_button_submits_and_a_click_in_the_field_places_the_caret() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = source_search(dir.path());
     type_str(&mut app, "naruto");
+    // The search is a sheet over the window: its field and button.
     let g = app.desk_geom().unwrap();
-    let (field, button) = desk::field::entry_rects(&app.layout, "Search");
+    let lay = app.desk_dialog_layout(&g).unwrap();
     // At the field's left edge: the caret goes to the start.
     done(
         &mut app,
         UiEvent::Tap {
-            x: g.content.x + field.x + 2,
-            y: g.content.y + field.y + field.h / 2,
+            x: lay.field.x + 2,
+            y: lay.field.y + lay.field.h / 2,
         },
     );
     type_str(&mut app, "x");
@@ -198,8 +199,8 @@ fn the_search_button_submits_and_a_click_in_the_field_places_the_caret() {
     done(
         &mut app,
         UiEvent::Tap {
-            x: g.content.x + button.x + button.w / 2,
-            y: g.content.y + button.y + button.h / 2,
+            x: lay.action.x + lay.action.w / 2,
+            y: lay.action.y + lay.action.h / 2,
         },
     );
     assert_eq!(*app.gateway.searches.borrow(), vec!["xnaruto".to_string()]);
