@@ -239,12 +239,21 @@ jobs:
   # version and smoke-tested (ci/desktop-smoke.sh) before it is handed to
   # the publish job. A failing smoke fails this job, which blocks the whole
   # release: publish needs it.
+  #
+  # Signing (docs/MACOS_SIGNING.md): with the MACOS_CERT_P12 secret set, the
+  # app and .dmg are signed with the Developer ID certificate (hardened
+  # runtime), the .dmg is notarized and stapled, and the smoke also requires
+  # Gatekeeper to accept both as notarized. Without it the build is ad-hoc
+  # signed, as before. Secrets reach this workflow only on pushes to main
+  # and manual runs; it has no pull_request trigger, and CI's PR `desktop`
+  # job never uses them.
   macos:
     name: Build and smoke-test the macOS .dmg
     needs: version
     runs-on: macos-latest
-    # Cold-cache release build of the desktop app plus the smoke test.
-    timeout-minutes: 30
+    # Cold-cache release build, notarization (usually minutes, can be more)
+    # and the smoke test.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -271,15 +280,109 @@ jobs:
         if: needs.version.outputs.bump == 'yes'
         run: cargo update --workspace
 
+      # Secrets can't be tested in `if:`; this step decides once.
+      - name: Check for signing credentials
+        id: creds
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          if [ -z "$MACOS_CERT_P12" ]; then
+            echo "::notice title=macOS signing::unsigned build: MACOS_CERT_P12 not set (ad-hoc signed, not notarized)"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A signed but un-notarized .dmg is still blocked by Gatekeeper:
+          # with the certificate present, a missing notary secret is an error.
+          missing=""
+          for name in MACOS_CERT_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            eval "value=\${$name}"
+            [ -n "$value" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=macOS signing::MACOS_CERT_P12 is set but these secrets are not:$missing"
+            exit 1
+          fi
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      # A throwaway keychain holding only the Developer ID certificate,
+      # deleted in the always() step below.
+      - name: Import the Developer ID certificate
+        id: keychain
+        if: steps.creds.outputs.signed == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set +x
+          keychain="$RUNNER_TEMP/gideon-signing.keychain-db"
+          kc_pass="$(openssl rand -base64 32)"
+          echo "::add-mask::$kc_pass"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          p12="$RUNNER_TEMP/developer-id.p12"
+          (umask 077 && printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$p12")
+          security import "$p12" -k "$keychain" -f pkcs12 -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain" > /dev/null
+          # The Developer ID G2 intermediate, so the identity validates even
+          # if the runner image lacks it and the .p12 holds only the leaf.
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
+            https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" || true
+          # Prepend to the user search list so codesign finds the identity.
+          # shellcheck disable=SC2046 # one path per word, as security prints them
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$keychain"
+          line="$(security find-identity -v -p codesigning "$keychain" | grep '"Developer ID Application: ' | head -n 1)"
+          if [ -z "$line" ]; then
+            echo "::error title=macOS signing::no valid 'Developer ID Application' identity in MACOS_CERT_P12"
+            exit 1
+          fi
+          # Sign by SHA-1 hash: unambiguous even if a name repeats.
+          hash="$(echo "$line" | awk '{print $2}')"
+          name="${line#*\"}"
+          name="${name%\"*}"
+          echo "identity=$hash" >> "$GITHUB_OUTPUT"
+          echo "Signing with $name ($hash)"
+
       - name: Build gideon.app and the .dmg
+        env:
+          # Empty when unsigned: package-macos.sh then signs ad-hoc.
+          MACOS_SIGN_IDENTITY: ${{ steps.keychain.outputs.identity }}
         run: scripts/package-macos.sh "$RUNNER_TEMP/dist"
+
+      - name: Notarize and staple the .dmg
+        if: steps.creds.outputs.signed == 'true'
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: scripts/notarize-macos.sh "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.dmg"
 
       - name: Smoke-test the .dmg
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          SIGNED: ${{ steps.creds.outputs.signed }}
         run: |
+          set -- --expect-version "$VERSION"
+          [ "$SIGNED" != true ] || set -- "$@" --expect-notarized
           ci/desktop-smoke.sh "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.dmg" \
-            "$RUNNER_TEMP/desktop-smoke" --expect-version "$VERSION"
+            "$RUNNER_TEMP/desktop-smoke" "$@"
+
+      - name: Delete the signing keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/gideon-signing.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain"
+            echo "deleted the signing keychain"
+          fi
+          rm -f "$RUNNER_TEMP/developer-id.p12"
 
       - uses: actions/upload-artifact@v4
         if: failure()

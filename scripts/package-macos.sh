@@ -3,13 +3,32 @@
 # zip it as gideon-desktop-macos-arm64.zip and wrap it in a drag-to-install
 # disk image, gideon-desktop-macos-arm64.dmg (scripts/make-dmg.sh).
 #
-#   scripts/package-macos.sh [out-dir]       # default out-dir: dist/
+#   scripts/package-macos.sh [--identity ID] [out-dir]   # default out-dir: dist/
 #
-# The bundle is ad-hoc signed (codesign -s -) so Apple Silicon will run it.
-# It is NOT notarized: Gatekeeper blocks a downloaded copy until it is
-# opened with right-click > Open, or `xattr -dr com.apple.quarantine gideon.app`.
+# Signing:
+# - With a Developer ID identity (--identity, or MACOS_SIGN_IDENTITY: the
+#   certificate's name, "Developer ID Application: NAME (TEAMID)", or its
+#   SHA-1 hash from `security find-identity -v -p codesigning`), the binary
+#   and then the bundle are signed inside-out with the hardened runtime and
+#   a secure timestamp (no --deep, no entitlements: gideon needs none), and
+#   the .dmg is signed too. Notarize the .dmg afterwards with
+#   scripts/notarize-macos.sh; docs/MACOS_SIGNING.md has the setup.
+# - Without one, the bundle is ad-hoc signed (codesign -s -) so Apple
+#   Silicon will run it. That build is NOT notarized: Gatekeeper blocks a
+#   downloaded copy until it is allowed in System Settings > Privacy &
+#   Security (Open Anyway), or `xattr -dr com.apple.quarantine gideon.app`.
 set -eu
 cd "$(dirname "$0")/.."
+
+identity="${MACOS_SIGN_IDENTITY:-}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --identity) identity="${2:?--identity needs a value}"; shift 2 ;;
+        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -*) echo "package-macos: unknown option $1" >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
 
 out="${1:-dist}"
 mkdir -p "$out"
@@ -76,11 +95,29 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
-codesign --force --deep -s - "$app"
+if [ -n "$identity" ]; then
+    # Inside-out: the executable, then the bundle (which seals Info.plist
+    # and Resources). --options runtime is the hardened runtime that
+    # notarization requires; --timestamp asks Apple's timestamp server.
+    for path in "$app/Contents/MacOS/gideon" "$app"; do
+        codesign --force --options runtime --timestamp -s "$identity" "$path"
+    done
+    codesign --verify --strict --verbose=2 "$app"
+else
+    codesign --force --deep -s - "$app"
+fi
 
 zip_path="$out/gideon-desktop-macos-arm64.zip"
 rm -f "$zip_path"
 # ditto keeps the bundle and its signature intact; no AppleDouble ._ files.
 ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip_path"
-scripts/make-dmg.sh "$app" "$out/gideon-desktop-macos-arm64.dmg"
-echo "Built $app (version $version), $zip_path and $out/gideon-desktop-macos-arm64.dmg"
+dmg="$out/gideon-desktop-macos-arm64.dmg"
+scripts/make-dmg.sh "$app" "$dmg"
+if [ -n "$identity" ]; then
+    codesign --force --timestamp -s "$identity" "$dmg"
+    codesign --verify --strict --verbose=2 "$dmg"
+    signed="signed (hardened runtime) with $identity"
+else
+    signed="ad-hoc signed"
+fi
+echo "Built $app (version $version, $signed), $zip_path and $dmg"
