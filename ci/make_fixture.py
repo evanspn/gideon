@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate a small CBZ fixture library for CI smoke tests.
 
-Usage: make_fixture.py <output-dir> [--rich]
+Usage: make_fixture.py <output-dir> [--rich] [--mal]
 
 Creates <output-dir>/Sample Manga/vol1.cbz with three solid-gray PNG pages
 (named so natural sorting matters) and a ComicInfo.xml, plus a minimal EPUB
@@ -11,6 +11,13 @@ beside the library at <output-dir>/../Books/Kurt Vonnegut/book-0001.epub.
 series with coloured cover pages, several chapters each, reading progress,
 stored metadata (with `fetched_at` set, so nothing is fetched), and more
 books with covers. The default output is unchanged.
+
+--mal (implies --rich) adds a cached MyAnimeList list as a signed-in,
+linked device keeps it (.gideon/mal_list.json and mal_state.json): two rich
+series are on it (and on the device), five more are not — one with a
+cached cover, one ongoing, one whose match is flagged, one with no source
+known, one completed — and one dropped series that the Library leaves out.
+Nothing in it needs the network.
 """
 
 import json
@@ -280,6 +287,60 @@ def rich(out_dir: str) -> None:
     print(f"rich fixture: {len(RICH_BOOKS)} more books in {books_root}")
 
 
+# (mal_id, title, chapters read, chapters (0 = ongoing), status, source series or None)
+MAL_ENTRIES = [
+    (9001, "Harbor Lights", 8, 12, "reading", None),  # on the device
+    (9002, "Iron Orchard", 8, 8, "completed", None),  # on the device
+    (9101, "Tidewater Saga", 12, 40, "reading", "Tidewater Saga"),
+    (9102, "Cinder Road", 57, 0, "reading", "Cinder Road"),
+    (9103, "Moth and Lantern", 3, 24, "on_hold", "Moth and Lantern"),
+    (9104, "Second Spring", 0, 18, "plan_to_read", None),
+    (9105, "The Long Winter Garden", 31, 31, "completed", "The Long Winter Garden"),
+    (9106, "Left Behind", 2, 10, "dropped", None),
+]
+LOCAL_MAL_IDS = {"Harbor Lights": 9001, "Iron Orchard": 9002}
+
+
+def mal(out_dir: str) -> None:
+    gideon = os.path.join(out_dir, ".gideon")
+    # The two local series carry their MyAnimeList id, as a metadata match
+    # would have stored it.
+    path = os.path.join(gideon, "series.json")
+    with open(path) as f:
+        index = json.load(f)
+    for name, mal_id in LOCAL_MAL_IDS.items():
+        index["series"][name]["meta"]["mal_id"] = mal_id
+    with open(path, "w") as f:
+        json.dump(index, f)
+    entries = [
+        {"mal_id": i, "title": t, "chapters_read": r, "status": st, "score": 0,
+         "num_chapters": n}
+        for i, t, r, n, st, _ in MAL_ENTRIES
+    ]
+    with open(os.path.join(gideon, "mal_list.json"), "w") as f:
+        json.dump(entries, f)
+    origins = [
+        {"series": src, "mal_id": i, "source_id": "fixture.source",
+         "source_name": "Fixture Source", "manga_id": f"mal-{i}", "manga_title": t}
+        for i, t, _, _, _, src in MAL_ENTRIES if src
+    ]
+    # "Moth and Lantern" rests on a low-confidence automatic match.
+    matches = {
+        "Moth and Lantern": {"series": "Moth and Lantern", "mal_id": 9103,
+                             "user": False, "flagged": True},
+    }
+    state = {"last_synced": int(time.time()) - 600, "baselined": True, "linked": True,
+             "matches": matches, "origins": origins}
+    with open(os.path.join(gideon, "mal_state.json"), "w") as f:
+        json.dump(state, f)
+    # A cover MyAnimeList served for one of them, cached by an earlier sync.
+    covers = os.path.join(gideon, "mal_covers")
+    os.makedirs(covers, exist_ok=True)
+    with open(os.path.join(covers, "9101.img"), "wb") as f:
+        f.write(png_rgb(200, 300, (30, 80, 100), (160, 210, 220), (240, 190, 80)))
+    print(f"mal fixture: {len(MAL_ENTRIES)} MyAnimeList entries in {gideon}")
+
+
 def main() -> None:
     out_dir = sys.argv[1]
     manga_dir = os.path.join(out_dir, "Sample Manga")
@@ -349,8 +410,10 @@ def main() -> None:
         z.writestr("OEBPS/Images/plate.png", png(120, 80, 64))
     print(f"fixture written to {epub_path}")
 
-    if "--rich" in sys.argv[2:]:
+    if "--rich" in sys.argv[2:] or "--mal" in sys.argv[2:]:
         rich(out_dir)
+    if "--mal" in sys.argv[2:]:
+        mal(out_dir)
 
 
 if __name__ == "__main__":

@@ -218,6 +218,28 @@ series falls back to reading order. If MAL's next chapter isn't downloaded,
 opening the series says "Continue at chapter N — not downloaded yet" over the
 chapter list it is downloaded from.
 
+### The Library is the whole MAL list
+
+Every signed-in, linked device lists the whole MAL list in its Library:
+reading, on hold, plan to read and completed (dropped stays out). A series on
+the device shows as itself; the rest follow it as entries marked "not
+downloaded", with MAL's status and "Ch N of M". It comes from the cached
+`mal_list.json`, so it works offline, and it rebuilds whenever a sync lands a
+new list: an entry removed on MAL leaves the Library, but nothing on disk is
+ever deleted. Nothing downloads on its own (Kobo storage and bandwidth are
+small).
+
+Opening an entry offers its chapter from a source: "Download chapter N"
+(MAL's next) and "All chapters", from the source this series was last
+downloaded from on any of the user's devices. Devices publish that, per
+series, to `series_origins` (migration 0008; each user reads and writes only
+their own rows) and every pull returns it. An entry with no source, or whose
+match is low-confidence, opens the search for its title instead; what is
+downloaded from there is pinned to that MAL entry (a `mal_override`). The
+desktop caches MAL's cover art (`.gideon/mal_covers/`, only from
+`cdn.myanimelist.net`, at most 60 per sync); the Kobo never fetches it and
+draws a framed title card.
+
 ### Matching series to MAL
 
 Matches are kept per account in `mal_matches` (migration 0008) and come with

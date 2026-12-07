@@ -11,7 +11,8 @@
 # stored beside the CBZs) and its own GIDEON_DATA_DIR, so scripts never see
 # each other's state. Shots go to <out-dir>/<script>/. Exits non-zero if
 # any script fails. Update checks read ci/desktop-e2e/update-feed.json
-# instead of GitHub, so the suite runs offline.
+# instead of GitHub, so the suite runs offline. Scripts named mal-* get
+# the fixture's cached MyAnimeList list too (make_fixture.py --mal).
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 
@@ -26,7 +27,10 @@ export GIDEON_UPDATE_FEED
 failed=""
 for script in ci/desktop-e2e/*.gdscript; do
     name="$(basename "$script" .gdscript)"
-    python3 ci/make_fixture.py "$work/$name/Manga" >/dev/null
+    case "$name" in
+    mal-*) python3 ci/make_fixture.py "$work/$name/Manga" --mal >/dev/null ;;
+    *) python3 ci/make_fixture.py "$work/$name/Manga" >/dev/null ;;
+    esac
     rm -rf "${out:?}/$name"
     echo "== $name"
     if ! GIDEON_DATA_DIR="$work/$name/data" "$bin" browse \
@@ -38,7 +42,10 @@ done
 
 for script in ci/desktop-e2e/desktop/*.gdscript; do
     name="desktop-$(basename "$script" .gdscript)"
-    python3 ci/make_fixture.py "$work/$name/Manga" --rich >/dev/null
+    case "$name" in
+    desktop-mal-*) python3 ci/make_fixture.py "$work/$name/Manga" --mal >/dev/null ;;
+    *) python3 ci/make_fixture.py "$work/$name/Manga" --rich >/dev/null ;;
+    esac
     rm -rf "${out:?}/${name:?}"
     echo "== $name"
     if ! GIDEON_DATA_DIR="$work/$name/data" "$bin" browse \

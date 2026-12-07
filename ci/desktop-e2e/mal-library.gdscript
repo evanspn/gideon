@@ -1,0 +1,30 @@
+# Kobo layout: the Library lists the whole MyAnimeList list (fixture:
+# make_fixture.py --mal, no network). The MAL entries not on the device
+# follow the local series, so they start on page 2 of the list. Tapping one
+# raises its sheet without a flash; nothing downloads until a row says so.
+tap 158 1625
+wait-frame
+shot mal-page1.png
+# Page 2: the last local series, then the MAL entries.
+tap 1193 50
+wait-frame
+shot mal-page2.png
+# Tidewater Saga, MAL 12 of 40 with a known source: the sheet offers
+# chapter 13. It slides over a list that does not move: Partial.
+tap 600 600
+wait-frame
+expect-flushes partial
+shot mal-sheet.png
+# Cancel (the last row) reveals the list again: Full, as every dismissal.
+tap 600 1640
+wait-frame
+expect-flush full
+# Moth and Lantern rests on a flagged match: only the search is offered.
+tap 600 800
+wait-frame
+expect-flushes partial
+shot mal-sheet-flagged.png
+tap 600 1640
+wait-frame
+expect-flush full
+quit

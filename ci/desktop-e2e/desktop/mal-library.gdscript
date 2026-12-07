@@ -1,0 +1,48 @@
+# The Library lists the whole MyAnimeList list (fixture: make_fixture.py
+# --mal, no network). Series on the device show as themselves; the rest
+# follow them, marked "not downloaded" with MAL's progress, and opening one
+# offers the download in the inspector without downloading anything.
+dkey cmd+2
+wait-frame
+# The toolbar counts both.
+shot mal-list-light.png
+# Tidewater Saga (MAL 12 of 40, source known): its row sits after the
+# eight local series. A click selects it; the inspector offers chapter 13.
+tap 600 800
+wait-frame
+expect-flush partial
+expect-changed
+# "Download chapter 13" is the accent button.
+expect-pixel 1135 258 #a85f38 12
+shot mal-inspector-light.png
+# Enter opens it: still only the offer, nothing downloads.
+dkey enter
+wait-frame
+expect-pixel 1135 258 #a85f38 12
+# Right-click: the sheet's rows as a menu.
+rclick 600 800
+wait-frame
+expect-flush partial
+shot mal-menu-light.png
+dkey esc
+wait-frame
+# Moth and Lantern rests on a flagged match: the only offer is the search.
+tap 600 870
+wait-frame
+expect-pixel 1135 258 #a85f38 12
+shot mal-flagged-light.png
+# Dark, as macOS turns dark.
+appearance dark
+wait-frame
+expect-flush full
+shot mal-flagged-dark.png
+tap 600 800
+wait-frame
+shot mal-inspector-dark.png
+dkey cmd+g
+wait-frame
+shot mal-grid-dark.png
+appearance light
+wait-frame
+shot mal-grid-light.png
+quit
