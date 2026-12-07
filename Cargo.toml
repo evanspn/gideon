@@ -42,3 +42,20 @@ tempfile = "3"
 lto = "thin"
 strip = true
 codegen-units = 1
+
+# Tests drive the real renderer (decode, scale, dither, rasterise text) a few
+# thousand times, and unoptimised that is where all the time went: the
+# gideon-app suite took 88s in CI, one fuzz-style test alone 37s. Optimising
+# the dependencies and the two pixel-pushing crates takes the suite to ~3s
+# locally for about a second more compile; the dependencies are built once
+# and cached. gideon-app and the rest of the workspace stay at opt-level 0 so
+# edit-compile-debug is unchanged, and overflow checks and debug assertions
+# stay on everywhere (they are profile-wide, not per-package opt-level).
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.gideon-render]
+opt-level = 2
+
+[profile.dev.package.gideon-core]
+opt-level = 2
