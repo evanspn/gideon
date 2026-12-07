@@ -10,7 +10,8 @@
 # Each script gets its own library (ci/make_fixture.py; reading progress is
 # stored beside the CBZs) and its own GIDEON_DATA_DIR, so scripts never see
 # each other's state. Shots go to <out-dir>/<script>/. Exits non-zero if
-# any script fails.
+# any script fails. Update checks read ci/desktop-e2e/update-feed.json
+# instead of GitHub, so the suite runs offline.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 
@@ -18,6 +19,9 @@ bin="${1:-target/release/gideon}"
 out="${2:-${TMPDIR:-/tmp}/gideon-desktop-e2e}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+# Update checks read a local release list, never GitHub.
+GIDEON_UPDATE_FEED="$PWD/ci/desktop-e2e/update-feed.json"
+export GIDEON_UPDATE_FEED
 
 failed=""
 for script in ci/desktop-e2e/*.gdscript; do
