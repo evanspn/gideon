@@ -11,6 +11,7 @@ pub mod heatmap;
 pub mod panels;
 pub mod shelf;
 pub mod text;
+pub mod tokens;
 pub mod widgets;
 
 use image::imageops::FilterType;
