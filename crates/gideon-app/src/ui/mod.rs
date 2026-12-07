@@ -204,11 +204,14 @@ const HOME_DETAILS: [&str; 5] = [
 ];
 /// The "Check for updates" card's line in a build that cannot update itself
 /// (the desktop window: the updater installs the Kobo ARM binary).
-const UPDATES_UNAVAILABLE_DETAIL: &str = "Kobo-only — rebuild from source";
-/// What "Check for updates" says in such a build.
-const UPDATES_UNAVAILABLE_BODY: &str = "Updates are Kobo-only — rebuild from source.\n\
-     The updater installs the Kobo build of gideon; on this computer, \
-     pull the newest code and rebuild instead.";
+const UPDATES_UNAVAILABLE_DETAIL: &str = "Kobo-only — download the newest .dmg";
+/// What "Check for updates" says in such a build. Most desktop users
+/// installed a release's .dmg, so that is the way to update; building from
+/// source is the aside.
+const UPDATES_UNAVAILABLE_BODY: &str = "Updates are Kobo-only — this app can't update itself.\n\
+     To update, download the newest gideon-desktop .dmg from \
+     github.com/evanspn/gideon/releases and drag gideon into Applications \
+     again. Built from source? Pull the newest code and rebuild.";
 /// A tappable top row shown on Home ONLY when offline (device only): a manual
 /// "scan + reconnect" for the roam-while-idle case, without a battery-draining
 /// background connectivity poll.

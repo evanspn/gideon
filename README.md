@@ -184,7 +184,8 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
   scripts. None of the Kobo device code (framebuffer, evdev, MTK radios,
   suspend) runs.
 - "Check for updates" is off: updates are Kobo-only (the updater installs
-  the Kobo ARM build), so rebuild from source instead.
+  the Kobo ARM build). To update the app, install the newest release's
+  .dmg over it (below), or rebuild from source.
 
 ### Install gideon.app
 
@@ -194,13 +195,22 @@ drag `gideon` onto the `Applications` link beside it, then eject the disk
 image.
 
 The app is ad-hoc signed but **not notarized** (no Apple Developer ID), so
-Gatekeeper blocks the first launch of a downloaded copy. Either right-click
-`gideon` in Applications > Open > Open (once; later launches are normal), or
-run:
+Gatekeeper blocks the first launch of a copy downloaded in a browser.
+Dismiss the warning, then either:
 
-```sh
-xattr -dr com.apple.quarantine /Applications/gideon.app
-```
+- open System Settings > Privacy & Security, go to Security, click
+  **Open Anyway** for gideon (it is offered for about an hour after the
+  blocked launch) and enter your password (once; later launches are
+  normal). On macOS 14 and earlier, right-click `gideon` in Applications >
+  Open > Open also works; macOS 15 removed that shortcut.
+- or clear the download's quarantine flag in Terminal:
+
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/gideon.app
+  ```
+
+To update, download the newest release's .dmg and drag `gideon` onto
+`Applications` again, replacing the old copy (quit gideon first).
 
 **From source:**
 
