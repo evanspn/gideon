@@ -60,13 +60,9 @@ const GRID_CELL_MIN_PT: f32 = 130.0;
 /// Two clicks on the same item this close together open it.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
-const BLACK: [u8; 3] = [0, 0, 0];
-const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
-const RULE: [u8; 3] = [0xCC, 0xCC, 0xCC];
-const ROW_RULE: [u8; 3] = [0xE3, 0xE3, 0xE3];
-const MUTED: [u8; 3] = [0x44, 0x44, 0x44];
-const GROUP: [u8; 3] = [0x55, 0x55, 0x55];
-const COVER_BLANK: [u8; 3] = [0x77, 0x77, 0x77];
+// The shell's greys are shared design tokens: the web dashboard's
+// `web/tokens.css` is generated from the same constants.
+use gideon_render::tokens::{BLACK, COVER_BLANK, GROUP, MUTED, ROW_RULE, RULE, WHITE};
 
 /// An axis-aligned rectangle in frame (or, where said, content) pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

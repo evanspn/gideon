@@ -30,10 +30,12 @@
 
 use gideon_render::RgbPage;
 
-/// Dark paper: the window background in dark mode.
-pub const DARK_PAPER: [u8; 3] = [0x1C, 0x1C, 0x1E];
-/// Dark-mode ink: what black text becomes.
-pub const DARK_INK: [u8; 3] = [0xE8, 0xE8, 0xE8];
+// The mapping itself lives in gideon-render, so the web's colour tokens
+// (`web/tokens.css`, written by `gideon_render::tokens::css`) come from the
+// same code as the desktop's dark frames.
+use gideon_render::tokens::flip;
+#[allow(unused_imports)]
+pub use gideon_render::tokens::{dark_color, tone, DARK_INK, DARK_PAPER};
 
 /// "system" (follow macOS), "light" or "dark".
 pub const APPEARANCE_STEPS: [&str; 3] = ["system", "light", "dark"];
@@ -66,26 +68,14 @@ pub struct FieldColors {
 impl FieldColors {
     pub fn for_theme(t: &gideon_render::widgets::Theme) -> Self {
         Self {
-            background: [0xFF, 0xFF, 0xFF],
-            border: [0xCC, 0xCC, 0xCC],
+            background: gideon_render::tokens::WHITE,
+            border: gideon_render::tokens::RULE,
             focus_border: t.accent,
-            text: [0x00, 0x00, 0x00],
-            placeholder: [0x88, 0x88, 0x88],
+            text: gideon_render::tokens::BLACK,
+            placeholder: gideon_render::tokens::PLACEHOLDER,
             caret: t.accent,
             selection: t.accent_wash(),
         }
-    }
-}
-
-/// Mirror one pixel's lightness, keeping hue and chroma. Its own inverse.
-#[inline]
-fn flip(p: &mut [u8]) {
-    let max = p[0].max(p[1]).max(p[2]) as i32;
-    let min = p[0].min(p[1]).min(p[2]) as i32;
-    let shift = 255 - (max + min);
-    for c in p.iter_mut() {
-        // In 255-max ..= 255-min, so always a valid byte.
-        *c = (*c as i32 + shift) as u8;
     }
 }
 
@@ -111,20 +101,6 @@ pub fn protect_gray(pixels: &mut [u8], dark: bool) {
             *v = 255 - *v;
         }
     }
-}
-
-/// Channel `c` of a value laid onto the dark tone range.
-#[inline]
-pub fn tone(v: u8, c: usize) -> u8 {
-    let (lo, hi) = (DARK_PAPER[c] as u32, DARK_INK[c] as u32);
-    (lo + (v as u32 * (hi - lo) + 127) / 255) as u8
-}
-
-/// What a colour drawn in light terms looks like in dark mode.
-#[allow(dead_code)]
-pub fn dark_color(mut rgb: [u8; 3]) -> [u8; 3] {
-    flip(&mut rgb);
-    [tone(rgb[0], 0), tone(rgb[1], 1), tone(rgb[2], 2)]
 }
 
 /// Map a finished light frame to dark, in place.
