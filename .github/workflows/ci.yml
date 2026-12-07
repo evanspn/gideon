@@ -133,6 +133,61 @@ jobs:
           printf 'n\nq\n' | ./target/debug/gideon read "/tmp/manga/Sample Manga/vol1.cbz"
           ./target/debug/gideon library /tmp/manga | grep -F "(page 2/3)"
 
+  # The macOS desktop window build (`desktop` feature): fast UI iteration on
+  # a Mac. Compiles the window backend, runs the suite with it on, renders
+  # the first frame headlessly as a smoke test, and uploads an unsigned
+  # arm64 binary. It exercises none of the Kobo device paths.
+  desktop:
+    name: macOS desktop build
+    runs-on: macos-latest
+    timeout-minutes: 25
+    needs: changes
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs.code == 'true'
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.code == 'true'
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.code == 'true'
+      - name: Clippy (desktop feature)
+        if: needs.changes.outputs.code == 'true'
+        run: cargo clippy --workspace --all-targets --features gideon-app/desktop -- -D warnings
+      - name: Run tests (desktop feature)
+        if: needs.changes.outputs.code == 'true'
+        run: cargo test --workspace --features gideon-app/desktop
+      - name: Build release binary
+        if: needs.changes.outputs.code == 'true'
+        run: cargo build -p gideon-app --features desktop --release
+      - name: Smoke test (headless first frame)
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          python3 ci/make_fixture.py "$RUNNER_TEMP/Manga"
+          GIDEON_DATA_DIR="$RUNNER_TEMP/data" ./target/release/gideon browse \
+            --library "$RUNNER_TEMP/Manga" --screenshot "$RUNNER_TEMP/first-frame.png"
+          sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/first-frame.png" | tee "$RUNNER_TEMP/dims.txt"
+          grep -q 'pixelWidth: 1264' "$RUNNER_TEMP/dims.txt"
+          grep -q 'pixelHeight: 1680' "$RUNNER_TEMP/dims.txt"
+      - name: Package
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/pkg"
+          cp target/release/gideon "$RUNNER_TEMP/pkg/gideon"
+          cp "$RUNNER_TEMP/first-frame.png" "$RUNNER_TEMP/pkg/"
+          printf '%s\n' \
+            "gideon desktop (macOS arm64, unsigned) - $GITHUB_SHA" \
+            "Run: ./gideon browse --library path/to/manga [--eink] [--device clara]" \
+            "Unsigned: run 'xattr -d com.apple.quarantine gideon' once (or right-click > Open)." \
+            > "$RUNNER_TEMP/pkg/README.txt"
+          (cd "$RUNNER_TEMP/pkg" && zip -r "$RUNNER_TEMP/gideon-desktop-macos-arm64.zip" .)
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          name: gideon-desktop-macos-arm64
+          path: ${{ runner.temp }}/gideon-desktop-macos-arm64.zip
+          if-no-files-found: error
+
   installer:
     name: Installer tests
     runs-on: ubuntu-latest

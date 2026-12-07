@@ -123,6 +123,35 @@ when linking the source runtime's C dependencies.)
 The framebuffer must be in 8-bit grayscale mode (`fbdepth -d 8`, shipped with
 KOReader, does this).
 
+## Desktop (macOS)
+
+For fast UI iteration, the `desktop` feature runs the real `gideon browse` UI
+in a window on a Mac: the mouse is the finger (click = tap, drag = swipe,
+hold = long-press), Left/Right and PageUp/PageDown turn pages like a
+Bluetooth remote, and Esc or Cmd-W closes, as gideon's own exit does.
+
+```sh
+cargo run -p gideon-app --features desktop --release -- browse --library path/to/manga
+# or: scripts/desktop.sh [--library path/to/manga]   (no args = a sample library)
+```
+
+- `--device libra-colour|clara`: panel to simulate (default Libra Colour,
+  1264x1680). `--scale 0.4`: window size (default 0.5, smaller if the screen
+  is too short).
+- `--eink`: flash black/white on every Full refresh, never on Partial.
+- `--screenshot out.png`: render the first frame headlessly and exit.
+  `GIDEON_DESKTOP_CAPTURE=out.png` saves what the live window shows.
+- Settings and sources live in `~/Library/Application Support/gideon`
+  (override with `GIDEON_DATA_DIR`). Any folder of CBZs works as a library;
+  `python3 ci/make_fixture.py path/to/manga` makes a small sample.
+- Battery, frontlight, suspend, Wi-Fi and Bluetooth are stubbed; source
+  fetches use the Mac's network. None of the Kobo device code (framebuffer,
+  evdev, MTK radios, suspend) runs.
+
+CI uploads an unsigned arm64 build as the `gideon-desktop-macos-arm64`
+artifact. macOS quarantines downloaded binaries: run
+`xattr -d com.apple.quarantine gideon` (or right-click > Open) once.
+
 ## Workspace layout
 
 | Crate | What it does |
@@ -130,7 +159,7 @@ KOReader, does this).
 | `gideon-core` | CBZ parsing, ComicInfo metadata, library scanning, reading progress |
 | `gideon-render` | Scale/grayscale/dither pipeline producing framebuffer-ready pages |
 | `gideon-sources` | Aidoku/bobo-compatible source lists, source resolution, chapter→CBZ downloads |
-| `gideon-device` | `Display` abstraction: in-memory backend for tests, Kobo mxcfb backend for hardware |
+| `gideon-device` | `Display` abstraction: in-memory backend for tests, Kobo mxcfb backend for hardware, desktop window backend |
 | `gideon-app` | The `gideon` binary: CLI + reader session (page turns, refresh policy, resume) |
 
 ## Development
