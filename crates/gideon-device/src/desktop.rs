@@ -64,8 +64,9 @@ impl DeviceProfile {
 }
 
 /// Map a position inside the window (in the window's own pixels, any
-/// scale) to panel coordinates, clamped to the panel. The window always
-/// shows the whole panel, stretched to the window's size.
+/// scale) to panel coordinates, clamped to the panel. Kobo emulation
+/// (`--device`): the window shows the whole panel, stretched to the
+/// window's size.
 pub fn window_to_screen(
     (x, y): (f64, f64),
     (window_w, window_h): (u32, u32),
@@ -81,6 +82,51 @@ pub fn window_to_screen(
     (map(x, window_w, screen_w), map(y, window_h, screen_h))
 }
 
+/// Native mode: the window's content area IS the framebuffer, in physical
+/// pixels — no scaling. Where a frame is smaller than the window (a wide
+/// window showing the portrait layout, or the last frame while a resize is
+/// still being laid out) it is centred, with neutral margins around it.
+/// This is the top-left corner of the frame inside the window.
+pub fn frame_offset(
+    (window_w, window_h): (u32, u32),
+    (frame_w, frame_h): (u32, u32),
+) -> (u32, u32) {
+    (
+        window_w.saturating_sub(frame_w) / 2,
+        window_h.saturating_sub(frame_h) / 2,
+    )
+}
+
+/// Native mode: map a window position (physical pixels) to the frame drawn
+/// centred in it, 1:1. `None` outside the frame (a click on a margin).
+pub fn window_to_frame(
+    (x, y): (f64, f64),
+    window: (u32, u32),
+    frame: (u32, u32),
+) -> Option<(u32, u32)> {
+    let (ox, oy) = frame_offset(window, frame);
+    let fx = (x - f64::from(ox)).floor();
+    let fy = (y - f64::from(oy)).floor();
+    let inside = |v: f64, len: u32| v >= 0.0 && v < f64::from(len);
+    (inside(fx, frame.0) && inside(fy, frame.1)).then_some((fx as u32, fy as u32))
+}
+
+/// [`window_to_frame`], clamped to the frame's edge instead of refused: for
+/// a drag that started on the frame and has since left it.
+pub fn window_to_frame_clamped(
+    (x, y): (f64, f64),
+    window: (u32, u32),
+    frame: (u32, u32),
+) -> (u32, u32) {
+    let (ox, oy) = frame_offset(window, frame);
+    let clamp = |v: f64, off: u32, len: u32| -> u32 {
+        (v - f64::from(off))
+            .floor()
+            .clamp(0.0, f64::from(len.saturating_sub(1))) as u32
+    };
+    (clamp(x, ox, frame.0), clamp(y, oy, frame.1))
+}
+
 /// A raw input event from the window, already in panel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerEvent {
@@ -93,6 +139,10 @@ pub enum PointerEvent {
     /// A key, as its Linux evdev code (`crate::gesture::KEY_*`), routed
     /// through the Bluetooth-remote key table.
     Key(u16),
+    /// Native mode: the window settled at a new framebuffer size (physical
+    /// pixels). Delivered to the app as [`UiEvent::Resize`]; never lost to
+    /// a drain, and only the newest of several pending ones is kept.
+    Resize { width: u32, height: u32 },
 }
 
 /// The window's end of the input channel. Cheap to clone; dropping every
@@ -178,6 +228,13 @@ impl DesktopInput {
                     queue(&mut self.pending, event);
                 }
             }
+            PointerEvent::Resize { width, height } => {
+                // The newest size replaces any still waiting: the app lays
+                // out once, for where the window ended up.
+                self.pending
+                    .retain(|e| !matches!(e, UiEvent::Resize { .. }));
+                self.pending.push_back(UiEvent::Resize { width, height });
+            }
         }
     }
 
@@ -238,11 +295,23 @@ impl DesktopInput {
 
     /// Drop everything queued and forget the contact in progress, like the
     /// Kobo reader's flush. A close is not lost: the channel stays
-    /// disconnected and the next read reports it.
+    /// disconnected and the next read reports it. Nor is a resize: the
+    /// display must still follow the window, so the newest one survives.
     fn drain(&mut self) {
-        while self.rx.try_recv().is_ok() {}
+        let mut resize = self
+            .pending
+            .iter()
+            .rev()
+            .find(|e| matches!(e, UiEvent::Resize { .. }))
+            .copied();
+        while let Ok(event) = self.rx.try_recv() {
+            if let PointerEvent::Resize { width, height } = event {
+                resize = Some(UiEvent::Resize { width, height });
+            }
+        }
         self.contact = None;
         self.pending.clear();
+        self.pending.extend(resize);
     }
 }
 
@@ -376,6 +445,18 @@ impl Display for DesktopDisplay {
             }
         }
         Ok(())
+    }
+
+    /// Native mode follows the window: a new size starts from a white
+    /// backbuffer, and the app repaints it in full.
+    fn resize(&mut self, width: u32, height: u32) -> bool {
+        if (width, height) == (self.width, self.height) || width == 0 || height == 0 {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.pixels = vec![0x00FF_FFFF; (width * height) as usize];
+        true
     }
 
     fn flush(&mut self, mode: RefreshMode) -> Result<()> {
@@ -529,6 +610,145 @@ mod tests {
             window_to_screen((-20.0, 9999.0), (632, 840), panel),
             (0, 1679)
         );
+    }
+
+    #[test]
+    fn a_narrower_frame_is_centred_and_mapped_one_to_one() {
+        // A 2400x1600 window showing a 1200x1600 frame: 600 px margins.
+        let (window, frame) = ((2400, 1600), (1200, 1600));
+        assert_eq!(frame_offset(window, frame), (600, 0));
+        assert_eq!(window_to_frame((600.0, 0.0), window, frame), Some((0, 0)));
+        assert_eq!(
+            window_to_frame((1799.6, 1599.9), window, frame),
+            Some((1199, 1599))
+        );
+        assert_eq!(
+            window_to_frame((1000.5, 400.2), window, frame),
+            Some((400, 400))
+        );
+        // Clicks on the margins are no touches.
+        assert_eq!(window_to_frame((599.9, 800.0), window, frame), None);
+        assert_eq!(window_to_frame((1800.0, 800.0), window, frame), None);
+        assert_eq!(window_to_frame((-1.0, -1.0), window, frame), None);
+        // A drag that wandered onto a margin reports the frame's edge.
+        assert_eq!(
+            window_to_frame_clamped((10.0, 2000.0), window, frame),
+            (0, 1599)
+        );
+        assert_eq!(
+            window_to_frame_clamped((2399.0, -5.0), window, frame),
+            (1199, 0)
+        );
+    }
+
+    #[test]
+    fn a_frame_filling_the_window_maps_straight_through() {
+        let size = (1500, 2000);
+        assert_eq!(frame_offset(size, size), (0, 0));
+        assert_eq!(window_to_frame((0.0, 0.0), size, size), Some((0, 0)));
+        assert_eq!(
+            window_to_frame((1499.0, 1999.0), size, size),
+            Some((1499, 1999))
+        );
+        assert_eq!(window_to_frame((1500.0, 10.0), size, size), None);
+        // A frame larger than the window (a shrink not yet laid out) is
+        // shown from its top-left corner.
+        assert_eq!(frame_offset((800, 600), (1000, 1000)), (0, 0));
+        assert_eq!(
+            window_to_frame((799.0, 599.0), (800, 600), (1000, 1000)),
+            Some((799, 599))
+        );
+    }
+
+    #[test]
+    fn resizes_coalesce_to_the_newest_and_keep_their_place() {
+        let got = feed(&[
+            (
+                PointerEvent::Resize {
+                    width: 900,
+                    height: 1200,
+                },
+                0,
+            ),
+            (PointerEvent::Key(KEY_RIGHT), 1),
+            (
+                PointerEvent::Resize {
+                    width: 1000,
+                    height: 1300,
+                },
+                2,
+            ),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                UiEvent::RemoteNext,
+                UiEvent::Resize {
+                    width: 1000,
+                    height: 1300
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drain_keeps_the_newest_resize() {
+        let (tx, mut input) = input_channel();
+        tx.send(PointerEvent::Resize {
+            width: 700,
+            height: 900,
+        });
+        tx.send(PointerEvent::Down { x: 1, y: 1 });
+        tx.send(PointerEvent::Up { x: 1, y: 1 });
+        tx.send(PointerEvent::Resize {
+            width: 800,
+            height: 1000,
+        });
+        tx.send(PointerEvent::Key(KEY_LEFT));
+        // Stale taps go; the display must still follow the window.
+        input.discard_taps();
+        assert_eq!(
+            input.poll_event(Duration::from_millis(5)).unwrap(),
+            Some(UiEvent::Resize {
+                width: 800,
+                height: 1000
+            })
+        );
+        assert_eq!(input.poll_event(Duration::from_millis(5)).unwrap(), None);
+
+        // Already classified and pending when the drain comes: kept too.
+        tx.send(PointerEvent::Resize {
+            width: 640,
+            height: 480,
+        });
+        input
+            .pump(Some(Instant::now() + Duration::from_millis(50)))
+            .unwrap();
+        input.discard_queued();
+        assert_eq!(
+            input.next_event().unwrap(),
+            UiEvent::Resize {
+                width: 640,
+                height: 480
+            }
+        );
+    }
+
+    #[test]
+    fn the_display_resizes_to_a_white_frame_of_the_new_size() {
+        let frames: Arc<Mutex<Vec<Frame>>> = Arc::default();
+        let sink_frames = frames.clone();
+        let mut d =
+            DesktopDisplay::new(4, 3, Box::new(move |f| sink_frames.lock().unwrap().push(f)));
+        assert!(!d.resize(4, 3), "same size");
+        assert!(!d.resize(0, 3), "degenerate");
+        assert!(d.resize(6, 2));
+        assert_eq!((d.width(), d.height()), (6, 2));
+        assert_eq!(d.pixels(), &[0x00FF_FFFF; 12][..]);
+        d.flush(RefreshMode::Full).unwrap();
+        let frames = frames.lock().unwrap();
+        assert_eq!((frames[0].width, frames[0].height), (6, 2));
+        assert_eq!(frames[0].pixels.len(), 12);
     }
 
     #[test]

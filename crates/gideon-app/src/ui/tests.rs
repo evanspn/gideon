@@ -1188,6 +1188,31 @@ fn gyro_rotates_menus_in_auto_mode() {
 }
 
 #[test]
+fn a_resize_lays_the_menus_out_for_the_new_size_with_a_full_refresh() {
+    // The desktop window's display follows the window; a Kobo never sends
+    // this (its panel cannot resize).
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(
+        dir.path(),
+        FakeGateway::default(),
+        vec![UiEvent::Resize {
+            width: 900,
+            height: 1200,
+        }],
+    );
+    app.run().unwrap();
+    let d = app.display();
+    assert_eq!((d.width(), d.height()), (900, 1200));
+    assert_eq!(d.flushes.last(), Some(&RefreshMode::Full));
+    // The title separator spans the new width, at the new row height.
+    let l = UiLayout::new(900, 1200);
+    assert_ne!(l.title_h, menu_layout(0).title_h);
+    for x in [10, 600, 890] {
+        assert_eq!(d.pixel(x, l.title_h - 1), 0x55, "x={x}");
+    }
+}
+
+#[test]
 fn gyro_is_ignored_when_orientation_locked() {
     // No settings dir: orientation defaults to locked, so the gyro is off.
     let dir = tempfile::tempdir().unwrap();

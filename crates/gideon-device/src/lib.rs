@@ -119,6 +119,13 @@ pub trait Display {
     /// Set the Kaleido color post-process applied to color refreshes.
     /// Default: no-op (only the Kobo color backend honors it).
     fn set_color_post_process(&mut self, _mode: ColorPostProcess) {}
+
+    /// Change the display's size to `width` x `height`, clearing it to
+    /// white; true if the size changed. Default: a fixed panel that cannot
+    /// resize (false). Only the desktop window's display resizes.
+    fn resize(&mut self, _width: u32, _height: u32) -> bool {
+        false
+    }
 }
 
 /// Allow driving a display through a mutable reference, so a UI can lend
@@ -150,6 +157,10 @@ impl<D: Display + ?Sized> Display for &mut D {
 
     fn set_color_post_process(&mut self, mode: ColorPostProcess) {
         (**self).set_color_post_process(mode)
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> bool {
+        (**self).resize(width, height)
     }
 }
 
@@ -220,6 +231,18 @@ impl Display for MemoryDisplay {
     fn flush(&mut self, mode: RefreshMode) -> Result<()> {
         self.flushes.push(mode);
         Ok(())
+    }
+
+    /// Resizable, like the desktop window's display, so the UI's resize
+    /// handling is testable without a window.
+    fn resize(&mut self, width: u32, height: u32) -> bool {
+        if (width, height) == (self.width, self.height) || width == 0 || height == 0 {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.buffer = vec![0xFF; (width * height) as usize];
+        true
     }
 }
 

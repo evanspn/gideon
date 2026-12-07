@@ -2058,6 +2058,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         self.show_error(&e)?;
                     }
                 }
+                // The desktop window was resized: the screen follows it.
+                Ok(UiEvent::Resize { width, height }) => {
+                    if let Err(e) = self.resize_display(width, height) {
+                        self.show_error(&e)?;
+                    }
+                }
             }
             if !in_motion {
                 self.drop_stale_taps(handling_started);
@@ -2084,6 +2090,22 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         self.reader_rotation = rotation;
         self.rebuild_layout();
+        self.render_current(RefreshMode::Full)
+    }
+
+    /// The display changed size (the desktop window was resized; a Kobo
+    /// panel never is): lay every screen out again for the new size —
+    /// books on the stack are reflowed, so the page you were on keeps its
+    /// first line — and repaint in full, since every pixel moved.
+    fn resize_display(&mut self, width: u32, height: u32) -> Result<()> {
+        if !self.display.resize(width, height) {
+            return Ok(());
+        }
+        self.selection = None;
+        self.rebuild_layout();
+        for index in 0..self.stack.len() {
+            self.reflow_book_pages(index);
+        }
         self.render_current(RefreshMode::Full)
     }
 
@@ -6589,7 +6611,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // The reader works in PANEL coordinates (self.layout may be the
         // rotated menu layout): build its gesture geometry from the
         // display itself, leaving the reader pipeline untouched.
-        let panel = UiLayout::new(self.display.width(), self.display.height());
+        let mut panel = UiLayout::new(self.display.width(), self.display.height());
         let mut rotation = self.reader_rotation;
         // Orientation lock (kept in sync with the app-wide field): locked
         // persists rotation across sessions and ignores the gyro; "auto"
@@ -6744,6 +6766,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             // repaints in full, wiping the sheet away.
                             sheet_open = false;
                         }
+                        // The same for a window resize: the page is laid out
+                        // again below, without the sheet.
+                        Ok(UiEvent::Resize { .. }) => {
+                            sheet_open = false;
+                        }
                         Ok(UiEvent::Rotate { rotation: target }) => {
                             // A gyro report with the sheet up: apply it (auto
                             // mode) and repaint, which also wipes the sheet.
@@ -6860,6 +6887,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             reader.set_rotation(target);
                             rotation = target;
                             self.reader_rotation = target;
+                            reader.show_current_page()?;
+                        }
+                    }
+                    // The desktop window was resized: refit the page to it,
+                    // and the menus waiting behind the reader with it.
+                    Ok(UiEvent::Resize { width, height }) => {
+                        if reader.resize(width, height) {
+                            panel = UiLayout::new(width, height);
+                            self.layout = if rotation % 180 == 90 {
+                                UiLayout::new(height, width)
+                            } else {
+                                UiLayout::new(width, height)
+                            };
                             reader.show_current_page()?;
                         }
                     }
@@ -9632,15 +9672,27 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// paragraph that was at the top of the page.
     fn reflow_book(&mut self) -> Result<()> {
         self.selection = None;
+        let top = self.stack.len().saturating_sub(1);
+        if !self.reflow_book_pages(top) {
+            return Ok(());
+        }
+        // Every line moved: a flash, not a partial that ghosts the old text.
+        self.render_current(RefreshMode::Full)
+    }
+
+    /// Lay the book reader at `stack[index]` (if that is one) out again
+    /// against the current layout, keeping the page that holds the first
+    /// line on screen. True if there was a book reader there.
+    fn reflow_book_pages(&mut self, index: usize) -> bool {
         let Some(Screen::BookReader {
             text,
             chapter,
             pages,
             page,
             ..
-        }) = self.stack.last()
+        }) = self.stack.get(index)
         else {
-            return Ok(());
+            return false;
         };
         let place = pages
             .get(*page)
@@ -9649,12 +9701,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             .unwrap_or((0, 0));
         let fresh = self.layout_book_chapter(text, *chapter);
         let at = resume_page(&fresh, place);
-        if let Some(Screen::BookReader { pages, page, .. }) = self.stack.last_mut() {
+        if let Some(Screen::BookReader { pages, page, .. }) = self.stack.get_mut(index) {
             *pages = std::sync::Arc::new(fresh);
             *page = at;
         }
-        // Every line moved: a flash, not a partial that ghosts the old text.
-        self.render_current(RefreshMode::Full)
+        true
     }
 
     /// A page of the book: the lines, and a footer with the title and

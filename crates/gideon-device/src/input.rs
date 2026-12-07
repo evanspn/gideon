@@ -68,6 +68,11 @@ pub enum UiEvent {
     /// acts on it when the orientation is unlocked ("auto"); a locked
     /// orientation ignores it. Face-up / face-down report no rotation.
     Rotate { rotation: u32 },
+    /// The display changed size (the desktop window was resized, or moved
+    /// to a screen with a different scale factor): the UI resizes the
+    /// display to `width` x `height` and lays itself out again. Never sent
+    /// on a Kobo, whose panel is fixed.
+    Resize { width: u32, height: u32 },
 }
 
 /// A blocking source of UI events.

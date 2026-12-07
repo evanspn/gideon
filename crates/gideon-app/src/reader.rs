@@ -181,6 +181,23 @@ impl<D: Display> Reader<D> {
         self.panel_zoom = None;
     }
 
+    /// Follow a display that changed size (the desktop window was
+    /// resized): like a rotation, every rendered page and the zoom framing
+    /// were fitted to the old screen, so they are dropped and the next paint
+    /// is a full refresh. False (and nothing dropped) if the size is the
+    /// same or the display cannot resize.
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+        if !self.display.resize(width, height) {
+            return false;
+        }
+        self.rendered = None;
+        self.spare = None;
+        self.scroll_y = 0;
+        self.turns_since_full_refresh = 0;
+        self.panel_zoom = None;
+        true
+    }
+
     /// Access the underlying display (used by tests and debug tooling).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn display(&self) -> &D {
@@ -1446,6 +1463,23 @@ mod tests {
             Some(&RefreshMode::Full),
             "rotation repaint must flash clean"
         );
+    }
+
+    #[test]
+    fn resize_refits_the_page_to_the_new_screen_with_a_full_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reader = rotated_reader(dir.path(), 0);
+        reader.show_current_page().unwrap();
+        assert!(reader.display().pixel(90, 50) > 0xC0, "white right half");
+
+        assert!(!reader.resize(100, 100), "same size: nothing to do");
+        assert!(reader.resize(200, 200));
+        reader.show_current_page().unwrap();
+        // The page now fills 200x200: its black half reaches x=99.
+        assert_eq!(reader.display().width(), 200);
+        assert!(reader.display().pixel(90, 100) < 0x40);
+        assert!(reader.display().pixel(150, 100) > 0xC0);
+        assert_eq!(reader.display().flushes.last(), Some(&RefreshMode::Full));
     }
 
     #[test]
