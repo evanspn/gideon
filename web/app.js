@@ -485,9 +485,11 @@ async function malGet(path) {
 //
 // One tap connects the reader's own MAL account: the browser runs the PKCE
 // dance against MAL's authorize page, and /api/mal-oauth (which holds the
-// client secret) exchanges the code. Tokens live only in this browser,
-// scoped to the signed-in gideon account so a shared browser never leaks a
-// connection between users.
+// client secret) exchanges the code and keeps the tokens server-side against
+// the signed-in gideon account — the same connection the Kobo and the Mac
+// app sync reading progress through. The browser keeps only a marker
+// ({ linked, username }), scoped to the gideon account so a shared browser
+// never shows one user's connection to another.
 
 const MAL_PKCE_KEY = "gideon.mal.pkce";
 
@@ -600,29 +602,18 @@ async function finishMalConnect() {
     return true;
   }
   try {
+    const session = state.session || loadSession();
+    if (!session?.access_token) throw new Error("sign in to gideon first, then tap Connect");
     const res = await fetch("api/mal-oauth?action=token", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
       body: JSON.stringify({ code, verifier: pending.verifier }),
     });
-    const tok = await res.json().catch(() => ({}));
-    if (!res.ok || !tok.access_token) throw new Error(tok.error || "token exchange failed");
-    const conn = {
-      access_token: tok.access_token,
-      refresh_token: tok.refresh_token,
-      expires_at: Math.floor(Date.now() / 1000) + (tok.expires_in || 3600),
-      username: null,
-    };
-    // Learn who this is, for the UI and for recommendations (best-effort).
-    const me = await fetch(`api/mal?path=${encodeURIComponent("users/@me")}`, {
-      headers: { "X-MAL-USER-TOKEN": conn.access_token },
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null);
-    conn.username = me?.name || null;
-    // Store under the account that STARTED the dance — even if this browser
-    // is signed out right now, the tokens belong to that user and will be
-    // there the moment they sign back in. Never a shared anonymous slot.
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.linked) throw new Error(out.error || "token exchange failed");
+    const conn = { linked: true, username: out.username || null };
+    // Store under the account that STARTED the dance. Only a marker: the
+    // tokens stayed on the server.
     localStorage.setItem(malKeyFor(pending.email || state.session?.email || loadSession()?.email), JSON.stringify(conn));
     state.malToast = `MyAnimeList connected${conn.username ? ` as ${conn.username}` : ""} ✓`;
   } catch (e) {
@@ -634,53 +625,92 @@ async function finishMalConnect() {
   return true;
 }
 
-// A valid user access token, refreshing near expiry. Null = disconnected
-// (dead refresh token); the UI falls back to the Connect button.
-//
-// Hardened per review: single-flight (two tabs refreshing concurrently would
-// burn the rotated pair), persist-before-anything-else, and only a definitive
-// invalid_grant disconnects — a MAL 5xx keeps the old token and tries again
-// later rather than forcing everyone back through OAuth on a blip.
-let malRefreshInFlight = null;
-async function malUserToken() {
+// The signed-in gideon session's JWT, which the MAL endpoints accept in
+// place of a MAL token (the server holds that). Null when signed out.
+function gideonJwt() {
+  return (state.session || loadSession())?.access_token || null;
+}
+
+// A browser that connected before the server held connections still has
+// raw MAL tokens in localStorage. Hand them to the server once (so the Kobo
+// and Mac app can sync through the same connection), then forget them.
+// Best-effort: a failure leaves them for the next load.
+async function migrateLegacyMalConn() {
   const conn = malConn();
-  if (!conn?.access_token) return null;
-  if (conn.expires_at - 300 > Math.floor(Date.now() / 1000)) return conn.access_token;
-  if (!malRefreshInFlight) {
-    malRefreshInFlight = (async () => {
-      try {
-        const res = await fetch("api/mal-oauth?action=refresh", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ refresh_token: conn.refresh_token }),
-        });
-        const tok = await res.json().catch(() => ({}));
-        if (res.ok && tok.access_token) {
-          saveMalConn({
-            ...conn,
-            access_token: tok.access_token,
-            refresh_token: tok.refresh_token,
-            expires_at: Math.floor(Date.now() / 1000) + (tok.expires_in || 3600),
-          });
-          return tok.access_token;
-        }
-        if (res.status === 400 || res.status === 401) {
-          // Definitive rejection. Another tab may have rotated the pair
-          // under us — re-read before declaring the connection dead.
-          const latest = malConn();
-          if (latest && latest.refresh_token !== conn.refresh_token) return latest.access_token;
-          clearMalConn();
-          return null;
-        }
-        return conn.access_token; // transient upstream trouble: keep going
-      } catch {
-        return conn.access_token; // network blip: keep going
-      } finally {
-        malRefreshInFlight = null;
-      }
-    })();
+  const jwt = gideonJwt();
+  if (!conn?.access_token || !jwt) return;
+  const res = await fetch("api/mal-progress?action=link", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+    body: JSON.stringify({
+      access_token: conn.access_token,
+      refresh_token: conn.refresh_token,
+      expires_in: Math.max(0, (conn.expires_at || 0) - Math.floor(Date.now() / 1000)),
+      username: conn.username || null,
+    }),
+  }).catch(() => null);
+  if (res?.ok) saveMalConn({ linked: true, username: conn.username || null });
+}
+
+// A personal MAL call through the proxy, as the signed-in gideon user, with
+// one session refresh on 401. A 409 means the server has no (working)
+// connection for this account: drop the marker so the UI offers Connect.
+async function malPersonal(path, init = {}, retry = true) {
+  // A browser still holding legacy tokens hands them over first, or the
+  // server would answer "not linked" and the connection would be dropped.
+  if (retry) await migrateLegacyMalConn();
+  const jwt = gideonJwt();
+  if (!jwt) throw Object.assign(new Error("Sign in to gideon first."), { reconnect: true });
+  const res = await fetch(`api/mal?path=${encodeURIComponent(path)}`, {
+    ...init,
+    headers: { ...(init.headers || {}), Authorization: `Bearer ${jwt}` },
+  });
+  const session = state.session || loadSession();
+  if (res.status === 401 && retry && session?.refresh_token) {
+    const next = await refreshSession(session).catch(() => null);
+    if (next) return malPersonal(path, init, false);
   }
-  return malRefreshInFlight;
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 409) {
+    clearMalConn();
+    throw Object.assign(new Error("MyAnimeList needs a reconnect."), { reconnect: true });
+  }
+  if (!res.ok) {
+    throw Object.assign(new Error(data.error || `MyAnimeList error (${res.status})`), {
+      status: res.status,
+    });
+  }
+  return data;
+}
+
+// MyAnimeList's view of the user's reading — the same authoritative list
+// every gideon device reconciles against — keyed by normalized title for the
+// library shelf. Null when not connected or unreachable (decor, never
+// blocks the dashboard).
+async function fetchMalProgress() {
+  if (!malConn()) return null;
+  await migrateLegacyMalConn();
+  const jwt = gideonJwt();
+  if (!jwt) return null;
+  const res = await fetch("api/mal-progress", { headers: { Authorization: `Bearer ${jwt}` } }).catch(
+    () => null
+  );
+  if (!res) return null;
+  if (res.status === 409) {
+    clearMalConn();
+    return null;
+  }
+  if (!res.ok) return null;
+  const d = await res.json().catch(() => ({}));
+  const map = new Map();
+  for (const e of d.entries || []) {
+    if (e.title) map.set(normTitle(e.title), { chapters: e.chapters_read || 0, status: e.status || "" });
+  }
+  return map;
+}
+
+function seriesMalProgress(series) {
+  return state.malProgress?.get(normTitle(seriesQuery(displayTitle(series)))) ?? null;
 }
 
 const malCover = (n) => n?.main_picture?.large || n?.main_picture?.medium || null;
@@ -1176,39 +1206,15 @@ function seriesRating(series) {
 // --- authenticated MAL calls (through the proxy, user token forwarded) ------
 
 async function malUserGet(path) {
-  const token = await malUserToken();
-  if (!token) {
-    throw Object.assign(new Error("MyAnimeList needs a reconnect."), { reconnect: true });
-  }
-  const res = await fetch(`api/mal?path=${encodeURIComponent(path)}`, {
-    headers: { "X-MAL-USER-TOKEN": token },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || `MyAnimeList error (${res.status})`), {
-      status: res.status,
-    });
-  }
-  return data;
+  return malPersonal(path);
 }
 
 async function malUserPatch(path, fields) {
-  const token = await malUserToken();
-  if (!token) {
-    throw Object.assign(new Error("MyAnimeList needs a reconnect."), { reconnect: true });
-  }
-  const res = await fetch(`api/mal?path=${encodeURIComponent(path)}`, {
+  return malPersonal(path, {
     method: "PATCH",
-    headers: { "X-MAL-USER-TOKEN": token, "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(fields),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || `MyAnimeList error (${res.status})`), {
-      status: res.status,
-    });
-  }
-  return data;
 }
 
 // --- Sync the Kobo's reading history onto the connected MAL list ------------
@@ -1229,19 +1235,15 @@ const seriesQuery = (title) =>
 const finishedChapters = (g) =>
   g.chapters.filter((c) => c.total_pages > 0 && c.current_page + 1 >= c.total_pages).length;
 
-// --- Auto-sync -------------------------------------------------------------
+// --- Manual catch-up sync ----------------------------------------------------
 //
-// Connecting an account is the user saying "keep my list up to date"; a button
-// they have to remember to press is not that. So the sync runs itself on every
-// dashboard load — which also covers the moment right after the OAuth return,
-// since boot() awaits finishMalConnect() before showDashboard().
-//
-// It is gated, not unconditional: a full run is one MAL request per series and
-// MAL rate-limits hard, so a run only happens when the finished-chapter picture
-// has actually changed since the last successful one. The watermark lives in
-// localStorage next to the tokens (browser-only, like everything MAL here —
-// there is no server-side copy of the token, so there is nothing to sync from
-// while the dashboard is closed).
+// Devices own MyAnimeList progress now: they queue chapter counts offline and
+// reconcile with MAL (the authority) through api/mal-progress. This dashboard
+// no longer pushes on its own — an automatic furthest-wins push from here
+// would put back a chapter someone deliberately marked unread on a device.
+// The "Sync Kobo reading" button remains as an explicit one-off catch-up
+// (it never lowers MAL), with a watermark and backoff so repeated taps
+// don't hammer MAL.
 
 const malSyncKeyFor = (email) => `gideon.malsync.${email || "anon"}`;
 const malSyncKey = () => malSyncKeyFor(state.session?.email || loadSession()?.email);
@@ -1291,18 +1293,6 @@ function malSyncSignature(groups) {
     .join("|");
 }
 
-function maybeAutoSyncMal(email, rows) {
-  if (!malConn() || state.malSync?.phase === "running") return;
-  const groups = groupBySeries(rows);
-  // Nothing finished yet — a run would read the MAL list and write nothing.
-  if (!groups.some((g) => finishedChapters(g) > 0)) return;
-  const mark = malSyncMark();
-  if (mark?.ok && mark.sig === malSyncSignature(groups)) return;
-  if (mark && !mark.ok && Date.now() - (mark.at || 0) < malSyncBackoffMs(mark.fails || 1)) return;
-  // Nothing awaits this, so it must swallow its own rejection: an unhandled
-  // one here would surface as a console error on an ordinary dashboard load.
-  syncKoboToMal(email, rows).catch(() => {});
-}
 
 // Records the watermark around a run, so the next load knows whether there is
 // anything new to send. A manual tap on "Sync Kobo reading" comes through here
@@ -2478,6 +2468,12 @@ function libraryCardHtml(g, covers, hidden) {
   const ratingHtml = rating
     ? `<span class="badge rating" data-testid="rating" title="Community score">★ ${(rating / 10).toFixed(1)}</span>`
     : "";
+  const mal = seriesMalProgress(g.series);
+  const malHtml = mal
+    ? `<span class="badge" data-testid="mal-progress" title="Chapters read on MyAnimeList">MAL · ${
+        mal.status === "completed" ? "completed" : `ch ${mal.chapters}`
+      }</span>`
+    : "";
   const facts = [
     ins.firstRead ? `First read ${ins.firstRead}` : null,
     ins.complete && ins.span ? `Finished in ${ins.span}` : null,
@@ -2505,7 +2501,7 @@ function libraryCardHtml(g, covers, hidden) {
           <div class="grow">
             <div class="title">${esc(title)}</div>
             ${chapter ? `<div class="chapter">${esc(displayTitle(chapter))}</div>` : ""}
-            <div class="facts">${badge}${ratingHtml}${facts ? `<span class="fact">${esc(facts)}</span>` : ""}</div>
+            <div class="facts">${badge}${ratingHtml}${malHtml}${facts ? `<span class="fact">${esc(facts)}</span>` : ""}</div>
           </div>
           <button class="hide-btn" data-testid="hide" data-series="${esc(g.series)}" title="${
             hidden ? "Unhide this title" : "Hide this title"
@@ -2541,7 +2537,17 @@ function tileHtml(g, covers) {
         <span class="tile-bar"><i style="width:${m.pct}%"></i></span>
       </span>
       <span class="tile-title">${esc(title)}</span>
+      ${malTileHtml(g.series)}
     </button>`;
+}
+
+// MyAnimeList's chapter count under a shelf tile, when the account is
+// connected and MAL lists the series. Empty otherwise.
+function malTileHtml(series) {
+  const mal = seriesMalProgress(series);
+  if (!mal) return "";
+  const text = mal.status === "completed" ? "MAL · completed" : `MAL · ch ${mal.chapters}`;
+  return `<span class="tile-mal" data-testid="mal-progress" title="Chapters read on MyAnimeList">${esc(text)}</span>`;
 }
 
 function viewLibrary(groups, covers, hiddenSet, showHidden, view) {
@@ -3056,6 +3062,14 @@ function renderDashboard(email, rows) {
     });
   }
   document.getElementById("mal-disconnect")?.addEventListener("click", () => {
+    // Forget the server-side connection too, or every device keeps syncing.
+    const jwt = gideonJwt();
+    if (jwt) {
+      fetch("api/mal-progress", { method: "DELETE", headers: { Authorization: `Bearer ${jwt}` } }).catch(
+        () => {}
+      );
+    }
+    state.malProgress = null;
     clearMalConn();
     try {
       localStorage.removeItem(malSyncKey());
@@ -3417,10 +3431,17 @@ async function showDashboard(session) {
     // Covers for the library shelf (best-effort decor).
     state.covers = coverBySeries(await fetchAllChapterPages().catch(() => []));
     renderDashboard(email, rows);
-    // Push what they've read onto their MAL list without waiting to be asked.
-    // Fire-and-forget: it patches its own panel as it goes and must never hold
-    // up the dashboard.
-    maybeAutoSyncMal(email, rows);
+    // MyAnimeList's chapter counts for the shelf. Pushing reading to MAL is
+    // the devices' job now (they queue offline and reconcile, MAL being the
+    // authority) — an automatic furthest-wins push from here would undo a
+    // chapter someone deliberately marked unread on their Kobo. The manual
+    // "Sync Kobo reading" button stays for a one-off catch-up.
+    fetchMalProgress()
+      .then((map) => {
+        state.malProgress = map;
+        if (map && state.session && state.tab === "library") renderDashboard(email, state.rows || rows);
+      })
+      .catch(() => {});
     // Community ratings for the shelf (decor): resolved in the background,
     // then the library re-renders if it's on screen. Never blocks sign-in.
     const seriesTitles = [...new Set(rows.map((r) => displayTitle(parseKey(r.chapter_key).series)))];

@@ -1,16 +1,20 @@
 // OAuth helper for "Connect MyAnimeList": the only parts of the PKCE dance
 // that can't run in the browser, because they involve MAL_CLIENT_SECRET.
-// The secret never leaves this function; tokens go straight back to the
-// requesting browser and live only there.
 //
 //   GET  /api/mal-oauth?action=config    → { client_id }         (public)
-//   POST /api/mal-oauth?action=token     { code, verifier }      → tokens
-//   POST /api/mal-oauth?action=refresh   { refresh_token }       → tokens
+//   POST /api/mal-oauth?action=token     { code, verifier }      → { linked, username }
+//        (Authorization: Bearer <gideon session JWT>)
+//
+// The tokens never go back to the browser: they're stored, sealed, against
+// the signed-in gideon account (api/_lib/mallink.js), which is how every
+// device — Kobo, Mac, dashboard — syncs progress with the one connection.
+// Refreshing happens server-side too, so there's no refresh action here.
 //
 // redirect_uri is pinned server-side to the registered value, so a stolen
 // authorization code can't be redeemed against a different redirect.
 
-const TOKEN_URL = "https://myanimelist.net/v1/oauth2/token";
+import { authUser, MAL_API, malToken, saveLink, sendError } from "./_lib/mallink.js";
+
 const REDIRECT_URI = "https://gideon-sync.vercel.app/";
 
 // Best-effort per-instance rate limit on the exchange actions, so this
@@ -51,48 +55,34 @@ export default async function handler(req, res) {
   }
 
   const body = req.body || {};
-  let params;
-  if (action === "token") {
-    const verifier = String(body.verifier || "");
-    // RFC 7636 bounds; anything shorter is a downgrade attempt or a bug.
-    if (!body.code || verifier.length < 43 || verifier.length > 128) {
-      return res.status(400).json({ error: "code and a 43-128 char verifier required" });
-    }
-    params = {
+  if (action !== "token") {
+    return res.status(400).json({ error: "unknown action" });
+  }
+  const verifier = String(body.verifier || "");
+  // RFC 7636 bounds; anything shorter is a downgrade attempt or a bug.
+  if (!body.code || verifier.length < 43 || verifier.length > 128) {
+    return res.status(400).json({ error: "code and a 43-128 char verifier required" });
+  }
+  try {
+    // Who the connection belongs to — before spending the one-time code.
+    const user = await authUser(req);
+    const tokens = await malToken({
       grant_type: "authorization_code",
       code: String(body.code),
       code_verifier: verifier,
       redirect_uri: REDIRECT_URI,
-    };
-  } else if (action === "refresh") {
-    if (!body.refresh_token) return res.status(400).json({ error: "refresh_token required" });
-    params = { grant_type: "refresh_token", refresh_token: String(body.refresh_token) };
-  } else {
-    return res.status(400).json({ error: "unknown action" });
-  }
-
-  let upstream;
-  try {
-    upstream = await fetch(TOKEN_URL, {
-      method: "POST",
-      body: new URLSearchParams({
-        client_id: MAL_CLIENT_ID,
-        client_secret: MAL_CLIENT_SECRET,
-        ...params,
-      }),
-      signal: AbortSignal.timeout(10_000),
     });
-  } catch {
-    return res.status(502).json({ error: "MyAnimeList didn't answer" });
+    // Learn the MAL username for the UI (best-effort).
+    const me = await fetch(`${MAL_API}users/@me`, {
+      headers: { Authorization: `Bearer ${tokens.access_token}` },
+      signal: AbortSignal.timeout(10_000),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+    const username = typeof me?.name === "string" ? me.name : null;
+    await saveLink(user, tokens, username);
+    return res.status(200).json({ linked: true, username });
+  } catch (e) {
+    return sendError(res, e);
   }
-  const data = await upstream.json().catch(() => ({}));
-  if (!upstream.ok) {
-    return res.status(upstream.status).json({ error: data.error || "token exchange failed" });
-  }
-  // Only what the browser needs — nothing else from the upstream body.
-  return res.status(200).json({
-    access_token: data.access_token,
-    refresh_token: data.refresh_token,
-    expires_in: data.expires_in,
-  });
 }
