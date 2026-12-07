@@ -92,7 +92,7 @@ Then:
 scripts/emulator.sh start [vX.Y.Z | path/to/armv7 gideon]
 scripts/emulator.sh tap X Y              # portrait pixels; prints "frame N" or "no new frame"
 scripts/emulator.sh shot out.png
-scripts/emulator.sh stop
+scripts/emulator.sh restart | ls | stop     # rerun last start, list devices, stop
 ```
 
 The procedure for a smoke test is in the `gideon-emulator` skill. The emulator does not

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run gideon in kobo-emulator (https://github.com/evanspn/kobo-emulator).
 #   scripts/emulator.sh start [TAG|PATH]   release tag (default: latest) or a local armv7 build
-#   scripts/emulator.sh tap X Y | swipe X1 Y1 X2 Y2 | shot OUT.png | log | stop
+#   scripts/emulator.sh tap X Y | swipe X1 Y1 X2 Y2 | shot OUT.png | frame | log | stop
+#   scripts/emulator.sh restart (same binary and options as the last start) | ls (all devices)
 # KOBO_EMULATOR=path to the kobo-emulator checkout (default: ../kobo-emulator next to this repo).
 set -euo pipefail
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,6 +21,7 @@ start)
   exec "$EMU/kobo-emu" start --name gideon --sample Manga \
     --env GIDEON_DATA_DIR=/mnt/onboard/.adds/gideon/data \
     "$BIN" browse --library /mnt/onboard/Manga;;
-tap|swipe|shot|frame|exec|log|stop) exec "$EMU/kobo-emu" "$cmd" --name gideon "$@";;
-*) sed -n 2,5p "$0"; exit 1;;
+tap|swipe|shot|frame|exec|log|stop|restart) exec "$EMU/kobo-emu" "$cmd" --name gideon "$@";;
+ls) exec "$EMU/kobo-emu" ls;;
+*) sed -n 2,6p "$0"; exit 1;;
 esac

@@ -14,6 +14,10 @@ the firmware zip path.
      `cross build --release --target armv7-unknown-linux-musleabihf -p gideon-app`.
    - Then pass the binary: `scripts/emulator.sh start target/armv7-unknown-linux-musleabihf/release/gideon`.
    - The library is a real CC BY comic (Pepper&Carrot ep. 1, 5 pages) in `/mnt/onboard/Manga`.
+   - `scripts/emulator.sh ls` lists devices and their state. If `gideon` is already
+     running, the user may be using it: ask before starting, restarting or stopping it.
+   - `scripts/emulator.sh restart` reruns the last start (same binary and options)
+     without downloading again.
 2. **Drive at human speed.**
    - Run one `scripts/emulator.sh tap X Y` per step, in portrait pixels (1264x1680).
    - Wait about 5 s between steps.
