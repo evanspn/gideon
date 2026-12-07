@@ -13,6 +13,10 @@ export function fakeBackend() {
     ]),
     // user id → mal_links row { sealed, username, updated_at }
     links: new Map(),
+    // user id → mal_matches rows [{ series_key, mal_id, title, confidence, source }]
+    matches: new Map(),
+    // Set to make the mal_matches read fail.
+    matchesDown: false,
     // MAL side: access token → MAL account; refresh token → MAL account.
     malAccess: new Map(),
     malRefresh: new Map(),
@@ -83,6 +87,14 @@ export function fakeBackend() {
         b.links.set(user, next);
         return json(200, [next]);
       }
+    }
+
+    // --- PostgREST: mal_matches under RLS (reads only, from the API) ---
+    if (url.pathname === "/rest/v1/mal_matches") {
+      const user = jwtUser(init);
+      if (!user) return json(401, {});
+      if (b.matchesDown) return json(503, { message: "unavailable" });
+      if (method === "GET") return json(200, b.matches.get(user) || []);
     }
 
     // --- MyAnimeList token endpoint ---

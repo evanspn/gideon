@@ -7,7 +7,10 @@
 // verified with Supabase Auth; the MAL connection used is the caller's own
 // (row-level security on mal_links). Devices never see a MAL token.
 //
-//   GET    /api/mal-progress               → { linked, username, entries }
+//   GET    /api/mal-progress               → { linked, username, entries, matches }
+//            matches: [{ series, mal_id, source, confidence }] — which MAL
+//            entry each library series (folder name) is; mal_id null = "not
+//            on MyAnimeList"; [] when the table can't be read.
 //   POST   /api/mal-progress               { updates: [...] } → { results }
 //   POST   /api/mal-progress?action=link   { access_token, refresh_token, expires_in, username }
 //                                            (moves a browser-held connection server-side)
@@ -18,6 +21,7 @@ import {
   deleteLink,
   HttpError,
   loadLink,
+  loadMatches,
   malFetch,
   saveLink,
   sendError,
@@ -155,8 +159,13 @@ export default async function handler(req, res) {
     if (req.method === "GET") {
       ctx.link = await loadLink(user);
       if (!ctx.link) return res.status(409).json({ error: "not-linked", linked: false });
-      const entries = await pull(user, ctx);
-      return res.status(200).json({ linked: true, username: ctx.link.username, entries });
+      // Matches are a convenience for devices: a failed read must never
+      // cost the pull itself.
+      const [entries, matches] = await Promise.all([
+        pull(user, ctx),
+        loadMatches(user).catch(() => []),
+      ]);
+      return res.status(200).json({ linked: true, username: ctx.link.username, entries, matches });
     }
     if (req.method === "DELETE") {
       await deleteLink(user);

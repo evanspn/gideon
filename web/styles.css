@@ -723,6 +723,36 @@ a.primary-link {
 .sync-updated .sync-outcome { border-color: var(--accent); color: var(--accent); }
 .sync-title { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sync-note { flex: 1 1 auto; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sync-flagged .sync-outcome,
+.sync-retry-later .sync-outcome { border-color: var(--accent); color: var(--ink); }
+.sync-item { display: flex; flex-direction: column; gap: 6px; }
+.sync-match { flex: 0 0 auto; padding: 3px 9px; font-size: 12px; }
+
+/* "Match on MyAnimeList" picker (sync report + library sheet) */
+.mal-picker {
+  border: 1px solid var(--line); border-radius: 10px; padding: 8px;
+  display: flex; flex-direction: column; gap: 8px; background: var(--bg);
+}
+.mal-picker-form { display: flex; gap: 6px; }
+.mal-picker-form input { flex: 1 1 auto; min-width: 0; padding: 6px 10px; font-size: 13px; }
+.mal-picker-form .ghost { padding: 5px 10px; font-size: 12.5px; }
+.mal-picker-results { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; }
+.mal-pick {
+  display: flex; gap: 8px; align-items: center; text-align: left; width: 100%;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  padding: 4px; color: var(--ink); cursor: pointer; font: inherit;
+}
+.mal-pick:hover { border-color: var(--accent); }
+.mal-pick img, .mal-pick-noimg {
+  width: 32px; height: 46px; object-fit: cover; border-radius: 4px; flex: 0 0 auto; background: var(--track);
+}
+.mal-pick-text { display: flex; flex-direction: column; min-width: 0; }
+.mal-pick-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mal-pick-en, .mal-pick-meta { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mal-picker-foot { display: flex; align-items: center; gap: 8px; }
+.mal-picker-foot .ghost-link { background: none; border: none; cursor: pointer; padding: 4px 0; }
+.mal-picker-note { font-size: 12px; color: var(--muted); }
+.sheet-picker { padding: 8px 12px 12px; }
 
 /* MAL OAuth redirect: the code, unmissable */
 .oauth-banner {

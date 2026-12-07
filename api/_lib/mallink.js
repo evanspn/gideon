@@ -166,6 +166,25 @@ export async function deleteLink(user) {
   if (!res.ok) throw new HttpError(502, "couldn't remove the MyAnimeList connection");
 }
 
+/// The caller's series → MAL entry matches (mal_matches, migration 0008),
+/// as the device contract: [{ series, mal_id, source, confidence }].
+/// mal_id null = the reader said the series isn't on MyAnimeList. Throws
+/// on a failed read; the caller decides whether that matters.
+export async function loadMatches(user) {
+  const res = await rest(user, "mal_matches?select=series_key,mal_id,source,confidence&order=series_key.asc");
+  if (!res.ok) throw new HttpError(502, "couldn't read MyAnimeList matches");
+  const rows = await res.json().catch(() => null);
+  if (!Array.isArray(rows)) throw new HttpError(502, "couldn't read MyAnimeList matches");
+  return rows
+    .filter((r) => typeof r?.series_key === "string" && r.series_key)
+    .map((r) => ({
+      series: r.series_key,
+      mal_id: Number.isInteger(r.mal_id) && r.mal_id > 0 ? r.mal_id : null,
+      source: r.source === "user" ? "user" : "auto",
+      confidence: typeof r.confidence === "number" ? r.confidence : null,
+    }));
+}
+
 // --- MAL tokens ---------------------------------------------------------------------
 
 /// Exchange a grant at MAL's token endpoint. Returns the stored token shape.

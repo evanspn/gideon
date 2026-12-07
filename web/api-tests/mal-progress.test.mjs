@@ -222,3 +222,47 @@ test("disconnect removes only the caller's own link", async () => {
   assert.ok(!b.links.has("user-bob"));
   assert.ok(b.links.has("user-alice"));
 });
+
+// --- series → MAL matches for devices ---------------------------------------------
+
+test("GET returns the caller's series matches, and only the caller's", async () => {
+  await linkAlice();
+  b.matches.set("user-alice", [
+    { series_key: "Parasyte", mal_id: 401, title: "Kiseijuu", confidence: 1, source: "auto" },
+    { series_key: "Odd Doujin", mal_id: null, title: null, confidence: null, source: "user" },
+  ]);
+  b.matches.set("user-bob", [{ series_key: "Bob's", mal_id: 7, title: "x", confidence: 0.95, source: "auto" }]);
+
+  const res = await run({ headers: as("jwt-alice") });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body.matches, [
+    { series: "Parasyte", mal_id: 401, source: "auto", confidence: 1 },
+    { series: "Odd Doujin", mal_id: null, source: "user", confidence: null },
+  ]);
+  // The read went out with Alice's own JWT, so RLS scoped it.
+  const read = b.calls.find((c) => c.url.includes("/rest/v1/mal_matches"));
+  assert.equal(read.init.headers.Authorization, "Bearer jwt-alice");
+
+  // Bob, linked to his own MAL account, sees his matches, never Alice's.
+  b.grant("mal-bob", "atb", "rtb");
+  await run({
+    method: "POST",
+    headers: as("jwt-bob"),
+    query: { action: "link" },
+    body: { access_token: "atb", refresh_token: "rtb", expires_in: 2678400 },
+  });
+  const bob = await run({ headers: as("jwt-bob") });
+  assert.equal(bob.statusCode, 200);
+  assert.deepEqual(bob.body.matches.map((m) => m.series), ["Bob's"]);
+  assert.ok(!JSON.stringify(bob.body).includes("Parasyte"));
+});
+
+test("a failed matches read returns matches: [] and still pulls the list", async () => {
+  await linkAlice();
+  listOf("mal-alice").set(1, { num_chapters_read: 3, status: "reading", score: 0 });
+  b.matchesDown = true;
+  const res = await run({ headers: as("jwt-alice") });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body.matches, []);
+  assert.equal(res.body.entries.length, 1);
+});

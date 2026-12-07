@@ -37,3 +37,58 @@ create policy "mal_links: own write" on public.mal_links
 -- Signed-in users only; never anon.
 revoke all on public.mal_links from anon;
 grant select, insert, update, delete on public.mal_links to authenticated;
+
+-- Which MyAnimeList entry each library series is, per user, so a match is
+-- made once and every device agrees on it (devices read it through
+-- GET /api/mal-progress → `matches`). series_key is the series folder name —
+-- the first path segment of reading_progress.chapter_key.
+--
+-- source 'auto': a confident match the matcher made (web/malmatch.js).
+-- source 'user': the reader picked it; mal_id null means "not on
+-- MyAnimeList". A user pick always wins: auto writes insert only
+-- (resolution=ignore-duplicates), and the trigger below refuses an auto
+-- write over a user row even if a client gets that wrong.
+
+create table if not exists public.mal_matches (
+    user_id    uuid        not null default auth.uid() references auth.users (id) on delete cascade,
+    series_key text        not null check (char_length(series_key) between 1 and 1024),
+    mal_id     integer     check (mal_id is null or mal_id > 0),
+    title      text        check (title is null or char_length(title) <= 512),
+    confidence real        check (confidence is null or (confidence >= 0 and confidence <= 1)),
+    source     text        not null check (source in ('auto', 'user')),
+    updated_at timestamptz not null default now(),
+    primary key (user_id, series_key)
+);
+
+alter table public.mal_matches enable row level security;
+
+drop policy if exists "mal_matches: own select" on public.mal_matches;
+create policy "mal_matches: own select" on public.mal_matches
+    for select using (auth.uid() = user_id);
+
+drop policy if exists "mal_matches: own write" on public.mal_matches;
+create policy "mal_matches: own write" on public.mal_matches
+    for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create or replace function public.mal_matches_keep_user_pick()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+    if old.source = 'user' and new.source = 'auto' then
+        return null; -- skip: the reader's own pick stands
+    end if;
+    new.updated_at := now();
+    return new;
+end;
+$$;
+
+drop trigger if exists mal_matches_keep_user_pick on public.mal_matches;
+create trigger mal_matches_keep_user_pick
+    before update on public.mal_matches
+    for each row execute function public.mal_matches_keep_user_pick();
+
+-- Signed-in users only; never anon.
+revoke all on public.mal_matches from anon;
+grant select, insert, update, delete on public.mal_matches to authenticated;
