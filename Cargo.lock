@@ -1289,7 +1289,6 @@ dependencies = [
  "log",
  "mozjpeg",
  "num_enum",
- "pared",
  "postcard",
  "raqote",
  "reqwest",
@@ -2533,11 +2532,6 @@ checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
 dependencies = [
  "ttf-parser",
 ]
-
-[[package]]
-name = "pared"
-version = "0.3.0"
-source = "git+https://github.com/hanatsumi/pared.git?branch=feat%2Funwrap-or-clone#6852f59f6ee8570603e313bae9c62dbcb360b126"
 
 [[package]]
 name = "parking"
