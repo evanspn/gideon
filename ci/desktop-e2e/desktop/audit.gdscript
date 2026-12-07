@@ -1,0 +1,84 @@
+# fixture: --long --book-searches
+# The last Kobo-styled screens at 1440x900: the update prompt and messages
+# are alert sheets under the toolbar over the dimmed window, their default
+# button in the accent (no black button); a chapter's ⋮ menu opens at the
+# click; the Internet Archive's search is a sheet with its recent searches.
+# Ink & Rust accent #a85f38. (Removing a source and the source lists with
+# covers need installed sources, so they are unit-tested: desk_audit.rs.)
+
+# The menu bar's "Check for Updates..." against the local feed (a v99.0.0).
+dkey cmd+alt+shift+ctrl+u
+wait-frame 10000
+expect-changed
+shot update-prompt.png
+# Download, in the accent; the window behind dimmed (white to #999999).
+expect-pixel 830 130 #a85f38 8
+expect-pixel 100 600 #999999 8
+# Not now closes it.
+tap 770 140
+wait-frame
+expect-changed
+expect-pixel 100 600 #ffffff 8
+expect-pixel 830 130 #ffffff 8
+
+# Again, and Return downloads: the feed's .dmg is unreachable, and the
+# failure is a message, an alert sheet of its own with an accent OK.
+dkey cmd+alt+shift+ctrl+u
+wait-frame 10000
+dkey enter
+wait 3000
+shot download-failed.png
+expect-pixel 700 46 #a85f38 8
+expect-pixel 100 600 #999999 8
+# Return is OK: the window is back, and Forward does not reopen it.
+dkey enter
+wait-frame
+expect-pixel 100 600 #ffffff 8
+dkey cmd+]
+wait 300
+expect-pixel 100 600 #ffffff 8
+
+# Long Road's chapters: a chapter's ⋮ is a menu where it was clicked, not
+# a Kobo list screen; Esc closes it and leaves the list.
+dkey cmd+2
+wait-frame
+dkey cmd+f
+wait-frame
+type "Long"
+wait-frame
+tap 600 80
+wait-frame
+tap 1326 258
+wait-frame
+tap 1412 125
+wait-frame
+expect-flush partial
+shot chapter-menu.png
+expect-pixel 1188 139 #a85f38 8
+dkey esc
+wait-frame
+shot chapter-menu-closed.png
+expect-pixel 1188 139 #ffffff 8
+
+# Discover > Books > the Internet Archive: a sheet with the field and the
+# recent searches, not a full-screen keyboard.
+dkey cmd+4
+wait-frame
+tap 300 160
+wait-frame
+shot books.png
+tap 400 90
+wait-frame
+shot book-search.png
+# The field's focus ring, the window dimmed behind the sheet.
+expect-pixel 700 119 #a85f38 8
+expect-pixel 100 600 #999999 8
+# A recent search washes under the pointer.
+hover 800 217
+wait-frame
+expect-pixel 800 217 #f2e7e2 8
+# Esc closes it, back on the catalogues.
+dkey esc
+wait-frame
+expect-pixel 100 600 #ffffff 8
+quit

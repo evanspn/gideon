@@ -2,7 +2,8 @@
 # Kobo's chrome: no title bar (version, profile, battery), no power button,
 # no bottom bar with "< Back". The toolbar has the title and Back. The menu
 # bar's "Check for Updates..." (sent as cmd+alt+shift+ctrl+u) checks the
-# local feed (run.sh: a v99.0.0 .dmg) and asks with two buttons.
+# local feed (run.sh: a v99.0.0 .dmg) and asks in an alert sheet with two
+# buttons.
 dkey cmd+4
 wait-frame
 shot discover.png
@@ -16,15 +17,17 @@ dkey cmd+alt+shift+ctrl+u
 wait-frame 10000
 expect-changed
 shot update-prompt.png
-# Download is a black button; nothing below it is a target.
-expect-pixel 240 163 #000000 8
+# An alert sheet under the toolbar, over the dimmed window: Download is
+# the accent default button; a click outside it is not a target.
+expect-pixel 830 130 #a85f38 8
+expect-pixel 100 600 #999999 8
 tap 800 600
 wait 400
-expect-pixel 240 163 #000000 8
+expect-pixel 830 130 #a85f38 8
 # Not now goes back to Discover.
-tap 416 163
+tap 770 140
 wait-frame
 expect-changed
-expect-pixel 240 163 #ffffff 8
+expect-pixel 100 600 #ffffff 8
 expect-pixel 2 218 #a85f38 8
 quit

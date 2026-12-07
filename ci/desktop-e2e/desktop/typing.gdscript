@@ -26,8 +26,9 @@ dkey esc
 wait-frame
 expect-pixel 300 188 #a85f38 8
 
-# The free-books search (Discover > Books > Search all free books): a field
-# with a caret and a Search button, and no keyboard under it.
+# The free-books search (Discover > Books > Search all free books): a sheet
+# with the field (caret, focus ring) and a Search button over the dimmed
+# window, and no keyboard anywhere.
 dkey cmd+4
 wait-frame
 tap 420 190
@@ -40,9 +41,10 @@ wait-frame
 wait 300
 expect-flush partial
 shot book-search.png
-# Where the Kobo draws its keyboard, the desktop leaves the page empty.
-expect-pixel 800 700 #ffffff 4
-expect-pixel 300 800 #ffffff 4
+# Where the Kobo draws its keyboard: the empty window, dimmed.
+expect-pixel 800 700 #999999 4
+expect-pixel 300 800 #999999 4
+expect-pixel 700 119 #a85f38 8
 # Space and the arrows edit; Esc cancels back to the catalogue list.
 dkey cmd+left
 wait-frame
@@ -59,6 +61,6 @@ wait-frame
 type "Moby"
 wait-frame
 wait 300
-expect-pixel 800 700 #1c1c1e 4
+expect-pixel 800 700 #101012 4
 shot book-search-dark.png
 quit
