@@ -18,7 +18,8 @@
 //!   ends the process as soon as that returns.
 //!
 //! Device services are stubbed: a fixed battery level, an in-memory
-//! frontlight, no suspend hook (sleep requests and idle suspend are off).
+//! frontlight (behind the Kobo's `CoalescedLight`, which saves the levels
+//! once per settled adjustment), no suspend hook (sleep requests and idle suspend are off).
 //! Wi-Fi and Bluetooth need no stub: off a Kobo, `gideon_device::network`
 //! and `bluetooth` already no-op (and report the network as usable, so
 //! source fetches go straight out over the Mac's connection) and no remote
@@ -457,6 +458,7 @@ fn build_app(
 ) -> ui::UiApp<DesktopDisplay, DesktopInput, ui::AidokuGateway> {
     let saved = gideon_core::Settings::load(data_dir).unwrap_or_default();
     let gateway = ui::AidokuGateway::new(data_dir.to_path_buf());
+    let lights_dir = data_dir.to_path_buf();
     let mut app = ui::UiApp::new(display, input, gateway, library.to_path_buf())
         .with_books_dir(ui::books_dir_for(library))
         .with_profile(&saved.active_profile)
@@ -464,10 +466,16 @@ fn build_app(
             FitMode::from_setting(&saved.reader_fit),
             saved.reader_rotation,
         )
-        .with_lights(Box::new(DesktopLights {
-            brightness: saved.frontlight_brightness.min(100) as u8,
-            warmth: saved.frontlight_warmth.min(100) as u8,
-        }))
+        // The same coalescer as the Kobo's sysfs lamp, so a slider drag
+        // settles (and saves the levels once) exactly as on the device.
+        .with_lights(Box::new(gideon_device::CoalescedLight::new(
+            DesktopLights {
+                brightness: saved.frontlight_brightness.min(100) as u8,
+                warmth: saved.frontlight_warmth.min(100) as u8,
+            },
+            Box::new(gideon_device::SystemClock),
+            Box::new(move |b, w| crate::persist_frontlight(&lights_dir, b, w)),
+        )))
         .with_settings_dir(data_dir.to_path_buf())
         .with_battery(Box::new(|| Some(DESKTOP_BATTERY)))
         .with_charger(Box::new(|| false))

@@ -949,7 +949,7 @@ fn should_reboot_past_stale_launcher(
 
 /// Save the frontlight levels to settings.json, so brightness and warmth
 /// survive restarts. Called once per settled adjustment, not per step.
-#[cfg(feature = "kobo")]
+#[cfg(any(feature = "kobo", all(feature = "desktop", target_os = "macos")))]
 fn persist_frontlight(data_dir: &std::path::Path, brightness: u8, warmth: u8) {
     let mut settings = gideon_core::Settings::load(data_dir).unwrap_or_default();
     settings.frontlight_brightness = u32::from(brightness);
