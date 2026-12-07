@@ -35,7 +35,7 @@ done
 for script in ci/desktop-e2e/desktop/*.gdscript; do
     name="desktop-$(basename "$script" .gdscript)"
     python3 ci/make_fixture.py "$work/$name/Manga" --rich >/dev/null
-    rm -rf "$out/$name"
+    rm -rf "${out:?}/${name:?}"
     echo "== $name"
     if ! GIDEON_DATA_DIR="$work/$name/data" "$bin" browse \
         --library "$work/$name/Manga" --headless --layout desktop --size 1440x900 \
