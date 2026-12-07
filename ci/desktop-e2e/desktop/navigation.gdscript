@@ -31,12 +31,15 @@ wait-frame
 expect-flush full
 expect-pixel 1033 21 #000000 8
 
-# ⌘I hides the inspector; again shows it.
+# ⌘I hides the inspector (its left rule, below the grid's rows, goes);
+# again shows it.
+expect-pixel 1109 850 #000000 8
 dkey cmd+i
 wait-frame
-expect-pixel 1200 252 #ffffff 8
+expect-pixel 1109 850 #ffffff 8
 dkey cmd+i
 wait-frame
+expect-pixel 1109 850 #000000 8
 
 # ⌘3 Books, ⌘4 Discover, ⌘1 Today.
 dkey cmd+3
