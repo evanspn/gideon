@@ -13,6 +13,8 @@ use gideon_device::{FakeInput, MemoryDisplay, RefreshMode, UiEvent};
 use super::gateway::{BookEntry, BookFeed, BookOpened, SearchLink};
 use super::*;
 
+mod kobo_frames;
+
 // --- fixtures ---
 
 fn make_cbz(path: &Path, pages: usize) {
