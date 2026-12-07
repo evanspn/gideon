@@ -8186,6 +8186,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// while this — the answer to "what do I have on the device to read" —
     /// was only derivable by walking the library screen row by row.
     fn waiting_rows(&self) -> Vec<WaitingRow> {
+        let mut rows = self.waiting_rows_all();
+        rows.truncate(self.waiting_capacity());
+        rows
+    }
+
+    /// Every waiting row, most recently read first (the desktop's Today
+    /// fits as many as its column holds).
+    fn waiting_rows_all(&self) -> Vec<WaitingRow> {
         let entries = Library::new(&self.library_dir).scan().unwrap_or_default();
         let cards = group_library(entries);
         let mut rows: Vec<(WaitingRow, u64)> = self.with_progress(|_, store| {
@@ -8215,7 +8223,6 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // Most recently read first; a series never opened sorts last but
         // still shows — it is exactly what a reader is looking for here.
         rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.title().cmp(&b.0.title())));
-        rows.truncate(self.waiting_capacity());
         rows.into_iter().map(|(r, _)| r).collect()
     }
 

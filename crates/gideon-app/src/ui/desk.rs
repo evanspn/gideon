@@ -31,6 +31,8 @@ use gideon_render::text::{draw_text, measure_text};
 
 use super::*;
 
+pub(super) mod today;
+
 /// Toolbar height, in points.
 const TOOLBAR_PT: f32 = 44.0;
 /// Full sidebar width.
@@ -465,6 +467,8 @@ pub(super) enum Hot {
     Button(usize),
     Chapter(usize),
     MenuRow(usize),
+    /// Something on the desktop Today.
+    Today(today::TodayHit),
 }
 
 /// A toolbar control.
@@ -831,6 +835,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         if self.desk_library_active() {
             let mut canvas = self.compose_desk_library();
+            if self.sheet.is_some() {
+                self.overlay_sheet(&mut canvas);
+            }
+            return Ok(canvas);
+        }
+        if self.desk_today_active() {
+            let mut canvas = self.compose_desk_today();
             if self.sheet.is_some() {
                 self.overlay_sheet(&mut canvas);
             }
@@ -1577,22 +1588,24 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         );
     }
 
-    /// A cover, filling `r` (cropped to its aspect), or a plain block when
-    /// there is none.
+    /// A cover, filling `r` (cropped to its aspect), or, when there is
+    /// none, a placeholder: a muted block in a colour of its own with the
+    /// title on it, so a shelf of cover-less series is still told apart.
     fn draw_desk_cover(&self, page: &mut RgbPage, entry: &Entry, r: Rect, capacity: usize) {
         if r.is_empty() {
             return;
         }
         let image = match entry {
-            Entry::Series(card) => Some(self.shelf_cover(card.cover_entry(), (r.w, r.h), capacity)),
-            Entry::Book(card) => Some(self.book_cover(card, (r.w, r.h), capacity)),
+            Entry::Series(card) => self.shelf_cover(card.cover_entry(), (r.w, r.h), capacity),
+            Entry::Book(card) => self.book_cover(card, (r.w, r.h), capacity),
         };
-        fill_rect_rgb(page, r.x, r.y, r.w, r.h, COVER_BLANK);
-        if let Some(image) = image {
-            // The shelf's placeholder is a tiny grey card: keep the block.
-            if image.width() > 4 {
-                blit_fill(page, &image, r);
-            }
+        // The shelf's own placeholder is a tiny grey card; a first page of
+        // one flat colour (a blank or a solid test page) is no cover either.
+        if image.width() > 4 && !is_flat(&image) {
+            fill_rect_rgb(page, r.x, r.y, r.w, r.h, COVER_BLANK);
+            blit_fill(page, &image, r);
+        } else {
+            draw_cover_placeholder(page, r, &entry.title());
         }
     }
 
@@ -2038,6 +2051,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 if self.desk_library_active() && self.sheet.is_none() {
                     return Routed::Done(self.desk_tap_library(&g, lx, ly));
                 }
+                if self.desk_today_active() && self.sheet.is_none() {
+                    return Routed::Done(self.desk_tap_today(&g, lx, ly));
+                }
                 if self.sheet.is_none() && self.screen_has_nav() && ly >= self.layout.nav_top() {
                     return Routed::Done(Ok(Flow::Continue));
                 }
@@ -2328,10 +2344,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if let Some((_, _, _, action)) = lay.buttons.iter().find(|(r, ..)| r.contains(x, y)) {
             return match (action.clone(), &entry) {
                 (Button::Continue, _) => self.desk_open(&entry),
-                (Button::AllChapters, Entry::Series(card)) => {
-                    let (sheet_entry, series_dir, read_key) = self.series_sheet_parts(card);
-                    self.tap_book_sheet(0, sheet_entry, series_dir, read_key)
-                }
+                (Button::AllChapters, Entry::Series(card)) => self.desk_open_chapters(card),
                 (Button::BookAction(label), Entry::Book(card)) => match card.books.first() {
                     Some(book) => self.book_file_action(book.clone(), Some(&label)),
                     None => Ok(Flow::Continue),
@@ -2383,6 +2396,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
             }
         }
+    }
+
+    /// A series' chapter list (the long-press sheet's first row).
+    pub(super) fn desk_open_chapters(&mut self, card: &SeriesCard) -> Result<Flow> {
+        let (sheet_entry, series_dir, read_key) = self.series_sheet_parts(card);
+        self.tap_book_sheet(0, sheet_entry, series_dir, read_key)
     }
 
     /// What the Kobo's long-press sheet acts on for a series: the chapter a
@@ -2553,6 +2572,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 .find(|(_, r)| r.contains(x, y))
                 .map(|(h, _)| h);
         }
+        if self.desk_today_active() && self.sheet.is_none() && g.content.contains(x, y) {
+            return self
+                .desk_today_hit(g, x - g.content.x, y - g.content.y)
+                .map(Hot::Today);
+        }
         if !self.desk_library_active() || self.sheet.is_some() || !g.content.contains(x, y) {
             return None;
         }
@@ -2621,6 +2645,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 self.render_current(RefreshMode::Partial)?;
             }
+            return Ok(Flow::Continue);
+        }
+        // Today fits the window; nothing to scroll or page.
+        if self.desk_today_active() {
             return Ok(Flow::Continue);
         }
         // A Kobo screen pages rather than scrolls: half a content area of
@@ -2726,16 +2754,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             }
             if key == DeskKey::Enter {
                 // ⌘↵: continue reading, what Today's Continue card opens.
-                return match self.continue_target() {
-                    Some(ContinueTarget::Manga(card)) => self.open_series_card(&card),
-                    Some(ContinueTarget::Book(book, _)) => {
-                        self.open_book_reader(book)?;
-                        Ok(Flow::Continue)
-                    }
-                    None => Ok(Flow::Continue),
-                };
+                return self.desk_resume();
             }
             return Ok(Flow::Continue);
+        }
+        // Return on Today resumes, as the Continue card's button says.
+        if key == DeskKey::Enter && self.desk_today_active() && self.sheet.is_none() {
+            return self.desk_resume();
         }
         // Typing into the Library search.
         if self.desk_library_active() && self.desk.as_ref().is_some_and(|d| d.searching) {
@@ -3169,11 +3194,128 @@ fn blit_clipped(dst: &mut RgbPage, src: &RgbPage, x: i64, y: i64) {
     }
 }
 
+/// The colour a cover-less title gets: one of a few muted shades, picked by
+/// the title so it stays the same from run to run.
+pub(super) fn placeholder_color(title: &str) -> [u8; 3] {
+    const SHADES: [[u8; 3]; 6] = [
+        [0x5E, 0x6E, 0x78],
+        [0x7B, 0x5A, 0x50],
+        [0x6B, 0x64, 0x70],
+        [0x5A, 0x6E, 0x5C],
+        [0x80, 0x6A, 0x4E],
+        [0x4F, 0x5F, 0x80],
+    ];
+    // FNV-1a: stable across runs and platforms, unlike the std hasher.
+    let mut h: u32 = 0x811C_9DC5;
+    for b in title.bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    SHADES[h as usize % SHADES.len()]
+}
+
+/// Whether `image` is one colour throughout (sampled on a grid).
+fn is_flat(image: &image::DynamicImage) -> bool {
+    let rgb = image.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let (mut lo, mut hi) = ([255u8; 3], [0u8; 3]);
+    for sy in 0..12 {
+        for sx in 0..12 {
+            let p = rgb.get_pixel(sx * (w - 1) / 11, sy * (h - 1) / 11).0;
+            for c in 0..3 {
+                lo[c] = lo[c].min(p[c]);
+                hi[c] = hi[c].max(p[c]);
+            }
+        }
+    }
+    (0..3).all(|c| hi[c] - lo[c] < 6)
+}
+
+/// A placeholder cover: the colour, a thin inner rule, and the title
+/// wrapped in white near the top, as many lines as fit.
+fn draw_cover_placeholder(page: &mut RgbPage, r: Rect, title: &str) {
+    let color = placeholder_color(title);
+    fill_rect_rgb(page, r.x, r.y, r.w, r.h, color);
+    let inset = (r.w / 14).max(2);
+    let rule = darken(color);
+    stroke_rect_color(
+        page,
+        Rect::new(
+            r.x + inset,
+            r.y + inset,
+            r.w.saturating_sub(inset * 2),
+            r.h.saturating_sub(inset * 2),
+        ),
+        1,
+        rule,
+    );
+    let px = (r.w as f32 / 7.0).clamp(7.0, 22.0);
+    let max_w = r.w.saturating_sub(inset * 4);
+    if max_w < 8 || r.h < px as u32 * 2 {
+        return;
+    }
+    let line_h = (px * 1.25) as u32;
+    let mut y = r.y + inset * 2;
+    for line in wrap_text(px, title, max_w) {
+        if y + line_h > r.bottom().saturating_sub(inset * 2) {
+            break;
+        }
+        text(page, r.x + inset * 2, y, px, &line, max_w, true, WHITE);
+        y += line_h;
+    }
+}
+
 fn human_size(bytes: u64) -> String {
     let kb = bytes as f64 / 1024.0;
     if kb < 1024.0 {
         format!("{kb:.0} KB")
     } else {
         format!("{:.1} MB", kb / 1024.0)
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+
+    #[test]
+    fn a_cover_less_title_gets_a_stable_colour_and_its_title_in_white() {
+        assert_eq!(
+            placeholder_color("Sample Manga"),
+            placeholder_color("Sample Manga")
+        );
+        let mut page = RgbPage::new_white(120, 180);
+        let r = Rect::new(0, 0, 120, 180);
+        draw_cover_placeholder(&mut page, r, "Sample Manga");
+        let at = |x: u32, y: u32| {
+            let i = ((y * page.width + x) * 3) as usize;
+            [page.pixels[i], page.pixels[i + 1], page.pixels[i + 2]]
+        };
+        let color = placeholder_color("Sample Manga");
+        assert_eq!(at(60, 170), color, "the block, below the title");
+        let white_ink = (0..60)
+            .flat_map(|y| (0..120).map(move |x| (x, y)))
+            .filter(|&(x, y)| at(x, y) == WHITE)
+            .count();
+        assert!(
+            white_ink > 20,
+            "the title is drawn in white ({white_ink} px)"
+        );
+    }
+
+    #[test]
+    fn a_flat_first_page_is_not_a_cover() {
+        let flat = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            60,
+            90,
+            image::Rgb([255, 255, 255]),
+        ));
+        assert!(is_flat(&flat));
+        let mut busy = image::RgbImage::from_pixel(60, 90, image::Rgb([255, 255, 255]));
+        for y in 30..60 {
+            for x in 0..60 {
+                busy.put_pixel(x, y, image::Rgb([20, 20, 20]));
+            }
+        }
+        assert!(!is_flat(&image::DynamicImage::ImageRgb8(busy)));
     }
 }

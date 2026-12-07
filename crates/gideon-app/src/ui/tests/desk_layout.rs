@@ -186,6 +186,8 @@ fn the_library_draws_full_width_and_kobo_screens_sit_in_the_content_area() {
 fn a_tap_in_the_content_reaches_a_kobo_screen_in_its_own_coordinates() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = desk_app(dir.path(), (1440, 900), StartScreen::Today);
+    // Discover is a Kobo screen in the content area (Today is the desktop's).
+    app.desk_goto(Dest::Discover).unwrap();
     match app.desk_event(UiEvent::Tap { x: 300, y: 200 }) {
         desk::Routed::Pass(UiEvent::Tap { x, y }) => assert_eq!((x, y), (300 - 211, 200 - 45)),
         _ => panic!("passed on"),
@@ -508,4 +510,77 @@ fn without_the_desktop_layout_desktop_events_do_nothing() {
     assert!(app.desk.is_none());
     assert_eq!(app.display().flushes.len(), 1, "only the first paint");
     assert!(matches!(app.stack[0], Screen::Stats));
+}
+
+// --- Today ---
+
+#[test]
+fn today_sets_a_year_of_heatmap_beside_what_to_read_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = desk_app(dir.path(), (1440, 900), StartScreen::Today);
+    let g = app.desk_geom().unwrap();
+    let lay = app.desk_today_layout(&g);
+    assert_eq!(lay.heat.weeks, 52, "a year fits at 1440");
+    assert!(
+        lay.heat.cell <= 13,
+        "cells are not stretched: {}",
+        lay.heat.cell
+    );
+    assert!(
+        lay.card.x >= lay.heat.x + lay.heat.width(),
+        "Continue is in a column of its own"
+    );
+    assert_eq!(
+        lay.card.y,
+        lay.stats.y + 20,
+        "both columns start at the top"
+    );
+}
+
+#[test]
+fn a_narrow_today_stacks_the_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = desk_app(dir.path(), (900, 900), StartScreen::Today);
+    let g = app.desk_geom().unwrap();
+    let lay = app.desk_today_layout(&g);
+    assert!(
+        lay.card.y > lay.heat.y + lay.heat.height(),
+        "Continue below"
+    );
+    assert!(lay.heat.x + lay.heat.width() <= g.content.w);
+}
+
+#[test]
+fn today_resumes_lists_chapters_and_hovers_its_buttons() {
+    use crate::ui::desk::today::TodayHit;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = desk_app(dir.path(), (1440, 900), StartScreen::Today);
+    let g = app.desk_geom().unwrap();
+    let lay = app.desk_today_layout(&g);
+    let at = |hit: TodayHit| {
+        let (_, r) = lay.hits.iter().find(|(h, _)| *h == hit).unwrap();
+        (g.content.x + r.x + 3, g.content.y + r.y + 3)
+    };
+    // Alpha was read last: Resume and Chapters are live, and so are the
+    // waiting rows (Alpha, Beta, Gamma, Delta, the book).
+    let (x, y) = at(TodayHit::Resume);
+    assert_eq!(
+        app.desk_today_hit(&g, x - g.content.x, y - g.content.y),
+        Some(TodayHit::Resume)
+    );
+    app.display_mut().flushes.clear();
+    done(&mut app, UiEvent::Hover { x, y });
+    assert_eq!(app.display().flushes, vec![RefreshMode::Partial]);
+    assert_eq!(
+        app.desk.as_ref().unwrap().hover,
+        Some(desk::Hot::Today(TodayHit::Resume))
+    );
+    // The wheel does nothing here.
+    app.display_mut().flushes.clear();
+    done(&mut app, UiEvent::Scroll { x, y, dy: 400 });
+    assert!(app.display().flushes.is_empty());
+    // Chapters opens the series' chapter list over Today.
+    let (x, y) = at(TodayHit::Chapters);
+    done(&mut app, UiEvent::Tap { x, y });
+    assert!(app.stack.len() > 1, "a chapter list opened");
 }
