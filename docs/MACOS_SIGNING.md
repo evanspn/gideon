@@ -46,10 +46,10 @@ never see them.
    private key is created in your login keychain at this point.
 2. **Request the certificate.** Sign in at
    <https://developer.apple.com/account>, open **Certificates, IDs &
-   Profiles > Certificates**, click **+**, choose **Developer ID
-   Application**, Continue. For Profile Type pick **G2 Sub-CA (Xcode 11.4.1
-   or later)**, upload the CSR, Continue, and **Download**
-   `developerID_application.cer`.
+   Profiles > Certificates**, click **+**, under **Software** select
+   **Developer ID** and Continue, pick **Developer ID Application**, then
+   **Choose File** to upload the CSR, Continue, and **Download** the `.cer`.
+   Only the team's Account Holder can create Developer ID certificates.
 3. **Install it.** Double-click the `.cer`; it lands in the login keychain
    next to its private key. Check:
 
