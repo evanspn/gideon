@@ -14,6 +14,7 @@ use super::gateway::{BookEntry, BookFeed, BookOpened, SearchLink};
 use super::*;
 
 mod desk_layout;
+mod desk_phase2;
 mod kobo_frames;
 
 // --- fixtures ---

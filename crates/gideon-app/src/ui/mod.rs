@@ -219,6 +219,9 @@ const UPDATES_UNAVAILABLE_BODY: &str = "Updates are Kobo-only — this app can't
 /// Week-columns on the stats heatmap. Matches the web dashboard's 18 so the
 /// two surfaces show the same window of history.
 const STATS_HEATMAP_WEEKS: u32 = 18;
+/// The desktop layout reads `book_text_px` as points at this ratio: the
+/// Kobo default of 44 px is 17 pt.
+const DESK_BOOK_PT_PER_PX: f32 = 17.0 / 44.0;
 /// The settings screen is a grid, not a list: two columns of tiles. Fifteen
 /// settings stacked as rows is two panels of paging; the same fifteen as
 /// tiles is one screen you can take in at a glance.
@@ -2038,6 +2041,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             // A lamp adjustment in progress shortens the wait to its next
             // due write (see `light_wait`), and every return from the wait
             // ticks it, so the final level lands without another event.
+            //
+            // A ⌘ shortcut that ended a desktop reading session is handled
+            // first, now that the window is back.
+            if let Some((key, mods)) = self.desk.as_mut().and_then(|d| d.pending_key.take()) {
+                match self.desk_key(key, mods) {
+                    Ok(Flow::Quit(exit)) => return Ok(exit),
+                    Ok(Flow::Continue) => {}
+                    Err(e) => self.show_error(&e)?,
+                }
+                continue;
+            }
             let event = if self.sleeper.is_some() {
                 let mut idle_since = std::time::Instant::now();
                 loop {
@@ -6763,6 +6777,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         key: &str,
         next_available: bool,
     ) -> Result<ReaderOutcome> {
+        // The desktop layout reads in the window, not on a panel.
+        if self.desk.is_some() {
+            return self.run_desk_reader(path, key, next_available);
+        }
         let doc =
             CbzDocument::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
         let progress_file = progress_path(&self.library_dir);
@@ -9431,7 +9449,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     fn book_page_metrics(&self) -> (f32, u32, u32, u32, u32, usize) {
         let l = &self.layout;
         let settings = self.load_settings();
-        let px = settings.book_text_px as f32;
+        let mut px = settings.book_text_px as f32;
+        if let Some(desk) = self.desk.as_ref() {
+            // The setting is a Kobo pixel size (default 44 on a 300 ppi
+            // panel); the Mac reads it in points, scaled for the screen,
+            // so the default is 17 pt and Retina is as sharp, not smaller.
+            px = px * DESK_BOOK_PT_PER_PX * desk.scale();
+        }
         let margin_pads = BOOK_MARGINS
             .iter()
             .find(|(n, _)| *n == settings.book_margins)
@@ -9490,9 +9514,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             .get(&book.relative_path)
             .unwrap_or_default();
         let chapter = place.chapter.min(text.chapters.len() - 1);
+        // The desktop reads in a column of its own: lay the book out for it.
+        if let Some(desk) = self.desk.as_mut() {
+            desk.opening_book = true;
+            self.rebuild_layout();
+        }
         self.pending_book_path = Some(book.path.clone());
         let pages = self.layout_book_chapter(&text, chapter);
         self.pending_book_path = None;
+        if let Some(desk) = self.desk.as_mut() {
+            desk.opening_book = false;
+        }
         let page = resume_page(&pages, (place.block, place.line));
         self.book_turns = 0;
         self.book_turn_times.clear();
@@ -9842,9 +9874,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let (text, mut chapter, mut pages, mut page) =
             (text.clone(), *chapter, pages.clone(), *page);
         let mut moved = false;
+        // Two columns on a wide Mac window turn a spread at a time; the
+        // Kobo (and one column) turn one page.
+        let step = self.desk_book_step();
+        page -= page % step;
         if delta > 0 {
-            if page + 1 < pages.len() {
-                page += 1;
+            if page + step < pages.len() {
+                page += step;
                 moved = true;
             } else if chapter + 1 < text.chapters.len() {
                 chapter += 1;
@@ -9854,12 +9890,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             }
         } else if delta < 0 {
             if page > 0 {
-                page -= 1;
+                page = page.saturating_sub(step);
                 moved = true;
             } else if chapter > 0 {
                 chapter -= 1;
                 pages = std::sync::Arc::new(self.layout_book_chapter(&text, chapter));
                 page = pages.len().saturating_sub(1);
+                page -= page % step;
                 moved = true;
             }
         }

@@ -1,0 +1,61 @@
+# The desktop reader at 1440x900 (one pixel per point). The Library's first
+# row (Harbor Lights) resumes chapter 9 at page 6, a landscape window wide
+# enough for a spread: pages 6-7, the toolbar and the scrubber showing.
+dkey cmd+2
+wait-frame
+dkey enter
+wait-frame
+expect-flush full
+shot reader-spread.png
+# The toolbar's rule, and the gutter where the two pages meet.
+expect-pixel 700 48 #000000 8
+expect-pixel 720 450 #d8d6d2 6
+
+# A page turn (a spread at a time) hides the toolbars, and only repaints
+# partially: the margin beside the pages shows where the toolbar was.
+dkey right
+wait-frame
+expect-flush partial
+expect-pixel 60 20 #ecebe8 6
+shot reader-turned.png
+
+# The pointer brings the toolbars back; Single shows one page, centred,
+# with the reader's background either side.
+hover 700 450
+wait-frame
+expect-pixel 700 48 #000000 8
+tap 1224 23
+wait-frame
+expect-pixel 300 450 #ecebe8 6
+shot reader-single.png
+tap 1281 23
+wait-frame
+expect-pixel 720 450 #d8d6d2 6
+
+# Esc goes back to the Library with Harbor Lights still selected.
+dkey esc
+wait-frame
+expect-flush full
+expect-pixel 2 128 #a85f38 8
+expect-pixel 214 70 #a85f38 8
+
+# Books: two columns at this width, the toolbar's Aa opens the text sheet,
+# Esc closes the sheet and then the book.
+dkey cmd+3
+wait-frame
+dkey enter
+wait-frame
+shot book-spread.png
+expect-pixel 1394 20 #000000 8
+dkey right
+wait-frame
+expect-flush partial
+tap 1410 20
+wait-frame
+shot book-text-sheet.png
+dkey esc
+wait-frame
+dkey esc
+wait-frame
+expect-pixel 2 160 #a85f38 8
+quit

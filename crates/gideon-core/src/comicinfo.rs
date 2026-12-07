@@ -17,6 +17,8 @@ pub struct ComicInfo {
     pub writer: Option<String>,
     pub summary: Option<String>,
     pub page_count: Option<u32>,
+    /// `Manga`: "Yes", "No", or "YesAndRightToLeft" (read right to left).
+    pub manga: Option<String>,
 }
 
 impl ComicInfo {
@@ -45,6 +47,7 @@ impl ComicInfo {
                             "Writer" => info.writer = Some(text),
                             "Summary" => info.summary = Some(text),
                             "PageCount" => info.page_count = text.parse().ok(),
+                            "Manga" => info.manga = Some(text),
                             _ => {}
                         }
                     }
@@ -97,6 +100,13 @@ mod tests {
             Some("Guts & the Band of the Hawk.")
         );
         assert_eq!(info.page_count, Some(220));
+    }
+
+    #[test]
+    fn the_manga_field_carries_the_reading_direction() {
+        let xml = "<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>";
+        let info = ComicInfo::parse(xml).unwrap();
+        assert_eq!(info.manga.as_deref(), Some("YesAndRightToLeft"));
     }
 
     #[test]

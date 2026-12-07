@@ -292,7 +292,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let step = preview.unwrap_or_else(|| step_of(settings.book_text_px));
         let tr = s.track;
         self.draw_label(&mut p, tr.1.saturating_sub(label_h), "SIZE");
-        let value = format!("{} px", BOOK_TEXT_PX_STEPS[step]);
+        let value = if self.desk.is_some() {
+            // The desktop reads the size in points (see `book_page_metrics`).
+            let pt = BOOK_TEXT_PX_STEPS[step] as f32 * DESK_BOOK_PT_PER_PX;
+            format!("{pt:.0} pt")
+        } else {
+            format!("{} px", BOOK_TEXT_PX_STEPS[step])
+        };
         let vpx = l.text_px * 0.7;
         let vw = measure_text(vpx, &value, false);
         draw_text(
