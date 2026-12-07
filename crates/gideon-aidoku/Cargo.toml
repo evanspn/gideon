@@ -27,7 +27,7 @@ image.workspace = true
 # Dependencies specific to the vendored Aidoku runtime; versions follow
 # bobo-koreader's backend/shared/Cargo.toml. Keep these contained here.
 aidoku = { git = "https://github.com/Aidoku/aidoku-rs", branch = "main", default-features = false }
-boa_engine = "0.21"
+boa_engine = "0.22"
 chrono = { version = "0.4", default-features = true, features = ["serde"] }
 chrono-tz = "0.10"
 derive_more = { version = "2", features = ["from", "try_unwrap", "deref"] }
