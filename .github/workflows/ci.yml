@@ -47,6 +47,8 @@ jobs:
               - 'Cargo.lock'
               - 'Cross.toml'
               - 'ci/**'
+              - 'scripts/package-macos.sh'
+              - 'scripts/make-icon.py'
               - '.github/workflows/**'
             shell:
               - 'installer/**'
@@ -174,23 +176,18 @@ jobs:
           # The right size is not enough: a blank (one-colour) frame passes
           # that. Require real content.
           python3 ci/png_colors.py "$RUNNER_TEMP/first-frame.png" --min 16
-      - name: Package
+      - name: Package gideon.app
         if: needs.changes.outputs.code == 'true'
         run: |
-          mkdir -p "$RUNNER_TEMP/pkg"
-          cp target/release/gideon "$RUNNER_TEMP/pkg/gideon"
-          cp "$RUNNER_TEMP/first-frame.png" "$RUNNER_TEMP/pkg/"
-          printf '%s\n' \
-            "gideon desktop (macOS arm64, unsigned) - $GITHUB_SHA" \
-            "Run: ./gideon browse --library path/to/manga [--eink] [--device clara]" \
-            "Unsigned: run 'xattr -d com.apple.quarantine gideon' once (or right-click > Open)." \
-            > "$RUNNER_TEMP/pkg/README.txt"
-          (cd "$RUNNER_TEMP/pkg" && zip -r "$RUNNER_TEMP/gideon-desktop-macos-arm64.zip" .)
+          scripts/package-macos.sh "$RUNNER_TEMP/dist"
+          codesign --verify --deep --strict "$RUNNER_TEMP/dist/gideon.app"
+          plutil -lint "$RUNNER_TEMP/dist/gideon.app/Contents/Info.plist"
+          unzip -l "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.zip"
       - uses: actions/upload-artifact@v4
         if: needs.changes.outputs.code == 'true'
         with:
           name: gideon-desktop-macos-arm64
-          path: ${{ runner.temp }}/gideon-desktop-macos-arm64.zip
+          path: ${{ runner.temp }}/dist/gideon-desktop-macos-arm64.zip
           if-no-files-found: error
 
   installer:

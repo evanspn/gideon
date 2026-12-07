@@ -1343,6 +1343,7 @@ dependencies = [
  "gideon-sources",
  "gideon-sync",
  "image",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
