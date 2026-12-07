@@ -73,6 +73,82 @@ pub enum UiEvent {
     /// display to `width` x `height` and lays itself out again. Never sent
     /// on a Kobo, whose panel is fixed.
     Resize { width: u32, height: u32 },
+    /// Desktop layout only: the mouse moved with no button held, to (x, y).
+    /// Drives hover highlights. Never sent on a Kobo (a finger cannot hover),
+    /// and only the newest of several pending ones is kept.
+    Hover { x: u32, y: u32 },
+    /// Desktop layout only: a secondary click (right button, two-finger
+    /// click, or Control-click) at (x, y) — what a long press is on the
+    /// Kobo: the item's context actions.
+    ContextClick { x: u32, y: u32 },
+    /// Desktop layout only: the scroll wheel or a two-finger trackpad
+    /// scroll over (x, y). `dy` is in screen pixels; positive moves the
+    /// view down the list (reveals what is below). Pending scrolls add up.
+    Scroll { x: u32, y: u32, dy: i32 },
+    /// Desktop layout only: a key on the Mac keyboard, with its modifiers.
+    /// The Kobo-layout desktop window still sends arrows and page keys as
+    /// Bluetooth-remote turns instead.
+    Key { key: DeskKey, mods: Mods },
+}
+
+/// A key on a desktop keyboard ([`UiEvent::Key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    Space,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    /// A printable key, as the character it types (lower case for letters;
+    /// Shift is in [`Mods`]).
+    Char(char),
+}
+
+impl DeskKey {
+    /// The page turn this key stands for where a list or a reader pages:
+    /// `Some(true)` forward, `Some(false)` back — the same directions the
+    /// Bluetooth-remote table gives these keys.
+    pub fn page_direction(self) -> Option<bool> {
+        match self {
+            DeskKey::Right | DeskKey::Down | DeskKey::PageDown | DeskKey::Space => Some(true),
+            DeskKey::Left | DeskKey::Up | DeskKey::PageUp => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Modifier keys held with a [`DeskKey`]. `cmd` is the Mac's Command key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Mods {
+    pub cmd: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+impl Mods {
+    /// No modifiers.
+    pub const NONE: Mods = Mods {
+        cmd: false,
+        shift: false,
+        alt: false,
+        ctrl: false,
+    };
+    /// Command alone.
+    pub const CMD: Mods = Mods {
+        cmd: true,
+        shift: false,
+        alt: false,
+        ctrl: false,
+    };
 }
 
 /// A blocking source of UI events.

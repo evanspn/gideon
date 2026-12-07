@@ -1,0 +1,23 @@
+# The desktop layout's four views at the window size given (--size), for
+# comparing against the "A, Library app" mockup. Coordinates are frame
+# pixels at one pixel per point. A fresh library opens in the list view.
+shot today.png
+dkey cmd+2
+wait-frame
+shot library-list.png
+dkey cmd+g
+wait-frame
+expect-flush full
+shot library-grid.png
+rclick 300 140
+wait-frame
+expect-flush partial
+shot context-menu.png
+dkey esc
+wait-frame
+expect-flush partial
+# A click selects; below 980 points it also slides the inspector over.
+tap 300 450
+wait-frame
+shot library-grid-inspector.png
+quit

@@ -1,6 +1,10 @@
 #!/bin/sh
 # Run every desktop e2e script headlessly against a fresh fixture library.
 #
+# ci/desktop-e2e/*.gdscript drive the Kobo layout on an emulated Libra
+# Colour; ci/desktop-e2e/desktop/*.gdscript drive the desktop layout at
+# 1440x900 against the richer fixture (make_fixture.py --rich).
+#
 #   ci/desktop-e2e/run.sh [path/to/gideon] [out-dir]
 #
 # Each script gets its own library (ci/make_fixture.py; reading progress is
@@ -22,7 +26,19 @@ for script in ci/desktop-e2e/*.gdscript; do
     rm -rf "${out:?}/$name"
     echo "== $name"
     if ! GIDEON_DATA_DIR="$work/$name/data" "$bin" browse \
-        --library "$work/$name/Manga" --headless \
+        --library "$work/$name/Manga" --headless --layout kobo \
+        --script "$script" --script-out "$out/$name"; then
+        failed="$failed $name"
+    fi
+done
+
+for script in ci/desktop-e2e/desktop/*.gdscript; do
+    name="desktop-$(basename "$script" .gdscript)"
+    python3 ci/make_fixture.py "$work/$name/Manga" --rich >/dev/null
+    rm -rf "${out:?}/${name:?}"
+    echo "== $name"
+    if ! GIDEON_DATA_DIR="$work/$name/data" "$bin" browse \
+        --library "$work/$name/Manga" --headless --layout desktop --size 1440x900 \
         --script "$script" --script-out "$out/$name"; then
         failed="$failed $name"
     fi

@@ -12,6 +12,7 @@
 //! Errors never panic the UI: they land on a message screen with Back.
 
 mod book_search;
+mod desk;
 mod gateway;
 mod highlights;
 mod layout;
@@ -499,6 +500,38 @@ impl SeriesCard {
     /// chapter's page 0); the series' `.cover.jpg` is preferred upstream.
     fn cover_entry(&self) -> &LibraryEntry {
         &self.chapters[0]
+    }
+}
+
+/// The text of one library list row ([`widgets::LibraryRow`]), owned.
+#[derive(Debug, Clone, PartialEq)]
+struct SeriesRowText {
+    title: String,
+    score: Option<f32>,
+    status: Option<String>,
+    genres: String,
+    downloads: String,
+    when: String,
+    read: String,
+    pct: f32,
+    next: String,
+    finished: bool,
+}
+
+impl SeriesRowText {
+    fn row(&self) -> widgets::LibraryRow<'_> {
+        widgets::LibraryRow {
+            title: &self.title,
+            score: self.score,
+            status: self.status.as_deref(),
+            genres: &self.genres,
+            downloads: &self.downloads,
+            when: &self.when,
+            read: &self.read,
+            pct: self.pct,
+            next: &self.next,
+            finished: self.finished,
+        }
     }
 }
 
@@ -1573,6 +1606,10 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// build can: the updater swaps the running binary for the Kobo (ARM)
     /// release, so anywhere else it would leave a binary that cannot run.
     updates: bool,
+    /// The desktop layout's state (`with_desktop_layout`): a sidebar, a
+    /// toolbar and a library-manager Library around the content. `None` —
+    /// always, on a Kobo — is the Kobo layout, untouched.
+    desk: Option<desk::DeskState>,
 }
 
 /// The last look-ahead request: which chapters of which manga to keep stocked
@@ -1658,6 +1695,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             lookahead: None,
             recent_searches: Vec::new(),
             updates: true,
+            desk: None,
         }
     }
 
@@ -1746,6 +1784,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// swapped (reading-frame) dimensions and [`Self::render_current`]
     /// rotates the composed page into the panel before blitting.
     fn rebuild_layout(&mut self) {
+        if let Some((w, h)) = self.desk_content_size() {
+            // The desktop layout: every screen not drawn by the desktop
+            // layout itself is laid out for the content area beside the
+            // sidebar, unrotated.
+            self.layout = UiLayout::new(w, h);
+            return;
+        }
         let (w, h) = (self.display.width(), self.display.height());
         self.layout = if self.reader_rotation % 180 == 90 {
             UiLayout::new(h, w)
@@ -1864,6 +1909,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     /// The underlying display (for tests and headless screenshots).
+    #[cfg(test)]
+    pub(crate) fn display_mut(&mut self) -> &mut D {
+        &mut self.display
+    }
+
     pub fn display(&self) -> &D {
         &self.display
     }
@@ -1979,6 +2029,26 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             // first report's repaint outlasted the stale window, and the rest
             // of the gesture — release included — was drained.
             let in_motion = matches!(event, Ok(UiEvent::Drag { .. } | UiEvent::Swipe { .. }));
+            // The desktop layout takes the events aimed at its own parts (the
+            // sidebar, the toolbar, its Library) and hands the rest on in
+            // content-area coordinates, as if the content were the screen.
+            let event = match event {
+                Ok(event) if self.desk.is_some() => match self.desk_event(event) {
+                    desk::Routed::Pass(event) => Ok(event),
+                    desk::Routed::Done(result) => {
+                        match result {
+                            Ok(Flow::Quit(exit)) => return Ok(exit),
+                            Ok(Flow::Continue) => {}
+                            Err(e) => self.show_error(&e)?,
+                        }
+                        if !in_motion {
+                            self.drop_stale_taps(handling_started);
+                        }
+                        continue;
+                    }
+                },
+                other => other,
+            };
             match event {
                 Err(_) => return Ok(Exit::Close), // input source closed
                 // Every pointer event funnels through map_menu_point first
@@ -2067,6 +2137,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         self.show_error(&e)?;
                     }
                 }
+                // Only the desktop layout's window sends these, and it
+                // handles them before they get here.
+                Ok(
+                    UiEvent::Hover { .. }
+                    | UiEvent::ContextClick { .. }
+                    | UiEvent::Scroll { .. }
+                    | UiEvent::Key { .. },
+                ) => {}
             }
             if !in_motion {
                 self.drop_stale_taps(handling_started);
@@ -3047,22 +3125,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 ref series_dir,
                 ref read_key,
                 ..
-            }) => {
-                let unread = match read_key {
-                    Some(key) => format!("Mark \"{}\" as unread", entry_title(key)),
-                    None => "Mark as unread".to_string(),
-                };
-                (
-                    series_dir.clone(),
-                    vec![
-                        ("All chapters".into(), "›".into(), false),
-                        (unread, String::new(), false),
-                        ("Delete this chapter".into(), String::new(), false),
-                        ("Delete whole series".into(), String::new(), false),
-                        ("Close".into(), String::new(), true),
-                    ],
-                )
-            }
+            }) => (series_dir.clone(), book_sheet_rows(read_key.as_deref())),
             Some(Sheet::BookFile { ref book }) => (
                 book.title.clone(),
                 book_file_rows(book, self.book_finished(book)),
@@ -3629,42 +3692,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 // An EPUB reads here; a PDF does not. The rows differ by one,
                 // so index by what they say.
                 let rows = book_file_rows(&book, self.book_finished(&book));
-                match rows.get(index).map(|r| r.0.as_str()) {
-                    Some("Read") => {
-                        self.sheet = None;
-                        self.open_book_reader(book)?;
-                        Ok(Flow::Continue)
-                    }
-                    Some(label @ ("Mark as finished" | "Mark as unread")) => {
-                        let mut places = gideon_core::BookPlaces::load(&self.books_dir);
-                        if label == "Mark as unread" {
-                            // Back to the first page, as if never opened.
-                            places.places.remove(&book.relative_path);
-                        } else {
-                            let mut p = places.get(&book.relative_path).unwrap_or_default();
-                            p.finished_at = Some((self.clock)());
-                            places.set(&book.relative_path, p);
-                        }
-                        if let Err(e) = places.save(&self.books_dir) {
-                            eprintln!("gideon: couldn't save the reading place: {e}");
-                        }
-                        self.sheet = None;
-                        self.render_current(RefreshMode::Full)?;
-                        Ok(Flow::Continue)
-                    }
-                    Some("Delete this book") => {
-                        self.sheet = Some(Sheet::ConfirmDeleteBook { book });
-                        // One sheet replaces another over the same screen: the
-                        // strip repaints, nothing underneath it does.
-                        self.render_current(RefreshMode::Partial)?;
-                        Ok(Flow::Continue)
-                    }
-                    _ => {
-                        self.sheet = None;
-                        self.render_current(RefreshMode::Full)?;
-                        Ok(Flow::Continue)
-                    }
-                }
+                let label = rows.get(index).map(|r| r.0.clone());
+                self.book_file_action(book, label.as_deref())
             }
             Some(Sheet::CleanFinishedBooks { books }) => {
                 self.sheet = None;
@@ -4063,6 +4092,48 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Act on a row of the library book sheet. Delete goes through a second
     /// sheet rather than firing on the press: a mis-hold once wiped a title
     /// outright.
+    /// Carry out one of a book's actions, by the row label that offers it
+    /// (see [`book_file_rows`]): the Books sheet's rows, and the desktop
+    /// layout's context menu and inspector buttons.
+    fn book_file_action(&mut self, book: gideon_core::Book, label: Option<&str>) -> Result<Flow> {
+        match label {
+            Some("Read") => {
+                self.sheet = None;
+                self.open_book_reader(book)?;
+                Ok(Flow::Continue)
+            }
+            Some(label @ ("Mark as finished" | "Mark as unread")) => {
+                let mut places = gideon_core::BookPlaces::load(&self.books_dir);
+                if label == "Mark as unread" {
+                    // Back to the first page, as if never opened.
+                    places.places.remove(&book.relative_path);
+                } else {
+                    let mut p = places.get(&book.relative_path).unwrap_or_default();
+                    p.finished_at = Some((self.clock)());
+                    places.set(&book.relative_path, p);
+                }
+                if let Err(e) = places.save(&self.books_dir) {
+                    eprintln!("gideon: couldn't save the reading place: {e}");
+                }
+                self.sheet = None;
+                self.render_current(RefreshMode::Full)?;
+                Ok(Flow::Continue)
+            }
+            Some("Delete this book") => {
+                self.sheet = Some(Sheet::ConfirmDeleteBook { book });
+                // One sheet replaces another over the same screen: the
+                // strip repaints, nothing underneath it does.
+                self.render_current(RefreshMode::Partial)?;
+                Ok(Flow::Continue)
+            }
+            _ => {
+                self.sheet = None;
+                self.render_current(RefreshMode::Full)?;
+                Ok(Flow::Continue)
+            }
+        }
+    }
+
     fn tap_book_sheet(
         &mut self,
         index: usize,
@@ -6667,6 +6738,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 } else {
                     wait_without_sleeper(&mut self.input, &mut self.lights)
                 };
+                // A desktop keyboard's page keys turn pages the way a
+                // Bluetooth remote's do (the Kobo never sends these).
+                let event = match event {
+                    Ok(UiEvent::Key { key, .. }) => match key.page_direction() {
+                        Some(true) => Ok(UiEvent::RemoteNext),
+                        Some(false) => Ok(UiEvent::RemotePrev),
+                        None => event,
+                    },
+                    other => other,
+                };
                 // While the controls sheet is up, taps go to its rows; any
                 // other event closes it (Sleep still suspends below).
                 if sheet_open {
@@ -6675,7 +6756,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         // In-flight motion is not a decision: closing the
                         // sheet on the first report of a swipe would repaint
                         // twice for one gesture. The release below closes it.
-                        Ok(UiEvent::Drag { .. }) => continue,
+                        // Nor is a mouse merely passing over the window.
+                        Ok(UiEvent::Drag { .. } | UiEvent::Hover { .. }) => continue,
                         Ok(UiEvent::Tap { x, y }) | Ok(UiEvent::LongPress { x, y }) => {
                             let (_, my) =
                                 layout::map_reader_tap(*x, *y, panel.width, panel.height, rotation);
@@ -7046,6 +7128,21 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     // zoomed, taps step frames and a centre tap also exits.
                     // The manga reader acts on the LongPress at lift, as before.
                     Ok(UiEvent::Hold { .. }) => {}
+                    // Esc on the desktop keyboard leaves the manga, as the
+                    // middle tap zone does.
+                    Ok(UiEvent::Key {
+                        key: gideon_device::DeskKey::Escape,
+                        ..
+                    }) => break,
+                    // The desktop reader's own mouse and keyboard handling is
+                    // phase 2 of the desktop layout; until then these do
+                    // nothing here.
+                    Ok(
+                        UiEvent::Key { .. }
+                        | UiEvent::Hover { .. }
+                        | UiEvent::ContextClick { .. }
+                        | UiEvent::Scroll { .. },
+                    ) => {}
                     Ok(UiEvent::LongPress { x, y }) => {
                         if reader.panel_zoom_active() {
                             reader.exit_panel_zoom()?;
@@ -7444,6 +7541,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     fn show_status_mode(&mut self, lines: &[&str], mode: RefreshMode) -> Result<()> {
         let page = compose_status(&self.layout, lines);
+        if self.desk.is_some() {
+            return self.present_desk_content(Some(RgbPage::from_gray(&page)), mode);
+        }
         let page = rotate_for_panel(page, self.reader_rotation);
         self.display.blit(&page, 0)?;
         self.display.flush(mode)?;
@@ -7451,6 +7551,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     fn render_current(&mut self, mode: RefreshMode) -> Result<()> {
+        if self.desk.is_some() {
+            return self.render_desk(mode);
+        }
         // Menus are composed in reading orientation (the layout was built
         // on the rotated dims) and rotated into the panel just before the
         // blit, mirroring the reader's own pipeline.
@@ -8176,74 +8279,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 .enumerate()
             {
                 let y = l.content_top() + i as u32 * row_h;
-                let meta = card
-                    .series
-                    .as_deref()
-                    .and_then(|dir| index.get(dir))
-                    .and_then(|r| r.meta.as_ref());
-
-                let finished = card
-                    .chapters
-                    .iter()
-                    .filter(|c| store.get(&c.relative_path).is_some_and(|p| p.is_finished()))
-                    .count();
-                // Total prefers MyAnimeList's chapter count — what the series
-                // actually has — and falls back to what is on disk, so an
-                // un-looked-up series still reads honestly instead of
-                // claiming to be complete.
-                let total = meta
-                    .and_then(|m| m.total_chapters)
-                    .map(|t| t as usize)
-                    .unwrap_or(card.chapters.len())
-                    .max(finished);
-                let downloaded = card.chapters.len();
-                // "18 downloaded" alone does not answer the question you
-                // actually have in front of a library — how much of what is
-                // on the device is still waiting for you. Unread is the
-                // number that decides whether to open this series or another.
-                let unread = card
-                    .chapters
-                    .iter()
-                    .filter(|c| !store.get(&c.relative_path).is_some_and(|p| p.is_finished()))
-                    .count();
-                let genres = meta.map(|m| m.genres.join(" · ")).unwrap_or_default();
-                let when = card.latest_read_at(store);
-
-                let row = widgets::LibraryRow {
-                    title: &card.title(),
-                    score: meta.and_then(|m| m.score),
-                    status: meta.and_then(|m| m.status.as_deref()),
-                    genres: &genres,
-                    downloads: &if unread == 0 {
-                        format!("{downloaded} downloaded · all read")
-                    } else {
-                        format!("{downloaded} downloaded · {unread} unread")
-                    },
-                    when: &app.ago(when),
-                    read: &format!("{finished} / {total}"),
-                    pct: if total == 0 {
-                        0.0
-                    } else {
-                        finished as f32 / total as f32
-                    },
-                    // Three distinct states, which an Option chain quietly
-                    // collapsed into one: nothing read yet, a next chapter
-                    // waiting on disk, and read as far as what is downloaded.
-                    // The last is the common case mid-series and must not
-                    // read as "start reading".
-                    next: &match card.furthest_read(store) {
-                        None => "start reading".to_string(),
-                        Some(current) => match card.next_after(current) {
-                            // Just the chapter, not "Series — Chapter":
-                            // the row is already titled with the series, and
-                            // repeating it crowds out the part that matters.
-                            Some(next) => format!("next: {}", chapter_label(&next.relative_path)),
-                            None if finished >= total => "finished".to_string(),
-                            None => "caught up".to_string(),
-                        },
-                    },
-                    finished: finished > 0 && finished >= total,
-                };
+                let text = app.series_row_text(card, store, &index);
+                let row = text.row();
                 // Cover art first, then hand the row widget the space that
                 // is left. Decoding and caching stay here so the widget
                 // remains a pure drawing routine.
@@ -8292,6 +8329,83 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             );
         }
         canvas
+    }
+
+    /// What a library list row says about one series: shared by the Kobo
+    /// list and the desktop layout's list, so the two never disagree.
+    fn series_row_text(
+        &self,
+        card: &SeriesCard,
+        store: &ProgressStore,
+        index: &gideon_core::SeriesIndex,
+    ) -> SeriesRowText {
+        let meta = card
+            .series
+            .as_deref()
+            .and_then(|dir| index.get(dir))
+            .and_then(|r| r.meta.as_ref());
+
+        let finished = card
+            .chapters
+            .iter()
+            .filter(|c| store.get(&c.relative_path).is_some_and(|p| p.is_finished()))
+            .count();
+        // Total prefers MyAnimeList's chapter count — what the series
+        // actually has — and falls back to what is on disk, so an
+        // un-looked-up series still reads honestly instead of
+        // claiming to be complete.
+        let total = meta
+            .and_then(|m| m.total_chapters)
+            .map(|t| t as usize)
+            .unwrap_or(card.chapters.len())
+            .max(finished);
+        let downloaded = card.chapters.len();
+        // "18 downloaded" alone does not answer the question you
+        // actually have in front of a library — how much of what is
+        // on the device is still waiting for you. Unread is the
+        // number that decides whether to open this series or another.
+        let unread = card
+            .chapters
+            .iter()
+            .filter(|c| !store.get(&c.relative_path).is_some_and(|p| p.is_finished()))
+            .count();
+        let genres = meta.map(|m| m.genres.join(" · ")).unwrap_or_default();
+        let when = card.latest_read_at(store);
+        SeriesRowText {
+            title: card.title(),
+            score: meta.and_then(|m| m.score),
+            status: meta.and_then(|m| m.status.clone()),
+            genres,
+            downloads: if unread == 0 {
+                format!("{downloaded} downloaded · all read")
+            } else {
+                format!("{downloaded} downloaded · {unread} unread")
+            },
+            when: self.ago(when),
+            read: format!("{finished} / {total}"),
+            pct: if total == 0 {
+                0.0
+            } else {
+                finished as f32 / total as f32
+            },
+            // Three distinct states, which an Option chain quietly
+            // collapsed into one: nothing read yet, a next chapter
+            // waiting on disk, and read as far as what is downloaded.
+            // The last is the common case mid-series and must not
+            // read as "start reading".
+            next: match card.furthest_read(store) {
+                None => "start reading".to_string(),
+                Some(current) => match card.next_after(current) {
+                    // Just the chapter, not "Series — Chapter":
+                    // the row is already titled with the series, and
+                    // repeating it crowds out the part that matters.
+                    Some(next) => format!("next: {}", chapter_label(&next.relative_path)),
+                    None if finished >= total => "finished".to_string(),
+                    None => "caught up".to_string(),
+                },
+            },
+            finished: finished > 0 && finished >= total,
+        }
     }
 
     /// "3 days ago" for a unix timestamp, or an empty string when nothing
@@ -10655,6 +10769,22 @@ fn page_label(page: usize, page_count: usize) -> String {
 /// itself. There is deliberately no "Read in the Kobo reader": it was a
 /// way out of gideon dressed as a reading option, and every way out
 /// restarts Nickel (closing from the power menu does the same, knowingly).
+/// The rows of a library card's long-press sheet. `read_key` is the
+/// chapter "mark as unread" clears (see [`Sheet::Book`]).
+fn book_sheet_rows(read_key: Option<&str>) -> Vec<(String, String, bool)> {
+    let unread = match read_key {
+        Some(key) => format!("Mark \"{}\" as unread", entry_title(key)),
+        None => "Mark as unread".to_string(),
+    };
+    vec![
+        ("All chapters".into(), "›".into(), false),
+        (unread, String::new(), false),
+        ("Delete this chapter".into(), String::new(), false),
+        ("Delete whole series".into(), String::new(), false),
+        ("Close".into(), String::new(), true),
+    ]
+}
+
 fn book_file_rows(book: &gideon_core::Book, finished: bool) -> Vec<(String, String, bool)> {
     let mut rows = Vec::new();
     if book.format == "epub" {

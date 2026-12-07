@@ -1,0 +1,58 @@
+# The desktop layout at 1440x900 (one pixel per point): the sidebar and the
+# shortcuts reach each destination, the Library's views and inspector, and
+# the refresh each change asks for. Ink & Rust accent #a85f38, wash #f2e7e2.
+
+# Landing: Today, its sidebar row active (accent bar, wash), full-width rule.
+expect-flush full
+expect-pixel 2 96 #a85f38 8
+expect-pixel 100 96 #f2e7e2 8
+expect-pixel 600 44 #000000 8
+
+# The sidebar's Manga row opens the Library (list): its bar moves.
+tap 100 128
+wait-frame
+expect-pixel 2 128 #a85f38 8
+expect-pixel 2 96 #ffffff 8
+# The first row is selected (accent bar), the inspector is docked with its
+# Continue button.
+expect-pixel 214 70 #a85f38 8
+expect-pixel 1134 252 #a85f38 8
+
+# Down selects the next row: a bounded change, so Partial.
+dkey down
+wait-frame
+expect-flush partial
+expect-pixel 214 70 #ffffff 8
+expect-pixel 214 150 #a85f38 8
+
+# ⌘G: the grid (the segmented control's Grid half turns black).
+dkey cmd+g
+wait-frame
+expect-flush full
+expect-pixel 1033 21 #000000 8
+
+# ⌘I hides the inspector; again shows it.
+dkey cmd+i
+wait-frame
+expect-pixel 1200 252 #ffffff 8
+dkey cmd+i
+wait-frame
+
+# ⌘3 Books, ⌘4 Discover, ⌘1 Today.
+dkey cmd+3
+wait-frame
+expect-pixel 2 160 #a85f38 8
+dkey cmd+4
+wait-frame
+expect-pixel 2 218 #a85f38 8
+dkey cmd+1
+wait-frame
+expect-pixel 2 96 #a85f38 8
+
+# Esc on a root destination does not quit (the script would end): ⌘2 still
+# answers after it.
+dkey esc
+dkey cmd+2
+wait-frame
+expect-pixel 2 128 #a85f38 8
+quit
