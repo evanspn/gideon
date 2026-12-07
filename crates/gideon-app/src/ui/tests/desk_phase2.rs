@@ -378,3 +378,246 @@ fn cmd_close_bracket_returns_to_where_back_came_from() {
     let _ = app.desk_event(cmd(']'));
     assert!(app.desk_library_active());
 }
+
+// --- Preferences ---
+
+#[test]
+fn cmd_comma_opens_preferences_without_the_kobo_only_settings() {
+    use crate::ui::desk::prefs::{PrefAction, KOBO_ONLY, TABS};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = desk_app(tmp.path(), (1280, 800), StartScreen::Library);
+    app.display_mut().flushes.clear();
+    let _ = app.desk_event(UiEvent::Key {
+        key: DeskKey::Char(','),
+        mods: Mods::CMD,
+    });
+    assert_eq!(app.desk_prefs_open(), Some(0));
+    assert_eq!(
+        app.display().flushes,
+        vec![RefreshMode::Partial],
+        "over the window"
+    );
+    assert!(
+        app.desk_library_active(),
+        "the Library stays behind the pane"
+    );
+    let all: Vec<PrefAction> = (0..TABS.len())
+        .flat_map(|t| app.desk_pref_rows(t))
+        .map(|(.., a)| a)
+        .collect();
+    // By setting id: nothing that drives the panel, the radios or the
+    // device's power is offered on a Mac.
+    for hidden in [
+        SettingAction::FullRefresh,
+        SettingAction::RotateSpreads,
+        SettingAction::IdleSuspend,
+        SettingAction::WifiAutoConnect,
+        SettingAction::OpenWifi,
+        SettingAction::ColorBoost,
+    ] {
+        assert!(KOBO_ONLY.contains(&hidden));
+        assert!(
+            !all.contains(&PrefAction::Kobo(hidden)),
+            "{hidden:?} is Kobo-only"
+        );
+    }
+    // The shared ones are there, under their Kobo ids (the same stored
+    // keys), with the desktop's own beside them.
+    for shown in [
+        SettingAction::ReaderFit,
+        SettingAction::LibraryView,
+        SettingAction::StatsView,
+        SettingAction::Predownload,
+        SettingAction::CleanupHours,
+        SettingAction::StorageLimit,
+        SettingAction::OpenStorage,
+        SettingAction::OpenAccount,
+        // The desktop's updater (a newer .dmg on launch) reads this one.
+        SettingAction::AutoUpdate,
+    ] {
+        assert!(all.contains(&PrefAction::Kobo(shown)), "{shown:?}");
+    }
+    for own in [
+        PrefAction::PageLayout,
+        PrefAction::Direction,
+        PrefAction::BookColumns,
+        PrefAction::CheckNow,
+    ] {
+        assert!(all.contains(&own), "{own:?}");
+    }
+    // Esc closes it, and what it covered is repainted.
+    app.display_mut().flushes.clear();
+    let _ = app.desk_event(key_event(DeskKey::Escape));
+    assert_eq!(app.desk_prefs_open(), None);
+    assert_eq!(app.display().flushes, vec![RefreshMode::Full]);
+    // The main window's shortcuts still work with it open.
+    app.desk_open_prefs(1).unwrap();
+    let _ = app.desk_event(UiEvent::Key {
+        key: DeskKey::Char('4'),
+        mods: Mods::CMD,
+    });
+    assert_eq!(app.desk_prefs_open(), None);
+    assert!(matches!(app.screen(), Screen::Home));
+}
+
+#[test]
+fn the_kobo_settings_screen_is_preferences_on_the_desktop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = desk_app(tmp.path(), (1280, 800), StartScreen::Library);
+    // Every way the Kobo reaches its Settings screen or quick sheet opens
+    // Preferences instead, over where you were.
+    app.goto_root(Screen::Settings).unwrap();
+    assert_eq!(app.desk_prefs_open(), Some(0));
+    assert!(!app.stack.iter().any(|s| matches!(s, Screen::Settings)));
+    let _ = app.desk_event(key_event(DeskKey::Escape));
+    app.open_quick_settings().unwrap();
+    assert!(app.sheet.is_none(), "no quick-settings sheet");
+    assert_eq!(app.desk_prefs_open(), Some(0));
+}
+
+#[test]
+fn the_power_menu_is_unreachable_on_the_desktop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = desk_app(tmp.path(), (1280, 800), StartScreen::Library);
+    let _ = app.desk_event(UiEvent::Key {
+        key: DeskKey::Char('4'),
+        mods: Mods::CMD,
+    });
+    assert!(matches!(app.screen(), Screen::Home));
+    // Where the Kobo's power symbol sits, top right of Discover.
+    let g = app.desk_geom().unwrap();
+    for (x, y) in [
+        (g.content.right() - 5, g.content.y + 5),
+        (g.content.right() - 30, g.content.y + 15),
+    ] {
+        if let desk::Routed::Pass(UiEvent::Tap { x, y }) = app.desk_event(UiEvent::Tap { x, y }) {
+            app.handle_tap(x, y).unwrap();
+        }
+        assert!(!app.stack.iter().any(|s| matches!(s, Screen::PowerMenu)));
+    }
+    // And nothing can push it.
+    app.push(Screen::PowerMenu).unwrap();
+    assert!(!app.stack.iter().any(|s| matches!(s, Screen::PowerMenu)));
+}
+
+#[test]
+fn a_pushed_kobo_screen_has_no_title_bar_its_title_is_the_toolbars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = desk_app(tmp.path(), (1280, 800), StartScreen::Library);
+    let _ = app.desk_event(UiEvent::Key {
+        key: DeskKey::Char('4'),
+        mods: Mods::CMD,
+    });
+    app.push(Screen::Message {
+        title: "Updates".to_string(),
+        body: "You're up to date.".to_string(),
+    })
+    .unwrap();
+    assert_eq!(app.desk_title(), "Updates");
+    assert!(app.layout.desk);
+    // The strip at the top of the content holds no title text: it is
+    // white but for the hairline under it.
+    let g = app.desk_geom().unwrap();
+    let buf = &app.display().buffer;
+    let strip = app.layout.title_h.saturating_sub(2);
+    for y in g.content.y..g.content.y + strip {
+        for x in g.content.x..g.content.right() {
+            assert_eq!(
+                buf[(y * g.width + x) as usize],
+                0xFF,
+                "ink at {x},{y} in the title strip"
+            );
+        }
+    }
+    // No Kobo bottom bar ("< Back") either.
+    for y in g.content.bottom() - app.layout.nav_h..g.content.bottom() {
+        for x in g.content.x..g.content.right() {
+            assert_eq!(buf[(y * g.width + x) as usize], 0xFF, "ink at {x},{y}");
+        }
+    }
+    assert_eq!(
+        app.layout.tap_target(30, app.layout.nav_top() + 5, true),
+        TapTarget::None
+    );
+    // Desktop density: a 32-point row, not a finger-sized one.
+    assert!(app.layout.row_h <= 40, "row_h {}", app.layout.row_h);
+    // A click in a message does not navigate; the toolbar is Back.
+    let depth = app.stack.len();
+    if let desk::Routed::Pass(UiEvent::Tap { x, y }) = app.desk_event(UiEvent::Tap {
+        x: g.content.x + 40,
+        y: g.content.y + 200,
+    }) {
+        app.handle_tap(x, y).unwrap();
+    }
+    assert_eq!(app.stack.len(), depth);
+}
+
+#[test]
+fn a_preference_tile_cycles_and_is_saved() {
+    use crate::ui::desk::prefs::PrefAction;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = desk_app(tmp.path(), (1280, 800), StartScreen::Library);
+    app.desk_open_prefs(0).unwrap();
+    let g = app.desk_geom().unwrap();
+    let lay = app.desk_prefs_layout(&g, 0);
+    let tile = |a: PrefAction| {
+        lay.tiles
+            .iter()
+            .find(|(_, (.., x))| *x == a)
+            .map(|(r, _)| (r.x + 5, r.y + 5))
+            .unwrap()
+    };
+    let (x, y) = tile(PrefAction::PageLayout);
+    let _ = app.desk_event(UiEvent::Tap { x, y });
+    assert_eq!(app.desk_prefs().page_layout, "single");
+    let (x, y) = tile(PrefAction::Kobo(SettingAction::ReaderFit));
+    let before = app.load_settings().reader_fit;
+    let _ = app.desk_event(UiEvent::Tap { x, y });
+    assert_ne!(app.load_settings().reader_fit, before, "the Kobo's own key");
+    assert_eq!(app.desk_prefs_open(), Some(0), "still open");
+    // Appearance: a swatch sets the colour profile.
+    let (x, y) = {
+        let r = app.desk_prefs_layout(&g, 0).tabs[2];
+        (r.x + r.w / 2, r.y + r.h / 2)
+    };
+    let _ = app.desk_event(UiEvent::Tap { x, y });
+    assert_eq!(app.desk_prefs_open(), Some(2));
+    let sw = app.desk_prefs_layout(&g, 2).swatches[1];
+    let _ = app.desk_event(UiEvent::Tap {
+        x: sw.x + 2,
+        y: sw.y + 2,
+    });
+    assert_eq!(app.load_settings().color_profile, "indigo");
+    // A click outside closes it.
+    let _ = app.desk_event(UiEvent::Tap { x: 5, y: 790 });
+    assert_eq!(app.desk_prefs_open(), None);
+}
+
+#[test]
+fn a_kobo_screen_in_the_window_has_no_back_bar_of_its_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = desk_app(tmp.path(), (1280, 800), StartScreen::Library);
+    let card = app
+        .desk_entries()
+        .into_iter()
+        .find_map(|e| match e {
+            desk::Entry::Series(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    app.desk_open_chapters(&card).unwrap();
+    let depth = app.stack.len();
+    assert!(app.layout.desk);
+    // Where the Kobo's "< Back" was: nothing happens.
+    let g = app.desk_geom().unwrap();
+    if let desk::Routed::Pass(UiEvent::Tap { x, y }) = app.desk_event(UiEvent::Tap {
+        x: g.content.x + 30,
+        y: g.content.bottom() - 10,
+    }) {
+        app.handle_tap(x, y).unwrap();
+    }
+    assert_eq!(app.stack.len(), depth, "the toolbar is Back here");
+    assert!(app.layout.tap_target(30, app.layout.nav_top() + 5, false) == TapTarget::None);
+    // The Kobo itself keeps its bar.
+    assert!(!UiLayout::new(1072, 1448).desk);
+}

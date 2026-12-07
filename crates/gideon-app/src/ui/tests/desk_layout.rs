@@ -223,7 +223,6 @@ fn sidebar_clicks_and_cmd_digits_go_to_destinations() {
     for (c, dest) in [
         ('2', Dest::Manga),
         ('4', Dest::Discover),
-        (',', Dest::Settings),
         ('1', Dest::Today),
         ('3', Dest::Books),
     ] {
@@ -231,6 +230,11 @@ fn sidebar_clicks_and_cmd_digits_go_to_destinations() {
         key(&mut app, k, m);
         assert_eq!(app.desk_dest(), Some(dest), "cmd+{c}");
     }
+    // ⌘, is Preferences, over where you are: not a destination.
+    let (k, m) = cmd(',');
+    key(&mut app, k, m);
+    assert_eq!(app.desk_dest(), Some(Dest::Books));
+    assert_eq!(app.desk_prefs_open(), Some(0));
 }
 
 #[test]

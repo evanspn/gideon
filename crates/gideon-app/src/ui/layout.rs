@@ -100,6 +100,10 @@ pub struct UiLayout {
     pub text_px: f32,
     /// Horizontal padding for text.
     pub pad: u32,
+    /// Laid out for the desktop window's content area, where the toolbar
+    /// (and ⌘[ / Esc) is Back: no bottom bar is drawn, and its place takes
+    /// no taps (see [`UiLayout::desk`]).
+    pub desk: bool,
 }
 
 impl UiLayout {
@@ -117,6 +121,30 @@ impl UiLayout {
             row_h,
             text_px,
             pad: (width / 64).max(4),
+            desk: false,
+        }
+    }
+
+    /// The layout for a Kobo screen drawn in the desktop window's content
+    /// area, `scale` pixels to the point: rows, text and padding at Mac
+    /// sizes (a 32-point row of 14-point text, not a finger-sized 88-pixel
+    /// one), a slim strip at the top for the screen's own controls (its
+    /// title is the toolbar's, and its "‹ 2/3 ›" pages), and no bottom bar
+    /// of the Kobo's (Back is the toolbar's).
+    pub fn desk(width: u32, height: u32, scale: f32) -> Self {
+        let px = |pt: f32| ((pt * scale).round() as u32).max(1);
+        Self {
+            width,
+            height,
+            title_h: px(30.0).min(height),
+            // Kept for the screens that draw a footer of their own (book
+            // search results, saved words: Prev · page · Next); the shared
+            // chrome draws nothing there.
+            nav_h: px(32.0),
+            row_h: px(32.0),
+            text_px: 14.0 * scale,
+            pad: px(20.0),
+            desk: true,
         }
     }
 
@@ -189,6 +217,10 @@ impl UiLayout {
         if y >= self.nav_top() {
             for (target, bx, bw) in self.nav_buttons(paged) {
                 if x >= bx && x < bx + bw {
+                    // The desktop draws no bottom bar: nothing there to hit.
+                    if self.desk {
+                        return TapTarget::None;
+                    }
                     return target;
                 }
             }

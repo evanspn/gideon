@@ -1,0 +1,57 @@
+# Preferences (Cmd-,) at 1440x900: a 760-point window over the dimmed main
+# window (x 340-1100, top at 40), a title bar, toolbar tabs with icons
+# (Reading, Library, Appearance, Sources, Account, Updates; the current one
+# has an accent bar under it), then tiles under accent-wash headers.
+dkey cmd+2
+wait-frame
+dkey cmd+,
+wait-frame
+expect-flush partial
+shot preferences.png
+# The window behind is dimmed (white to #999999); the title bar is white,
+# the close light red; the Reading tab's accent bar sits at its foot.
+expect-pixel 300 860 #999999 4
+expect-pixel 720 45 #ffffff 4
+expect-pixel 358 54 #ff5f57 16
+expect-pixel 517 117 #a85f38 8
+
+# A click on the Library tab moves the bar there.
+tap 592 90
+wait-frame
+expect-pixel 592 117 #a85f38 8
+expect-pixel 517 117 #ffffff 8
+shot preferences-library.png
+
+# Right arrow steps through the tabs: Appearance, Sources, Account, Updates.
+dkey right
+wait-frame
+shot preferences-appearance.png
+dkey right
+wait-frame
+dkey right
+wait-frame
+dkey right
+wait-frame
+shot preferences-updates.png
+
+# Esc closes it; the window comes back undimmed, fully repainted.
+dkey esc
+wait-frame
+expect-flush full
+expect-pixel 300 860 #ffffff 4
+
+# The sidebar's Settings row opens it too; the red light closes it.
+tap 60 838
+wait-frame
+expect-pixel 300 860 #999999 4
+tap 358 54
+wait-frame
+expect-pixel 300 860 #ffffff 4
+
+# And a click outside closes it.
+dkey cmd+,
+wait-frame
+tap 200 600
+wait-frame
+expect-pixel 300 860 #ffffff 4
+quit

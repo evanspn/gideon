@@ -895,6 +895,7 @@ fn run_window(
         library: window_library,
         dropped: Vec::new(),
         _proxy: proxy,
+        menu: None,
     };
     event_loop.run_app(&mut window_app)?;
     let app = window_app.finish();
@@ -1178,6 +1179,8 @@ enum UserEvent {
     AppExited,
     /// The `--script` finished: close the window.
     ScriptDone,
+    /// A menu bar item was chosen (its id).
+    Menu(String),
 }
 
 /// The newest frame not yet presented. Frames replace each other (only the
@@ -1239,6 +1242,8 @@ struct WindowApp {
     /// several files is one import.
     dropped: Vec<PathBuf>,
     _proxy: EventLoopProxy<UserEvent>,
+    /// The desktop layout's menu bar, kept alive while it shows.
+    menu: Option<muda::Menu>,
 }
 
 /// What the window should paint right now.
@@ -1466,6 +1471,23 @@ impl WindowApp {
             Some(window_to_frame_clamped(self.cursor, window, frame))
         } else {
             window_to_frame(self.cursor, window, frame)
+        }
+    }
+
+    /// The menu bar (desktop layout): its items arrive as
+    /// [`UserEvent::Menu`] on the event loop.
+    fn install_menu(&mut self) {
+        let proxy = Mutex::new(self._proxy.clone());
+        muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(
+            move |event: muda::MenuEvent| {
+                if let Ok(proxy) = proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::Menu(event.id.0));
+                }
+            },
+        )));
+        match crate::desktop_menu::install() {
+            Ok(menu) => self.menu = Some(menu),
+            Err(e) => eprintln!("gideon: couldn't build the menu bar: {e}"),
         }
     }
 
@@ -1725,6 +1747,9 @@ impl ApplicationHandler<UserEvent> for WindowApp {
             self.send(PointerEvent::Appearance { dark });
         }
         self.window = Some(window.clone());
+        if self.desktop && self.menu.is_none() {
+            self.install_menu();
+        }
         if self.panel.is_none() {
             // The app's first size: the window's, at once.
             let PhysicalSize { width, height } = window.inner_size();
@@ -1756,6 +1781,13 @@ impl ApplicationHandler<UserEvent> for WindowApp {
             }
             UserEvent::AppExited => self.exit(event_loop),
             UserEvent::ScriptDone => self.close(event_loop),
+            UserEvent::Menu(id) => match crate::desktop_menu::action(&id) {
+                Some(crate::desktop_menu::MenuAction::Close) => self.close(event_loop),
+                Some(crate::desktop_menu::MenuAction::Key(key, mods)) => {
+                    self.send(PointerEvent::DeskKey { key, mods });
+                }
+                None => {}
+            },
         }
     }
 

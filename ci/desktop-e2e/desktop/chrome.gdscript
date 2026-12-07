@@ -1,0 +1,30 @@
+# The Kobo screens inside the desktop window at 1440x900 carry none of the
+# Kobo's chrome: no title bar (version, profile, battery), no power button,
+# no bottom bar with "< Back". The toolbar has the title and Back. The menu
+# bar's "Check for Updates..." (sent as cmd+alt+shift+ctrl+u) checks the
+# local feed (run.sh: a v99.0.0 .dmg) and asks with two buttons.
+dkey cmd+4
+wait-frame
+shot discover.png
+# Where the Kobo drew "gideon v1.0.0 - default - 100%" and the power symbol:
+# white. Where its bottom bar was: white.
+expect-pixel 300 67 #ffffff
+expect-pixel 1396 72 #ffffff
+expect-pixel 260 871 #ffffff
+
+dkey cmd+alt+shift+ctrl+u
+wait-frame 10000
+expect-changed
+shot update-prompt.png
+# Download is a black button; nothing below it is a target.
+expect-pixel 240 163 #000000 8
+tap 800 600
+wait 400
+expect-pixel 240 163 #000000 8
+# Not now goes back to Discover.
+tap 416 163
+wait-frame
+expect-changed
+expect-pixel 240 163 #ffffff 8
+expect-pixel 2 218 #a85f38 8
+quit

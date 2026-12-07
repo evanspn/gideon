@@ -23,6 +23,8 @@ mod mal;
 mod desktop;
 // `browse --script`: drive the desktop build from a script (e2e checks).
 #[cfg(all(feature = "desktop", target_os = "macos"))]
+mod desktop_menu;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 mod desktop_script;
 #[cfg(any(test, feature = "desktop"))]
 mod import;

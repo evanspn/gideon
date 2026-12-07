@@ -16,7 +16,7 @@ kobo = ["gideon-device/kobo"]
 # Run `gideon browse` in a desktop window (macOS) for fast UI iteration:
 # mouse = touch, arrow/page keys = BT page-turn remote. Never enabled for
 # the Kobo build; the window crates are macOS-only dependencies below.
-desktop = ["dep:winit", "dep:softbuffer", "dep:libc"]
+desktop = ["dep:winit", "dep:softbuffer", "dep:libc", "dep:muda"]
 
 [dependencies]
 anyhow.workspace = true
@@ -42,6 +42,10 @@ serde_json.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4", optional = true, default-features = false }
+# The native menu bar. Its macOS side is objc2 bindings (already in the
+# tree through winit), a channel and the key-equivalent types: no GTK
+# without default features.
+muda = { version = "0.22", optional = true, default-features = false }
 # dup2: the .app bundle sends stdout/stderr to ~/Library/Logs/gideon.
 libc = { version = "0.2", optional = true }
 
