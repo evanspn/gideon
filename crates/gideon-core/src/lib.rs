@@ -40,3 +40,5 @@ pub use upload::{sanitize_filename, BookMeta, UploadKind, MAX_UPLOAD_BYTES};
 pub use words::{SavedWord, SavedWords};
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+// CI filter probe (throwaway PR, not for merge)
