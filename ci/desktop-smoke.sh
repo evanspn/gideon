@@ -2,6 +2,7 @@
 # Smoke-test a gideon desktop disk image the way a user installs it.
 #
 #   ci/desktop-smoke.sh path/to/gideon.dmg [out-dir] [--expect-version X.Y.Z]
+#                       [--expect-notarized]
 #
 # 1. hdiutil verify, then mount read-only at a private mountpoint;
 # 2. the volume holds gideon.app and an Applications -> /Applications link;
@@ -16,6 +17,12 @@
 #    <home>/Documents/gideon/Manga was created, then quit it (AppleScript
 #    quit, SIGTERM fallback) and confirm it exited.
 #
+# --expect-notarized (release builds with a Developer ID): also require
+# that `stapler validate` and `spctl -t open --context
+# context:primary-signature` accept the .dmg, and that the copied app has
+# the hardened runtime and `spctl -t exec` reports it as
+# "source=Notarized Developer ID".
+#
 # Used by CI's macOS job and the release workflow. Exits non-zero on the
 # first failure; the mount, the launched app and the scratch files are
 # cleaned up either way, and screenshots and logs stay in out-dir
@@ -23,11 +30,12 @@
 set -u
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 
-dmg="" out="" expect_version=""
+dmg="" out="" expect_version="" expect_notarized=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --expect-version) expect_version="${2:?--expect-version needs a value}"; shift 2 ;;
-        -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --expect-notarized) expect_notarized=1; shift ;;
+        -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "desktop-smoke: unknown option $1" >&2; exit 2 ;;
         *)
             if [ -z "$dmg" ]; then dmg="$1"
@@ -37,7 +45,7 @@ while [ $# -gt 0 ]; do
             shift ;;
     esac
 done
-[ -n "$dmg" ] || { echo "usage: ci/desktop-smoke.sh path/to/gideon.dmg [out-dir] [--expect-version X.Y.Z]" >&2; exit 2; }
+[ -n "$dmg" ] || { echo "usage: ci/desktop-smoke.sh path/to/gideon.dmg [out-dir] [--expect-version X.Y.Z] [--expect-notarized]" >&2; exit 2; }
 [ -f "$dmg" ] || { echo "desktop-smoke: no such file: $dmg" >&2; exit 2; }
 dmg="$(cd "$(dirname "$dmg")" && pwd)/$(basename "$dmg")"
 out="${out:-${TMPDIR:-/tmp}/gideon-desktop-smoke}"
@@ -90,6 +98,17 @@ hdiutil verify "$dmg" >"$out/hdiutil-verify.log" 2>&1 || {
     die "hdiutil verify failed"
 }
 
+if [ -n "$expect_notarized" ]; then
+    step "notarization of the .dmg (stapler, spctl)"
+    xcrun stapler validate "$dmg" 2>&1 | tee "$out/stapler-validate.log"
+    xcrun stapler validate "$dmg" >/dev/null 2>&1 || die "stapler validate: no valid ticket stapled to the .dmg"
+    spctl -a -vv -t open --context context:primary-signature "$dmg" >"$out/spctl-dmg.log" 2>&1 || {
+        cat "$out/spctl-dmg.log" >&2
+        die "spctl rejects the .dmg"
+    }
+    cat "$out/spctl-dmg.log"
+fi
+
 step "mount read-only"
 mkdir -p "$mnt"
 hdiutil attach -nobrowse -readonly -noautoopen -noverify -mountpoint "$mnt" "$dmg" \
@@ -131,6 +150,20 @@ if [ -n "$expect_version" ]; then
         die "Info.plist version is $plist_version, expected $expect_version"
     [ "$bin_version" = "gideon $expect_version" ] ||
         die "binary reports '$bin_version', expected 'gideon $expect_version'"
+fi
+
+if [ -n "$expect_notarized" ]; then
+    step "notarization of the app (hardened runtime, spctl)"
+    codesign -dv "$app" >"$out/codesign-display.log" 2>&1
+    cat "$out/codesign-display.log"
+    grep -q 'flags=0x[0-9a-f]*([^)]*runtime' "$out/codesign-display.log" || die "the app is not signed with the hardened runtime"
+    spctl -a -vv -t exec "$app" >"$out/spctl-app.log" 2>&1 || {
+        cat "$out/spctl-app.log" >&2
+        die "spctl rejects gideon.app"
+    }
+    cat "$out/spctl-app.log"
+    grep -q 'source=Notarized Developer ID' "$out/spctl-app.log" ||
+        die "spctl does not report gideon.app as 'source=Notarized Developer ID'"
 fi
 
 step "headless first frame (bundled binary)"
