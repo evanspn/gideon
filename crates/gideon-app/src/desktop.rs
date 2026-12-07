@@ -543,7 +543,14 @@ fn run_app(
     let data_dir = data_dir();
     let display = DesktopDisplay::new(width, height, sink);
     run_until_closed(display, input, |display, input| {
-        let app = build_app(display, input, library, start, &data_dir);
+        let app = build_app(
+            display,
+            input,
+            library,
+            start,
+            &data_dir,
+            layout.launch_update_check,
+        );
         match layout.layout {
             Layout::Kobo => app,
             Layout::Desktop => {
@@ -561,6 +568,9 @@ fn run_app(
 struct AppLayout {
     layout: Layout,
     scale: SharedScale,
+    /// Check for a newer .dmg once at launch (the window only: scripted and
+    /// headless runs stay offline and deterministic).
+    launch_update_check: bool,
 }
 
 impl AppLayout {
@@ -569,6 +579,7 @@ impl AppLayout {
         Self {
             layout,
             scale: SharedScale::default(),
+            launch_update_check: false,
         }
     }
 }
@@ -604,6 +615,7 @@ fn build_app(
     library: &Path,
     start: Option<ui::StartScreen>,
     data_dir: &Path,
+    launch_update_check: bool,
 ) -> ui::UiApp<DesktopDisplay, DesktopInput, ui::AidokuGateway> {
     let saved = gideon_core::Settings::load(data_dir).unwrap_or_default();
     let gateway = ui::AidokuGateway::new(data_dir.to_path_buf());
@@ -630,7 +642,9 @@ fn build_app(
         .with_charger(Box::new(|| false))
         // The updater installs the Kobo ARM release over the running
         // binary; on a Mac that leaves a binary that cannot exec.
-        .with_updates(false);
+        .with_updates(false)
+        // The desktop's own: download the newest release's .dmg instead.
+        .with_dmg_updates(launch_update_check && saved.auto_check_updates);
     if let Some(start) = start {
         app = app.with_start(start);
     }
@@ -759,7 +773,10 @@ fn run_window(
     args: DesktopArgs,
     script: Option<ScriptJob>,
 ) -> Result<()> {
-    let app_layout = AppLayout::fixed(layout);
+    let app_layout = AppLayout {
+        launch_update_check: true,
+        ..AppLayout::fixed(layout)
+    };
     let scale = app_layout.scale.clone();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     {
@@ -1841,8 +1858,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_sender, input) = input_channel();
         let display = DesktopDisplay::new(600, 800, Box::new(|_| {}));
-        let app = build_app(display, input, dir.path(), None, dir.path());
+        let app = build_app(display, input, dir.path(), None, dir.path(), false);
         assert!(!app.updates_enabled());
+        assert!(app.dmg_updates_enabled(), "the .dmg updater replaces it");
     }
 
     #[test]

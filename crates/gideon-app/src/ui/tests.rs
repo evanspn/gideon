@@ -67,6 +67,12 @@ struct FakeGateway {
     installs: std::cell::Cell<usize>,
     /// How many update checks reached the gateway.
     update_checks: std::cell::Cell<usize>,
+    /// The desktop check's answer: a newer .dmg release, if any.
+    dmg_latest: Option<&'static str>,
+    /// The desktop check fails as if GitHub were unreachable.
+    dmg_offline: bool,
+    /// How many .dmg downloads were requested.
+    dmg_downloads: std::cell::Cell<usize>,
     /// How many cover downloads were requested.
     covers: std::cell::Cell<usize>,
     /// Source ids passed to `uninstall_source`, in order.
@@ -97,6 +103,9 @@ impl Default for FakeGateway {
             update_available: false,
             installs: std::cell::Cell::new(0),
             update_checks: std::cell::Cell::new(0),
+            dmg_latest: None,
+            dmg_offline: false,
+            dmg_downloads: std::cell::Cell::new(0),
             covers: std::cell::Cell::new(0),
             uninstalled: RefCell::new(Vec::new()),
             catalogs: Vec::new(),
@@ -186,6 +195,28 @@ impl SourceGateway for FakeGateway {
     fn install_update(&self) -> Result<String> {
         self.installs.set(self.installs.get() + 1);
         Ok("Updated to 9.9.9.".to_string())
+    }
+
+    fn check_dmg_update(&self) -> Result<super::gateway::DmgCheck> {
+        if self.dmg_offline {
+            return Err(anyhow!("network unreachable"));
+        }
+        Ok(super::gateway::DmgCheck {
+            current: "1.0.0".into(),
+            latest: self.dmg_latest.map(str::to_owned),
+        })
+    }
+
+    fn download_dmg_update(&self) -> Result<(String, PathBuf)> {
+        self.dmg_downloads.set(self.dmg_downloads.get() + 1);
+        let v = self
+            .dmg_latest
+            .ok_or_else(|| anyhow!("nothing to download"))?;
+        let name = format!("gideon-desktop-macos-arm64-v{v}.dmg");
+        Ok((
+            v.to_string(),
+            PathBuf::from("/home/me/Downloads").join(name),
+        ))
     }
 
     fn book_catalogs(&self) -> Vec<gideon_core::BookCatalog> {
@@ -5969,6 +6000,109 @@ fn the_kobo_build_still_offers_and_installs_updates() {
     let mut app = app_with_prompt(dir.path(), true);
     assert_eq!(app.run().unwrap(), Exit::Restart);
     assert_eq!(app.gateway().installs.get(), 1);
+}
+
+/// The desktop build: Kobo installer off, .dmg updater on.
+fn desktop_update_app(
+    library: &Path,
+    gateway: FakeGateway,
+    events: Vec<UiEvent>,
+) -> UiApp<MemoryDisplay, FakeInput, FakeGateway> {
+    app(library, gateway, events)
+        .with_updates(false)
+        .with_dmg_updates(false)
+}
+
+#[test]
+fn desktop_check_offers_a_newer_dmg_and_downloads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = FakeGateway {
+        dmg_latest: Some("9.9.9"),
+        ..FakeGateway::default()
+    };
+    let mut app = desktop_update_app(dir.path(), gateway, vec![nav_discover(), tap_card(4)]);
+    assert!(
+        app.discover_cards()
+            .contains(&("Check for updates", "download the newest gideon")),
+        "not the Kobo-only note: {:?}",
+        app.discover_cards()
+    );
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    let Screen::UpdatePrompt { body } = app.screen() else {
+        panic!("expected the update prompt, got {:?}", app.screen());
+    };
+    assert!(body.contains("gideon v9.9.9 is available"), "{body}");
+    assert!(
+        body.contains("Download") && body.contains("Not now"),
+        "{body}"
+    );
+    assert_eq!(app.gateway().update_checks.get(), 0, "not the Kobo check");
+
+    // Clicking the prompt downloads the .dmg; the Kobo installer never runs.
+    let gateway = FakeGateway {
+        dmg_latest: Some("9.9.9"),
+        ..FakeGateway::default()
+    };
+    let mut app = desktop_update_app(dir.path(), gateway, vec![tap_row(0)]);
+    app.stack.push(Screen::UpdatePrompt {
+        body: "gideon v9.9.9 is available.".into(),
+    });
+    assert_eq!(app.run().unwrap(), Exit::Close, "no restart");
+    let Screen::Message { body, .. } = app.screen() else {
+        panic!("expected the download message, got {:?}", app.screen());
+    };
+    assert!(
+        body.contains("gideon-desktop-macos-arm64-v9.9.9.dmg"),
+        "{body}"
+    );
+    assert!(
+        body.contains("Drag gideon to Applications, then reopen it."),
+        "{body}"
+    );
+    assert_eq!(app.gateway().dmg_downloads.get(), 1);
+    assert_eq!(app.gateway().installs.get(), 0, "never the Kobo installer");
+}
+
+#[test]
+fn the_launch_check_notes_a_new_release_on_the_updates_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = desktop_update_app(dir.path(), FakeGateway::default(), vec![]);
+    *app.update_notice.lock().unwrap() = Some("v9.9.9 available");
+    assert!(app
+        .discover_cards()
+        .contains(&("Check for updates", "v9.9.9 available")));
+}
+
+#[test]
+fn desktop_check_says_up_to_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = desktop_update_app(
+        dir.path(),
+        FakeGateway::default(),
+        vec![nav_discover(), tap_card(4)],
+    );
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    let Screen::Message { title, body } = app.screen() else {
+        panic!("expected a message, got {:?}", app.screen());
+    };
+    assert_eq!(title, "Updates");
+    assert_eq!(body, "You're up to date (v1.0.0).");
+    assert_eq!(app.gateway().dmg_downloads.get(), 0);
+}
+
+#[test]
+fn desktop_check_reports_an_unreachable_github_briefly() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = FakeGateway {
+        dmg_offline: true,
+        ..FakeGateway::default()
+    };
+    let mut app = desktop_update_app(dir.path(), gateway, vec![nav_discover(), tap_card(4)]);
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    let Screen::Message { body, .. } = app.screen() else {
+        panic!("expected a message, got {:?}", app.screen());
+    };
+    assert!(body.starts_with("Couldn't reach GitHub"), "{body}");
 }
 
 // --- popular manga (MyAnimeList tab) ---
