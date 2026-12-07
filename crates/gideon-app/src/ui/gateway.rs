@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
 
 use gideon_aidoku::source::Source;
+use gideon_sources::update::UpdateAsset;
 use gideon_sources::{catalog, opds};
 use gideon_sources::{Fetcher, UreqFetcher};
 use url::Url;
@@ -216,6 +217,26 @@ pub trait SourceGateway {
 
     /// Download and install the available update; returns a status line.
     fn install_update(&self) -> Result<String>;
+
+    /// Desktop: is a newer release's macOS disk image published?
+    fn check_dmg_update(&self) -> Result<DmgCheck> {
+        anyhow::bail!("desktop updates are not supported by this gateway")
+    }
+
+    /// Desktop: download the newest release's disk image into ~/Downloads
+    /// and open it. Returns the version and the saved file.
+    fn download_dmg_update(&self) -> Result<(String, PathBuf)> {
+        anyhow::bail!("desktop updates are not supported by this gateway")
+    }
+}
+
+/// Result of a desktop (.dmg) update check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DmgCheck {
+    /// The running version.
+    pub current: String,
+    /// A newer release with a disk image, if any.
+    pub latest: Option<String>,
 }
 
 /// Result of an update check.
@@ -551,6 +572,28 @@ impl SourceGateway for AidokuGateway {
         ))
     }
 
+    fn check_dmg_update(&self) -> Result<DmgCheck> {
+        let current = desktop_version();
+        let latest = latest_release_for(UpdateAsset::MacDmg, &current)?.map(|r| r.version);
+        Ok(DmgCheck { current, latest })
+    }
+
+    fn download_dmg_update(&self) -> Result<(String, PathBuf)> {
+        use gideon_sources::update;
+        let Some(release) = latest_release_for(UpdateAsset::MacDmg, &desktop_version())? else {
+            anyhow::bail!("no newer release to download");
+        };
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let dir = update::downloads_dir(Path::new(&home));
+        let path = update::download_dmg(&UreqFetcher::new(), &release, &dir)?;
+        // Finder mounts it and shows the drag-to-Applications window. The
+        // app wrote the file itself, so it carries no quarantine flag.
+        if let Err(e) = std::process::Command::new("open").arg(&path).spawn() {
+            eprintln!("gideon: couldn't open {}: {e}", path.display());
+        }
+        Ok((release.version, path))
+    }
+
     fn metadata_fetcher(&self) -> Option<Box<dyn Fetcher + Send>> {
         Some(Box::new(manga::metadata_fetcher()))
     }
@@ -565,19 +608,39 @@ impl SourceGateway for AidokuGateway {
 
 /// The newest published release, via the VERSION asset with API fallback.
 fn latest_release() -> Result<Option<gideon_sources::update::ReleaseInfo>> {
+    latest_release_for(UpdateAsset::KoboZip, env!("CARGO_PKG_VERSION"))
+}
+
+/// The version the desktop updater compares against: this build's, unless
+/// `GIDEON_UPDATE_CURRENT_VERSION` pretends otherwise (manual testing).
+fn desktop_version() -> String {
+    std::env::var("GIDEON_UPDATE_CURRENT_VERSION")
+        .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// The newest published release shipping `asset` and newer than `current`.
+/// `GIDEON_UPDATE_FEED` names a local GitHub releases-list JSON to read
+/// instead of the network (offline tests).
+fn latest_release_for(
+    asset: UpdateAsset,
+    current: &str,
+) -> Result<Option<gideon_sources::update::ReleaseInfo>> {
     use gideon_sources::update;
+    if let Some(feed) = std::env::var_os("GIDEON_UPDATE_FEED") {
+        let body = std::fs::read(&feed)?;
+        return Ok(update::parse_release_list_for(&body, current, asset)?);
+    }
     let repo = std::env::var("GIDEON_UPDATE_REPO")
         .unwrap_or_else(|_| update::DEFAULT_UPDATE_REPO.to_string());
-    let current = env!("CARGO_PKG_VERSION");
     let fetcher = UreqFetcher::new();
     let base = update::release_base();
     // Primary: enumerate the release list and take the highest version, so a
     // stale/cached GitHub "latest" pointer can't hide a newer release. Fall
     // back to the latest-release VERSION asset (no API, no rate limits), then
     // the latest-release API.
-    let release = update::check_update_via_list(&fetcher, &repo, current)
-        .or_else(|_| update::check_update_via_assets(&fetcher, &base, &repo, current))
-        .or_else(|_| update::check_update(&fetcher, &repo, current))?;
+    let release = update::check_update_via_list_for(&fetcher, &repo, current, asset)
+        .or_else(|_| update::check_update_via_assets_for(&fetcher, &base, &repo, current, asset))
+        .or_else(|_| update::check_update_for(&fetcher, &repo, current, asset))?;
     Ok(release)
 }
 

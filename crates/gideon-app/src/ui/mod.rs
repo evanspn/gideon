@@ -1606,6 +1606,13 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// build can: the updater swaps the running binary for the Kobo (ARM)
     /// release, so anywhere else it would leave a binary that cannot run.
     updates: bool,
+    /// The desktop app's updater (`with_dmg_updates`): checks for a newer
+    /// release's .dmg and downloads it to ~/Downloads, never touching the
+    /// running app. Independent of `updates`, which stays off on desktop.
+    dmg_updates: bool,
+    /// What the launch-time background check found ("vX.Y.Z available"),
+    /// shown on the "Check for updates" card.
+    update_notice: Arc<Mutex<Option<&'static str>>>,
     /// The desktop layout's state (`with_desktop_layout`): a sidebar, a
     /// toolbar and a library-manager Library around the content. `None` —
     /// always, on a Kobo — is the Kobo layout, untouched.
@@ -1695,6 +1702,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             lookahead: None,
             recent_searches: Vec::new(),
             updates: true,
+            dmg_updates: false,
+            update_notice: Arc::new(Mutex::new(None)),
             desk: None,
         }
     }
@@ -1704,6 +1713,29 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
     pub fn with_updates(mut self, enabled: bool) -> Self {
         self.updates = enabled;
+        self
+    }
+
+    /// Turn on the desktop .dmg updater. With `auto_check`, look for a newer
+    /// release once, in the background, and note it on the updates card.
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
+    pub fn with_dmg_updates(mut self, auto_check: bool) -> Self {
+        self.dmg_updates = true;
+        if auto_check {
+            if let Some(gateway) = self.gateway.background_clone() {
+                let notice = Arc::clone(&self.update_notice);
+                std::thread::spawn(move || {
+                    if let Ok(gateway::DmgCheck {
+                        latest: Some(v), ..
+                    }) = gateway.check_dmg_update()
+                    {
+                        // Leaked once per launch: the card's detail is static.
+                        let text: &'static str = Box::leak(format!("v{v} available").into());
+                        *notice.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+                    }
+                });
+            }
+        }
         self
     }
 
@@ -1922,6 +1954,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     #[cfg(all(test, feature = "desktop", target_os = "macos"))]
     pub(crate) fn updates_enabled(&self) -> bool {
         self.updates
+    }
+
+    /// Whether this app checks for and downloads new .dmg releases.
+    #[cfg(all(test, feature = "desktop", target_os = "macos"))]
+    pub(crate) fn dmg_updates_enabled(&self) -> bool {
+        self.dmg_updates
     }
 
     #[cfg(test)]
@@ -5939,6 +5977,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     fn check_updates(&mut self) -> Result<()> {
+        if self.dmg_updates {
+            return self.check_dmg_updates();
+        }
         if !self.updates {
             return self.updates_unavailable();
         }
@@ -5971,9 +6012,62 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
     }
 
+    /// The desktop check: a newer release's .dmg, or "up to date".
+    fn check_dmg_updates(&mut self) -> Result<()> {
+        self.ensure_online()?;
+        self.show_status(&["Checking for updates…"])?;
+        match self.gateway.check_dmg_update() {
+            Ok(gateway::DmgCheck {
+                latest: Some(v), ..
+            }) => self.push(Screen::UpdatePrompt {
+                body: format!("gideon v{v} is available.\nClick to Download, or Back for Not now."),
+            }),
+            Ok(check) => self.push(Screen::Message {
+                title: "Updates".to_string(),
+                body: format!("You're up to date (v{}).", check.current),
+            }),
+            Err(e) => {
+                eprintln!("gideon: update check failed: {e:#}");
+                self.push(Screen::Message {
+                    title: "Updates".to_string(),
+                    body: "Couldn't reach GitHub to check for updates. Try again later."
+                        .to_string(),
+                })
+            }
+        }
+    }
+
+    /// The desktop download: the .dmg goes to ~/Downloads and opens; the
+    /// user drags gideon into Applications. Nothing replaces this app.
+    fn download_dmg_update(&mut self) -> Result<Flow> {
+        self.show_status(&["Downloading update…"])?;
+        let body = match self.gateway.download_dmg_update() {
+            Ok((v, path)) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                format!(
+                    "Downloaded gideon v{v} to Downloads ({name}).\n\
+                     Drag gideon to Applications, then reopen it."
+                )
+            }
+            Err(e) => {
+                eprintln!("gideon: update download failed: {e:#}");
+                format!("The download failed: {e:#}")
+            }
+        };
+        self.pop()?; // leave the prompt
+        self.push(Screen::Message {
+            title: "Updates".to_string(),
+            body,
+        })?;
+        Ok(Flow::Continue)
+    }
+
     /// Install the update; on success the app restarts itself in place so
     /// the new version is live immediately (no manual close-and-reopen).
     fn install_update(&mut self) -> Result<Flow> {
+        if self.dmg_updates {
+            return self.download_dmg_update();
+        }
         if !self.updates {
             // Unreachable through the UI (the check never offers a prompt),
             // but never stage another platform's binary over this one.
@@ -8602,10 +8696,18 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             cards.push((HOME_RECONNECT_ROW, "scan and rejoin your network"));
         }
         cards.extend(HOME_ROWS.iter().copied().zip(HOME_DETAILS.iter().copied()));
-        if !self.updates {
+        let notice = *self.update_notice.lock().unwrap_or_else(|e| e.into_inner());
+        let detail = if self.dmg_updates {
+            notice
+        } else if !self.updates {
+            Some(UPDATES_UNAVAILABLE_DETAIL)
+        } else {
+            None
+        };
+        if let Some(detail) = detail {
             for card in &mut cards {
                 if card.0 == "Check for updates" {
-                    card.1 = UPDATES_UNAVAILABLE_DETAIL;
+                    card.1 = detail;
                 }
             }
         }

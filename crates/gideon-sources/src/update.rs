@@ -133,6 +133,52 @@ pub fn check_update_via_assets(
     }))
 }
 
+/// Which release asset an updater installs: the Kobo bundle, or the macOS
+/// desktop app's disk image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateAsset {
+    KoboZip,
+    MacDmg,
+}
+
+impl UpdateAsset {
+    fn matches(self, name: &str) -> bool {
+        match self {
+            UpdateAsset::KoboZip => name.starts_with("gideon-kobo-") && name.ends_with(".zip"),
+            UpdateAsset::MacDmg => {
+                name.starts_with("gideon-desktop-macos-arm64-") && name.ends_with(".dmg")
+            }
+        }
+    }
+
+    /// The asset's file name in the release for `version`.
+    pub fn file_name(self, version: &str) -> String {
+        match self {
+            UpdateAsset::KoboZip => format!("gideon-kobo-v{version}.zip"),
+            UpdateAsset::MacDmg => format!("gideon-desktop-macos-arm64-v{version}.dmg"),
+        }
+    }
+}
+
+/// Check for updates via the latest release's `VERSION` asset, pointing at
+/// `asset` on that release.
+pub fn check_update_via_assets_for(
+    fetcher: &dyn Fetcher,
+    base: &Url,
+    repo: &str,
+    current_version: &str,
+    asset: UpdateAsset,
+) -> Result<Option<ReleaseInfo>> {
+    let Some(mut info) = check_update_via_assets(fetcher, base, repo, current_version)? else {
+        return Ok(None);
+    };
+    info.asset_url = base.join(&format!(
+        "{repo}/releases/latest/download/{}",
+        asset.file_name(&info.version)
+    ))?;
+    Ok(Some(info))
+}
+
 /// bobo's auto-install rule: only updates within the same major version are
 /// installed automatically; major bumps need explicit consent.
 pub fn is_auto_installable(current: &str, candidate: &str) -> bool {
@@ -143,19 +189,16 @@ pub fn is_auto_installable(current: &str, candidate: &str) -> bool {
 }
 
 /// Turn one API release into a [`ReleaseInfo`], or `None` when it's a
-/// draft/prerelease, has no parseable version, or ships no Kobo bundle. The
+/// draft/prerelease, has no parseable version, or ships no `wanted` asset. The
 /// asset URL is the release's own version-pinned `browser_download_url`, never
 /// a `latest/download` link, so a download can't be served stale either.
-fn release_info_from(release: &ApiRelease) -> Option<ReleaseInfo> {
+fn release_info_from(release: &ApiRelease, wanted: UpdateAsset) -> Option<ReleaseInfo> {
     if release.draft || release.prerelease {
         return None;
     }
     let version = release.tag_name.trim_start_matches('v').to_string();
     parse_semver(&version)?;
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.starts_with("gideon-kobo-") && a.name.ends_with(".zip"))?;
+    let asset = release.assets.iter().find(|a| wanted.matches(&a.name))?;
     Some(ReleaseInfo {
         version,
         tag: release.tag_name.clone(),
@@ -168,24 +211,39 @@ fn release_info_from(release: &ApiRelease) -> Option<ReleaseInfo> {
 /// for the Kobo bundle asset. Returns `Ok(None)` for drafts/prereleases or
 /// releases without a bundle.
 pub fn parse_latest_release(body: &[u8]) -> Result<Option<ReleaseInfo>> {
+    parse_latest_release_for(body, UpdateAsset::KoboZip)
+}
+
+/// [`parse_latest_release`] for any [`UpdateAsset`].
+pub fn parse_latest_release_for(body: &[u8], asset: UpdateAsset) -> Result<Option<ReleaseInfo>> {
     let release: ApiRelease = serde_json::from_slice(body).map_err(|e| Error::ParseList {
         url: "releases/latest".into(),
         message: e.to_string(),
     })?;
-    Ok(release_info_from(&release))
+    Ok(release_info_from(&release, asset))
 }
 
 /// Parse a GitHub /releases list and return the **highest-version** release
 /// that ships a Kobo bundle and is newer than `current` — independent of which
 /// release GitHub flags as "latest". `Ok(None)` when nothing beats `current`.
 pub fn parse_release_list(body: &[u8], current: &str) -> Result<Option<ReleaseInfo>> {
+    parse_release_list_for(body, current, UpdateAsset::KoboZip)
+}
+
+/// [`parse_release_list`] for any [`UpdateAsset`]: the highest release that
+/// ships `asset` and is newer than `current`.
+pub fn parse_release_list_for(
+    body: &[u8],
+    current: &str,
+    asset: UpdateAsset,
+) -> Result<Option<ReleaseInfo>> {
     let releases: Vec<ApiRelease> = serde_json::from_slice(body).map_err(|e| Error::ParseList {
         url: "releases".into(),
         message: e.to_string(),
     })?;
     let best = releases
         .iter()
-        .filter_map(release_info_from)
+        .filter_map(|r| release_info_from(r, asset))
         .filter_map(|info| parse_semver(&info.version).map(|v| (v, info)))
         .max_by_key(|(v, _)| *v)
         .map(|(_, info)| info);
@@ -203,8 +261,18 @@ pub fn check_update_via_list(
     repo: &str,
     current_version: &str,
 ) -> Result<Option<ReleaseInfo>> {
+    check_update_via_list_for(fetcher, repo, current_version, UpdateAsset::KoboZip)
+}
+
+/// [`check_update_via_list`] for any [`UpdateAsset`].
+pub fn check_update_via_list_for(
+    fetcher: &dyn Fetcher,
+    repo: &str,
+    current_version: &str,
+    asset: UpdateAsset,
+) -> Result<Option<ReleaseInfo>> {
     let body = fetcher.get(&releases_list_url(repo)?)?;
-    parse_release_list(&body, current_version)
+    parse_release_list_for(&body, current_version, asset)
 }
 
 /// Semantic comparison: is `candidate` newer than `current`?
@@ -236,8 +304,18 @@ pub fn check_update(
     repo: &str,
     current_version: &str,
 ) -> Result<Option<ReleaseInfo>> {
+    check_update_for(fetcher, repo, current_version, UpdateAsset::KoboZip)
+}
+
+/// [`check_update`] for any [`UpdateAsset`].
+pub fn check_update_for(
+    fetcher: &dyn Fetcher,
+    repo: &str,
+    current_version: &str,
+    asset: UpdateAsset,
+) -> Result<Option<ReleaseInfo>> {
     let body = fetcher.get(&latest_release_url(repo)?)?;
-    let Some(release) = parse_latest_release(&body)? else {
+    let Some(release) = parse_latest_release_for(&body, asset)? else {
         return Ok(None);
     };
     if is_newer(current_version, &release.version) {
@@ -291,6 +369,39 @@ pub fn stage_update(
     make_executable(&tmp)?;
     std::fs::rename(&tmp, &staged)?;
     Ok(staged)
+}
+
+/// Where a desktop update's disk image is saved: `<home>/Downloads`.
+pub fn downloads_dir(home: &Path) -> PathBuf {
+    home.join("Downloads")
+}
+
+/// Download the release's macOS disk image into `downloads_dir` as
+/// `gideon-desktop-macos-arm64-vX.Y.Z.dmg`. The bytes land in a hidden
+/// `.part` file first and are renamed only once they look like a whole disk
+/// image (a UDIF image ends in a 512-byte `koly` trailer), so a cut-off
+/// download never sits there under the real name. Nothing is installed: the
+/// user drags the app into Applications from the opened image.
+pub fn download_dmg(
+    fetcher: &dyn Fetcher,
+    release: &ReleaseInfo,
+    downloads_dir: &Path,
+) -> Result<PathBuf> {
+    let bytes = fetcher.get(&release.asset_url)?;
+    let trailer = bytes.len().checked_sub(512).map(|at| &bytes[at..at + 4]);
+    if trailer != Some(b"koly".as_slice()) {
+        return Err(Error::Fetch {
+            url: release.asset_url.to_string(),
+            message: "downloaded file is not a complete disk image".into(),
+        });
+    }
+    std::fs::create_dir_all(downloads_dir)?;
+    let name = UpdateAsset::MacDmg.file_name(&release.version);
+    let part = downloads_dir.join(format!(".{name}.part"));
+    std::fs::write(&part, &bytes)?;
+    let path = downloads_dir.join(name);
+    std::fs::rename(&part, &path)?;
+    Ok(path)
 }
 
 /// If a staged update exists in `bin_dir`, swap it into place. The old
@@ -548,5 +659,133 @@ mod tests {
             notes: None,
         };
         assert!(stage_update(&fetcher, &release, dir.path()).is_err());
+    }
+
+    /// A release carrying both the Kobo bundle and the macOS disk image, or
+    /// only the bundle.
+    fn two_asset_release(tag: &str, with_dmg: bool, prerelease: bool) -> String {
+        let dmg = if with_dmg {
+            format!(
+                r#",{{"name": "gideon-desktop-macos-arm64-{tag}.dmg",
+                    "browser_download_url": "https://github.com/evanspn/gideon/releases/download/{tag}/gideon-desktop-macos-arm64-{tag}.dmg"}}"#
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"{{"tag_name": "{tag}", "body": "notes", "draft": false, "prerelease": {prerelease},
+                "assets": [{{"name": "gideon-kobo-{tag}.zip",
+                    "browser_download_url": "https://github.com/evanspn/gideon/releases/download/{tag}/gideon-kobo-{tag}.zip"}}{dmg}]}}"#
+        )
+    }
+
+    #[test]
+    fn picks_the_dmg_on_desktop_and_the_zip_on_kobo() {
+        let body = two_asset_release("v2.0.0", true, false);
+        let dmg = parse_latest_release_for(body.as_bytes(), UpdateAsset::MacDmg)
+            .unwrap()
+            .unwrap();
+        assert!(dmg
+            .asset_url
+            .as_str()
+            .ends_with("v2.0.0/gideon-desktop-macos-arm64-v2.0.0.dmg"));
+        let zip = parse_latest_release(body.as_bytes()).unwrap().unwrap();
+        assert!(zip
+            .asset_url
+            .as_str()
+            .ends_with("v2.0.0/gideon-kobo-v2.0.0.zip"));
+    }
+
+    #[test]
+    fn no_dmg_means_no_desktop_update() {
+        let body = two_asset_release("v2.0.0", false, false);
+        assert_eq!(
+            parse_latest_release_for(body.as_bytes(), UpdateAsset::MacDmg).unwrap(),
+            None
+        );
+        // The Kobo still sees it.
+        assert!(parse_latest_release(body.as_bytes()).unwrap().is_some());
+        // In a list, the desktop falls back to the newest release with a dmg.
+        let list = format!(
+            "[{},{}]",
+            two_asset_release("v2.1.0", false, false),
+            two_asset_release("v2.0.0", true, false)
+        );
+        let info = parse_release_list_for(list.as_bytes(), "1.0.0", UpdateAsset::MacDmg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.version, "2.0.0");
+    }
+
+    #[test]
+    fn desktop_versions_compare_and_skip_prereleases() {
+        let list = format!(
+            "[{},{}]",
+            two_asset_release("v3.0.0", true, true),
+            two_asset_release("v2.0.0", true, false)
+        );
+        let pick = |current| {
+            parse_release_list_for(list.as_bytes(), current, UpdateAsset::MacDmg)
+                .unwrap()
+                .map(|i| i.version)
+        };
+        assert_eq!(
+            pick("1.9.9"),
+            Some("2.0.0".into()),
+            "newer, prerelease ignored"
+        );
+        assert_eq!(pick("2.0.0"), None, "same");
+        assert_eq!(pick("2.0.1"), None, "older");
+    }
+
+    /// A tiny stand-in disk image: payload plus a `koly` trailer.
+    fn fake_dmg() -> Vec<u8> {
+        let mut bytes = b"payload".to_vec();
+        let mut trailer = vec![0u8; 512];
+        trailer[..4].copy_from_slice(b"koly");
+        bytes.extend(trailer);
+        bytes
+    }
+
+    #[test]
+    fn dmg_downloads_into_downloads_with_the_release_name() {
+        let home = tempfile::tempdir().unwrap();
+        let url = "https://github.com/evanspn/gideon/releases/download/v9.9.9/gideon-desktop-macos-arm64-v9.9.9.dmg";
+        let fetcher = FakeFetcher::new().with(url, fake_dmg());
+        let release = ReleaseInfo {
+            version: "9.9.9".into(),
+            tag: "v9.9.9".into(),
+            asset_url: Url::parse(url).unwrap(),
+            notes: None,
+        };
+        let path = download_dmg(&fetcher, &release, &downloads_dir(home.path())).unwrap();
+        assert_eq!(
+            path,
+            home.path()
+                .join("Downloads")
+                .join("gideon-desktop-macos-arm64-v9.9.9.dmg")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), fake_dmg());
+        let leftovers: Vec<_> = std::fs::read_dir(home.path().join("Downloads"))
+            .unwrap()
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no .part file left behind");
+    }
+
+    #[test]
+    fn a_truncated_dmg_is_never_saved() {
+        let home = tempfile::tempdir().unwrap();
+        let url = "https://github.com/evanspn/gideon/releases/download/v9.9.9/gideon-desktop-macos-arm64-v9.9.9.dmg";
+        let mut cut = fake_dmg();
+        cut.truncate(300);
+        let fetcher = FakeFetcher::new().with(url, cut);
+        let release = ReleaseInfo {
+            version: "9.9.9".into(),
+            tag: "v9.9.9".into(),
+            asset_url: Url::parse(url).unwrap(),
+            notes: None,
+        };
+        assert!(download_dmg(&fetcher, &release, &downloads_dir(home.path())).is_err());
+        assert!(!home.path().join("Downloads").exists());
     }
 }
