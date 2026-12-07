@@ -33,7 +33,7 @@ jobs:
     name: QEMU armv7 integration tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: armv7-unknown-linux-musleabihf
@@ -74,7 +74,7 @@ jobs:
           test -x /tmp/fake-kobo/.adds/gideon/bin/gideon
           cmp /tmp/bundle/gideon /tmp/fake-kobo/.adds/gideon/bin/gideon
       - name: Upload Kobo install bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gideon-kobo-bundle
           path: /tmp/bundle/
@@ -84,7 +84,7 @@ jobs:
     name: Live GitHub source integration tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run online integration tests (3 attempts)
