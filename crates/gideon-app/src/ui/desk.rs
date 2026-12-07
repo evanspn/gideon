@@ -35,6 +35,7 @@ use chrome::SENDS_MENU;
 pub(super) mod appearance;
 mod book;
 mod chrome;
+pub(super) mod covers;
 pub(super) mod dialog;
 pub(super) mod extras;
 pub(super) mod field;
@@ -485,6 +486,9 @@ pub(super) enum MenuAction {
     Highlight(usize),
     /// Open the book's file in the Mac's default app for it (a PDF).
     OpenFile,
+    /// Row `i` of the Kobo menu screen the menu stands in for (a chapter's
+    /// ⋮ menu, its "download from here" picker): `activate` on it.
+    ScreenRow(usize),
 }
 
 /// An open context menu: the Kobo long-press sheet's actions at the
@@ -506,6 +510,8 @@ pub(super) struct Menu {
 pub(super) enum Hot {
     /// A typed screen's sheet: its Cancel button.
     DialogCancel,
+    /// A catalogue search's sheet: recent search `i`.
+    DialogRecent(usize),
     Dest(Dest),
     Source(usize),
     Profile,
@@ -586,6 +592,14 @@ pub(super) struct DeskState {
     /// The Kobo sheet a menu stands in for (`sheets`), restored for the
     /// row the menu runs.
     pub menu_sheet: Option<Sheet>,
+    /// The Kobo menu screen a menu stands in for (`sheets`), pushed back
+    /// for the row the menu runs.
+    pub menu_screen: Option<Screen>,
+    /// A menu screen's row is running: what it pushes stays a screen until
+    /// it is done.
+    pub running_screen_menu: bool,
+    /// Covers being fetched for the source lists (`covers`).
+    pub covers: covers::CoverFetch,
     /// How far Discover is scrolled, in pixels.
     pub discover_scroll: u32,
     /// Manga series and books, for the sidebar counts.
@@ -657,6 +671,9 @@ impl DeskState {
             list_scroll: Vec::new(),
             last_press: None,
             menu_sheet: None,
+            menu_screen: None,
+            running_screen_menu: false,
+            covers: covers::CoverFetch::default(),
             discover_scroll: 0,
             counts: (0, 0),
             pending_key: None,
@@ -1026,6 +1043,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     pub(super) fn render_desk(&mut self, mode: RefreshMode) -> Result<()> {
         self.desk_sync_layout();
         self.desk_sheet_to_menu();
+        // A menu screen becomes a menu over a window that has not moved.
+        let mode = if self.desk_screen_to_menu() {
+            RefreshMode::Partial
+        } else {
+            mode
+        };
         if let Some(desk) = self.desk.as_ref() {
             desk.sends
                 .set(crate::sync::cached_sends(&self.library_dir).len());
@@ -1053,7 +1076,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         // Under a typed screen's sheet, the window's chrome is that of the
         // screen it covers.
-        let dialog = self.desk_dialog_open().then(|| self.stack.pop()).flatten();
+        let dialog = self.desk_covered().then(|| self.stack.pop()).flatten();
         self.draw_desk_toolbar(&mut frame, &g);
         self.draw_desk_sidebar(&mut frame, &g);
         if let Some(top) = dialog {
@@ -1087,7 +1110,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     fn compose_desk_content(&mut self) -> Result<RgbPage> {
         // A typed screen is a sheet over the window that was showing: that
         // is what is composed under it.
-        if self.desk_dialog_open() {
+        if self.desk_covered() {
             let top = self.stack.pop().expect("a dialog is on top");
             let under = self.compose_desk_content();
             self.stack.push(top);
@@ -1129,6 +1152,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     title: "Error".to_string(),
                     body: format!("{e:#}"),
                 };
+                // The error is an alert over the screen under it.
+                if self.desk_dialog_open() {
+                    return self.compose_desk_content();
+                }
                 self.compose_final()?
             }
         };

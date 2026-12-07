@@ -792,12 +792,12 @@ fn a_pushed_kobo_screen_has_no_title_bar_its_title_is_the_toolbars() {
         key: DeskKey::Char('4'),
         mods: Mods::CMD,
     });
-    app.push(Screen::Message {
-        title: "Updates".to_string(),
-        body: "You're up to date.".to_string(),
+    // (A message is an alert sheet now: `desk_audit`.)
+    app.push(Screen::Books {
+        catalogs: Vec::new(),
     })
     .unwrap();
-    assert_eq!(app.desk_title(), "Updates");
+    assert_eq!(app.desk_title(), "Books");
     assert!(app.layout.desk);
     // The strip at the top of the content holds no title text: it is
     // white but for the hairline under it.
@@ -825,7 +825,7 @@ fn a_pushed_kobo_screen_has_no_title_bar_its_title_is_the_toolbars() {
     );
     // Desktop density: a 32-point row, not a finger-sized one.
     assert!(app.layout.row_h <= 40, "row_h {}", app.layout.row_h);
-    // A click in a message does not navigate; the toolbar is Back.
+    // A click on nothing does not navigate; the toolbar is Back.
     let depth = app.stack.len();
     if let desk::Routed::Pass(UiEvent::Tap { x, y }) = app.desk_event(UiEvent::Tap {
         x: g.content.x + 40,

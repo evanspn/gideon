@@ -100,6 +100,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         &mut self,
         action: &MenuAction,
     ) -> Option<Result<Flow>> {
+        if let MenuAction::ScreenRow(i) = *action {
+            return Some(self.desk_screen_menu_row(i));
+        }
         let (MenuAction::SheetRow(i) | MenuAction::Highlight(i)) = *action else {
             return None;
         };
@@ -128,8 +131,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     /// A menu closed without a choice: the sheet it stood for is dismissed,
-    /// with the selection it was about.
+    /// with the selection it was about (a menu screen it stood for is
+    /// already off the stack).
     pub(in crate::ui) fn desk_menu_dismissed(&mut self) {
+        if let Some(desk) = self.desk.as_mut() {
+            desk.menu_screen = None;
+        }
         let had = self
             .desk
             .as_mut()
@@ -337,5 +344,127 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // The same button on the sheet as the Kobo layout draws it.
         let b = self.desk_popover_buttons()[i];
         Some(self.tap_sheet(b.0 + b.2 / 2, b.1 + b.3 / 2))
+    }
+}
+
+/// The Kobo's menu *screens* (a chapter's ⋮ menu and its "download from
+/// here" picker): on a Kobo a full-screen list, here a context menu at the
+/// click, as a sheet's actions are. The screen is pushed by the Kobo code
+/// as ever; before the frame it comes off the stack into the menu, and a
+/// row puts it back and runs the screen's own row (`activate`).
+const SCREEN_MENU: &str = "\u{0}screen";
+
+/// Whether `screen` is a Kobo menu screen the desktop shows as a menu.
+pub(in crate::ui) fn is_menu_screen(screen: &Screen) -> bool {
+    matches!(
+        screen,
+        Screen::ChapterMenu { .. } | Screen::DownloadAheadMenu { .. }
+    )
+}
+
+impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
+    /// The screen on top is drawn as something over the one under it: a
+    /// sheet (`dialog`), or a menu screen whose row is running.
+    pub(in crate::ui) fn desk_covered(&self) -> bool {
+        self.desk_dialog_open()
+            || (self.desk.is_some()
+                && self.stack.len() > 1
+                && self.stack.last().is_some_and(is_menu_screen))
+    }
+
+    /// Before a desktop frame: a menu screen the Kobo code just pushed
+    /// becomes a menu at the last click. Nothing on a Kobo. Whether it
+    /// did.
+    pub(in crate::ui) fn desk_screen_to_menu(&mut self) -> bool {
+        let Some(desk) = self.desk.as_ref() else {
+            return false;
+        };
+        if desk.running_screen_menu
+            || self.stack.len() < 2
+            || !self.stack.last().is_some_and(is_menu_screen)
+        {
+            return false;
+        }
+        let Some(g) = self.desk_geom() else {
+            return false;
+        };
+        let Some(screen) = self.stack.pop() else {
+            return false;
+        };
+        let (title, rows) = match &screen {
+            Screen::ChapterMenu {
+                title,
+                key,
+                finished,
+                download,
+            } => {
+                let all = chapter_menu_rows(download, key, *finished);
+                // A row the Kobo greys out is left out; with nothing left,
+                // the one hint row says why.
+                let any = all.iter().any(|r| r.1);
+                let rows = all
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.1 || !any)
+                    .map(|(i, r)| (r.0, String::new(), MenuAction::ScreenRow(i)))
+                    .collect::<Vec<_>>();
+                (title.clone(), rows)
+            }
+            Screen::DownloadAheadMenu {
+                chapters, index, ..
+            } => {
+                let remaining = chapters.len().saturating_sub(*index);
+                let rows = download_ahead_rows(remaining)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (label, _))| (label, String::new(), MenuAction::ScreenRow(i)))
+                    .collect::<Vec<_>>();
+                ("Download from here".to_string(), rows)
+            }
+            _ => return false,
+        };
+        let (x, y) = self
+            .desk
+            .as_ref()
+            .and_then(|d| d.last_press)
+            .unwrap_or((g.content.x + g.content.w / 2, g.content.y + g.content.h / 3));
+        let rect = super::menu_rect(&g, x, y, &title, &rows);
+        if let Some(desk) = self.desk.as_mut() {
+            desk.menu = Some(Menu {
+                key: SCREEN_MENU.to_string(),
+                title,
+                rows,
+                rect,
+                hot: None,
+            });
+            desk.menu_screen = Some(screen);
+            desk.searching = false;
+        }
+        true
+    }
+
+    /// Row `i` of a menu standing in for a menu screen: the screen goes
+    /// back on top and its own row runs, drawn over the screen under it.
+    fn desk_screen_menu_row(&mut self, i: usize) -> Result<Flow> {
+        let Some(screen) = self.desk.as_mut().and_then(|d| d.menu_screen.take()) else {
+            return self
+                .render_current(RefreshMode::Partial)
+                .map(|_| Flow::Continue);
+        };
+        self.stack.push(screen);
+        if let Some(desk) = self.desk.as_mut() {
+            desk.running_screen_menu = true;
+        }
+        let flow = self.activate(i, 0, 0);
+        if let Some(desk) = self.desk.as_mut() {
+            desk.running_screen_menu = false;
+        }
+        let flow = flow?;
+        // What the row led to: another menu screen (the picker) opens as a
+        // menu at the row; a menu screen left over is closed.
+        if self.stack.last().is_some_and(is_menu_screen) {
+            self.render_current(RefreshMode::Partial)?;
+        }
+        Ok(flow)
     }
 }

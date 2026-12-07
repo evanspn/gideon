@@ -689,7 +689,8 @@ fn discover_and_a_sources_listings_scroll_as_desktop_lists() {
         key(&mut app, DeskKey::Char(c));
     }
     key(&mut app, DeskKey::Enter);
-    assert!(!app.desk_dialog_open());
+    // (Nothing found is a message, an alert sheet of its own.)
+    assert!(!app.desk_dialog_open() || matches!(app.stack.last(), Some(Screen::Message { .. })));
     assert!(!matches!(app.stack.last(), Some(Screen::Search { .. })));
     while matches!(app.stack.last(), Some(s) if !matches!(s, Screen::Listings { .. })) {
         app.stack.pop();
@@ -703,12 +704,13 @@ fn discover_and_a_sources_listings_scroll_as_desktop_lists() {
 fn a_scrolling_list_starts_at_the_top_of_the_window_with_no_blank_strip() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = shot_app(tmp.path());
+    // (A source's listing is drawn with covers now: `desk_audit`.)
     app.stack = vec![
         Screen::Home,
-        Screen::MangaList {
-            source: src("s0", "Source number 0"),
-            listing: "Popular".into(),
-            mangas: (0..40).map(manga).collect(),
+        Screen::Sources {
+            rows: (0..40)
+                .map(|i| SourceRow::Installed(src(&format!("s{i}"), &format!("Source {i}"))))
+                .collect(),
             page: 0,
         },
     ];

@@ -35,6 +35,10 @@ pub(in crate::ui) struct ListGeom {
     pub row_h: u32,
     /// Rows to a page.
     pub per: usize,
+    /// How tall a row is in the window: the page's `row_h`, or taller for
+    /// a list the desktop draws itself (`covers`), whose rows are mapped
+    /// onto the page's for its hit-testing.
+    pub vrow_h: u32,
 }
 
 impl ListGeom {
@@ -44,11 +48,11 @@ impl ListGeom {
         if gy < self.head {
             return Some((0, gy));
         }
-        let k = ((gy - self.head) / self.row_h) as usize;
+        let k = ((gy - self.head) / self.vrow_h) as usize;
         if k >= self.n {
             return None;
         }
-        let off = (gy - self.head) % self.row_h;
+        let off = (gy - self.head) % self.vrow_h * self.row_h / self.vrow_h;
         Some((
             k / self.per,
             self.top + (k % self.per) as u32 * self.row_h + off,
@@ -68,6 +72,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             top: l.title_h,
             row_h: l.row_h.max(1),
             per: l.rows_per_page().max(1),
+            vrow_h: l.row_h.max(1),
+        };
+        // The source lists draw their own rows, with covers (`covers`).
+        let covered = |n: usize| ListGeom {
+            vrow_h: self.desk_cover_row_h(),
+            ..plain(n)
         };
         Some(match self.stack.last()? {
             Screen::BookSeries { books, .. } => plain(books.len()),
@@ -77,10 +87,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             Screen::Sources { rows, .. } => plain(rows.len()),
             Screen::Listings { .. } => plain(3),
             // The trailing "Search more sources" row.
-            Screen::SearchResults { results, .. } => plain(results.len() + 1),
-            Screen::Popular { mangas, .. } => plain(mangas.len()),
+            Screen::SearchResults { results, .. } => covered(results.len() + 1),
+            Screen::Popular { mangas, .. } => covered(mangas.len()),
             Screen::BookList { feed, .. } => plain(book_rows(feed).len()),
-            Screen::MangaList { mangas, .. } => plain(mangas.len()),
+            Screen::MangaList { mangas, .. } => covered(mangas.len()),
             Screen::ChapterList { chapters, .. } => plain(chapters.len()),
             Screen::DownloadedChapters { entries, .. } => plain(entries.len()),
             // The empty and error states are a message and a button.
@@ -93,6 +103,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     top: l.content_top(),
                     row_h: book_search::result_row_h(l).max(1),
                     per: book_search::results_per_page(l),
+                    vrow_h: book_search::result_row_h(l).max(1),
                 }
             }
             Screen::Words {
@@ -115,6 +126,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     top: l.content_top(),
                     row_h: words::word_row_h(l).max(1),
                     per: words::words_per_page(l),
+                    vrow_h: words::word_row_h(l).max(1),
                 }
             }
             _ => return None,
@@ -132,7 +144,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let Some(lg) = self.desk_list_geom() else {
             return 0;
         };
-        (lg.head + lg.n as u32 * lg.row_h + lg.row_h / 2).saturating_sub(self.layout.height)
+        (lg.head + lg.n as u32 * lg.vrow_h + lg.vrow_h / 2).saturating_sub(self.layout.height)
     }
 
     /// How far the list on top is scrolled, in pixels.
@@ -193,6 +205,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let Some(lg) = self.desk_list_geom() else {
             return Ok(None);
         };
+        if self.desk_cover_list_on_top() {
+            return self.compose_desk_cover_list(lg).map(Some);
+        }
         let (width, height) = (self.layout.width, self.layout.height);
         let scroll = self.desk_list_scroll();
         let pages: Vec<usize> = {
@@ -293,8 +308,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     pub(in crate::ui) fn desk_list_key(&mut self, key: DeskKey) -> Option<Result<Flow>> {
         let lg = self.desk_list_geom()?;
         let l = &self.layout;
-        let row = lg.row_h as i32;
-        let page = (l.height.saturating_sub(lg.row_h) as i32).max(row);
+        let row = lg.vrow_h as i32;
+        let page = (l.height.saturating_sub(lg.vrow_h) as i32).max(row);
         let max = self.desk_list_max_scroll() as i32;
         let dy = match key {
             DeskKey::Down => row,

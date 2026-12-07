@@ -13,6 +13,7 @@ use gideon_device::{FakeInput, MemoryDisplay, RefreshMode, UiEvent};
 use super::gateway::{BookEntry, BookFeed, BookOpened, SearchLink};
 use super::*;
 
+mod desk_audit;
 mod desk_dark;
 mod desk_extras;
 mod desk_final;

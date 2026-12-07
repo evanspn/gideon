@@ -23,6 +23,9 @@ which gideon lists but does not read.
 
 --words saves 40 looked-up words (Books/.gideon-words.json), so the Words
 list is longer than any window and has to scroll.
+
+--book-searches remembers three Internet Archive searches
+(<output-dir>/.gideon/book_searches.json), the search's recent searches.
 """
 
 import json
@@ -386,6 +389,10 @@ def main() -> None:
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "Field Guide to Moss.pdf"), "wb") as f:
             f.write(b"%PDF-1.4\n%%EOF\n")
+    if "--book-searches" in sys.argv[2:]:
+        os.makedirs(os.path.join(out_dir, ".gideon"), exist_ok=True)
+        with open(os.path.join(out_dir, ".gideon", "book_searches.json"), "w") as f:
+            json.dump(["harbour lights", "Rosa Lind", "field guide"], f)
     if "--words" in sys.argv[2:]:
         now = int(time.time())
         words = [

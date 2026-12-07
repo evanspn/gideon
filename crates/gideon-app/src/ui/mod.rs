@@ -2081,6 +2081,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         Err(e) => break Err(e),
                     }
                 }
+            } else if self.desk.is_some() && self.desk_covers_pending() {
+                // The desktop's source lists repaint as their covers come
+                // in (`desk::covers`): wait in short ticks until they have.
+                match self.input.poll_event(std::time::Duration::from_millis(150)) {
+                    Ok(Some(event)) => Ok(event),
+                    Ok(None) => {
+                        if let Err(e) = self.desk_covers_arrived() {
+                            self.show_error(&e)?;
+                        }
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
                 wait_without_sleeper(&mut self.input, &mut self.lights)
             };
@@ -10576,6 +10589,18 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 return small.resize(cell.0, cell.1, image::imageops::FilterType::Triangle);
             }
         }
+        self.cover_file_thumb(cover_path, cell, capacity)
+    }
+
+    /// A cover image file's cell-sized thumbnail, through the shelf's cover
+    /// cache (keyed by the file and its mtime); the plain card when it
+    /// cannot be read.
+    fn cover_file_thumb(
+        &self,
+        cover_path: PathBuf,
+        cell: (u32, u32),
+        capacity: usize,
+    ) -> image::DynamicImage {
         let mtime = std::fs::metadata(&cover_path)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
