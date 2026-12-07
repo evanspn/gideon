@@ -712,8 +712,6 @@ fn cmd_comma_opens_preferences_without_the_kobo_only_settings() {
         SettingAction::Predownload,
         SettingAction::CleanupHours,
         SettingAction::StorageLimit,
-        SettingAction::OpenStorage,
-        SettingAction::OpenAccount,
         // The desktop's updater (a newer .dmg on launch) reads this one.
         SettingAction::AutoUpdate,
     ] {
@@ -724,6 +722,10 @@ fn cmd_comma_opens_preferences_without_the_kobo_only_settings() {
         PrefAction::Direction,
         PrefAction::BookColumns,
         PrefAction::CheckNow,
+        // Storage and the account are panes here, not Kobo screens.
+        PrefAction::FreeSpace,
+        PrefAction::SignIn,
+        PrefAction::NewProfile,
     ] {
         assert!(all.contains(&own), "{own:?}");
     }

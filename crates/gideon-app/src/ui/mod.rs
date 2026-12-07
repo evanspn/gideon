@@ -2391,6 +2391,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             match screen {
                 Screen::PowerMenu => return Ok(()),
                 Screen::Settings => return self.desk_open_prefs(0).map(|_| ()),
+                // Storage and the sync account are Preferences panes there.
+                Screen::Storage => {
+                    return self
+                        .desk_open_prefs(desk::prefs::tab_index(desk::prefs::Tab::Library))
+                        .map(|_| ())
+                }
+                Screen::AccountMenu => {
+                    return self
+                        .desk_open_prefs(desk::prefs::tab_index(desk::prefs::Tab::Account))
+                        .map(|_| ())
+                }
                 _ => {}
             }
         }
@@ -2402,6 +2413,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 desk.forward.clear();
             }
         }
+        // A list pushed on the desktop starts scrolled to its top.
+        self.desk_forget_scroll_above(self.stack.len());
         self.stack.push(screen);
         self.render_current(RefreshMode::Full)
     }
@@ -2554,7 +2567,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 // end, ahead of anything else the bar does, so a tap on a
                 // chevron never toggles the library view by accident.
                 let pages = self.current_page_count();
-                if pages > 1 {
+                if pages > 1 && !self.layout.desk {
                     let reserved = if self.screen_has_sort() {
                         sort_button_width(&self.layout) + self.layout.pad
                     } else {
@@ -2573,7 +2586,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 // A chapter list's title bar carries the sort button on its
                 // right edge; tapping it cycles the order.
-                if self.screen_has_sort() && x >= sort_button_x(&self.layout) {
+                if self.screen_has_sort() && !self.layout.desk && x >= sort_button_x(&self.layout) {
                     self.cycle_chapter_sort()?;
                 } else if matches!(self.screen(), Screen::Home | Screen::Stats) && !self.layout.desk
                 {
@@ -3408,6 +3421,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         if matches!(self.sheet, Some(Sheet::BookDownload { .. })) {
             return self.overlay_book_download(canvas);
+        }
+        // The desktop draws these as a popover over the window instead
+        // (`desk::chrome`).
+        if self.text_popover_open() {
+            return;
         }
         if let Some(Sheet::BookText { preview }) = self.sheet {
             return self.overlay_text_sheet(canvas, preview);
@@ -11225,7 +11243,8 @@ fn compose_chrome_paged(
             true,
         );
     }
-    if page_count > 1 {
+    // The desktop scrolls its lists instead (`desk::scroll`).
+    if page_count > 1 && !l.desk {
         // The page indicator IS the pager: "‹ 2/3 ›" in the title bar, with
         // the chevrons as the tap targets. A separate row of Previous/Next
         // above the nav bar said the same thing twice and cost a row of
@@ -11248,8 +11267,8 @@ fn compose_chrome_paged(
             );
         }
     }
-    // The desktop's strip is a hairline only when it holds a pager.
-    if !l.desk || page_count > 1 {
+    // The desktop's strip holds no pager, and so no hairline.
+    if !l.desk {
         hline(&mut canvas, l.title_h - 1, if l.desk { 0xE3 } else { 0x55 });
     }
 
@@ -11381,16 +11400,19 @@ fn compose_chapter_list(
 ) -> GrayPage {
     let sort_w = sort_button_width(l);
     let mut canvas = compose_chrome_reserved(l, title, page, page_count, true, sort_w + l.pad);
-    // The sort button lives at the right edge of the title bar.
-    draw_text(
-        &mut canvas,
-        sort_button_x(l) + l.pad,
-        l.title_h.saturating_sub(l.text_px as u32 + 4) / 2,
-        l.text_px,
-        sort.label(),
-        sort_w.saturating_sub(l.pad),
-        false,
-    );
+    // The sort button lives at the right edge of the title bar (the
+    // desktop's is in its toolbar).
+    if !l.desk {
+        draw_text(
+            &mut canvas,
+            sort_button_x(l) + l.pad,
+            l.title_h.saturating_sub(l.text_px as u32 + 4) / 2,
+            l.text_px,
+            sort.label(),
+            sort_w.saturating_sub(l.pad),
+            false,
+        );
+    }
     let icon = (l.row_h as f32 * 0.5) as u32;
     let gap = 5u32;
     let gutter = 2 * icon + 2 * gap;

@@ -57,6 +57,23 @@ pub(super) fn step_of(px: u32) -> usize {
         .unwrap_or(0)
 }
 
+/// The Text sheet's height in layout `l`.
+fn text_sheet_height(l: &UiLayout) -> u32 {
+    let title_h = (l.text_px * 1.6) as u32;
+    let label_h = (l.text_px * 0.75 * 1.6) as u32;
+    title_h + 4 * l.row_h + 3 * label_h + l.pad * 2
+}
+
+/// The font list's height in layout `l`.
+fn font_sheet_height(l: &UiLayout) -> u32 {
+    let title_h = (l.text_px * 1.6) as u32;
+    let rows = FontFamily::ALL.len().div_ceil(2) as u32;
+    title_h + rows * (l.row_h + l.pad) + l.pad * 2
+}
+
+/// The desktop's popover width, in points.
+const POPOVER_PT: f32 = 340.0;
+
 /// The x a step's knob sits at.
 fn step_x(track: Rect, step: usize) -> u32 {
     let n = BOOK_TEXT_PX_STEPS.len() as u32;
@@ -64,22 +81,50 @@ fn step_x(track: Rect, step: usize) -> u32 {
 }
 
 impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
+    /// Whether the Text sheet (or its font list) is the desktop's popover
+    /// under the toolbar's Aa, rather than a sheet across the page.
+    pub(super) fn text_popover_open(&self) -> bool {
+        self.desk.is_some() && matches!(self.sheet, Some(Sheet::BookText { .. } | Sheet::BookFonts))
+    }
+
+    /// The layout the sheets are drawn and hit-tested in: the screen's, or
+    /// on the desktop the popover's own (its origin at the popover's top
+    /// left, as tall as the sheet).
+    pub(super) fn text_sheet_frame(&self) -> UiLayout {
+        let l = self.layout;
+        if !self.text_popover_open() {
+            return l;
+        }
+        let scale = self.desk_geom().map_or(1.0, |g| g.scale);
+        let mut p = UiLayout::desk(
+            ((POPOVER_PT * scale).round() as u32).max(1),
+            l.height,
+            scale,
+        );
+        p.pad = ((10.0 * scale).round() as u32).max(1);
+        p.height = if matches!(self.sheet, Some(Sheet::BookFonts)) {
+            font_sheet_height(&p)
+        } else {
+            text_sheet_height(&p)
+        };
+        p
+    }
+
     /// The panel's title bar: the title, and a finger-sized × at the right.
     fn sheet_head(&self) -> (u32, Rect) {
-        let l = &self.layout;
+        let l = &self.text_sheet_frame();
         let title_h = (l.text_px * 1.6) as u32;
         let side = title_h.min(l.width);
         (title_h, (l.width - side, 0, side, title_h))
     }
 
     pub(super) fn text_sheet_layout(&self) -> TextSheetLayout {
-        let l = &self.layout;
+        let l = &self.text_sheet_frame();
         let pad = l.pad * 2;
         let (title_h, close) = self.sheet_head();
         let label_h = (l.text_px * 0.75 * 1.6) as u32;
         let row = l.row_h;
-        let height =
-            (title_h + row + label_h + row + label_h + row + label_h + row + pad).min(l.height);
+        let height = text_sheet_height(l).min(l.height);
         let top = l.height - height;
         let w = l.width.saturating_sub(pad * 2);
         let mut y = top + title_h;
@@ -120,14 +165,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     pub(super) fn font_sheet_layout(&self) -> FontSheetLayout {
-        let l = &self.layout;
+        let l = &self.text_sheet_frame();
         let pad = l.pad * 2;
         let (title_h, close) = self.sheet_head();
         let gap = l.pad;
         let cols = 2u32;
-        let rows = FontFamily::ALL.len().div_ceil(cols as usize) as u32;
         let tile_h = l.row_h;
-        let height = (title_h + rows * (tile_h + gap) + pad).min(l.height);
+        let height = font_sheet_height(l).min(l.height);
         let top = l.height - height;
         let w = l.width.saturating_sub(pad * 2);
         let tile_w = (w - gap * (cols - 1)) / cols;
@@ -160,7 +204,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         height: u32,
         title: &str,
     ) {
-        let l = &self.layout;
+        let l = &self.text_sheet_frame();
         let t = widgets::Theme::from_setting(&self.load_settings().color_profile);
         fill_rect_rgb(canvas, 0, top, l.width, height, [0xFF; 3]);
         fill_rect_rgb(canvas, 0, top, l.width, 3, [0x00; 3]);
@@ -200,7 +244,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// A small caps label over a control.
     fn draw_label(&self, p: &mut Painted, y: u32, text: &str) {
-        let l = &self.layout;
+        let l = &self.text_sheet_frame();
         let px = l.text_px * 0.6;
         draw_text(&mut p.ink, l.pad * 2, y, px, text, l.width / 2, true);
     }
@@ -208,7 +252,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// A three-way switch: thin dividers, the chosen one washed and
     /// underlined in the accent.
     fn draw_segments(&self, p: &mut Painted, cells: &[Rect; 3], labels: [&str; 3], on: usize) {
-        let l = &self.layout;
+        let l = &self.text_sheet_frame();
         let t = widgets::Theme::from_setting(&self.load_settings().color_profile);
         let all = (
             cells[0].0,
@@ -247,7 +291,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Draw the Text sheet. `preview` is the size step under a finger still
     /// on the slider, not yet saved.
     pub(super) fn overlay_text_sheet(&self, canvas: &mut RgbPage, preview: Option<usize>) {
-        let l = &self.layout;
+        let l = &self.text_sheet_frame();
         let t = widgets::Theme::from_setting(&self.load_settings().color_profile);
         let settings = self.load_settings();
         let s = self.text_sheet_layout();
@@ -394,7 +438,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// Draw the font list: twelve tiles, each name in its own face.
     pub(super) fn overlay_font_sheet(&self, canvas: &mut RgbPage) {
-        let l = &self.layout;
+        let l = &self.text_sheet_frame();
         let t = widgets::Theme::from_setting(&self.load_settings().color_profile);
         let current = FontFamily::from_name(&self.load_settings().book_font);
         let s = self.font_sheet_layout();

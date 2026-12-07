@@ -52,6 +52,11 @@ pub(in crate::ui) const TABS: [Tab; 6] = [
     Tab::Updates,
 ];
 
+/// Where `tab` is in [`TABS`].
+pub(in crate::ui) fn tab_index(tab: Tab) -> usize {
+    TABS.iter().position(|t| *t == tab).unwrap_or(0)
+}
+
 impl Tab {
     fn label(self) -> &'static str {
         match self {
@@ -92,8 +97,22 @@ pub(in crate::ui) enum PrefAction {
     Swatch(usize),
     /// The Sources screen: install, update and remove.
     BrowseSources,
-    /// The profile picker.
-    Profile,
+    /// Switch to the profile at this index of `known_profiles`.
+    SwitchProfile(usize),
+    /// Name and create a new profile.
+    NewProfile,
+    /// Give the default profile a name of its own.
+    NameDefault,
+    /// Evict downloads until the library is within its storage limit.
+    FreeSpace,
+    /// Sign in to the sync account (email, then password).
+    SignIn,
+    /// Sync now, in the background.
+    SyncNow,
+    /// Sign out of the sync account.
+    SignOut,
+    /// A tile that only reports (it does nothing when clicked).
+    Info,
     /// Check GitHub for a newer .dmg now.
     CheckNow,
 }
@@ -208,10 +227,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         SettingAction::Predownload,
                         SettingAction::CleanupHours,
                         SettingAction::StorageLimit,
-                        SettingAction::OpenStorage,
                     ],
                 )),
-            ],
+            ]
+            .into_iter()
+            .chain(self.desk_storage_blocks(&s))
+            .collect(),
             Tab::Appearance => {
                 let mut blocks = self.desk_appearance_blocks();
                 blocks.extend([Block::Header("Colour profile"), Block::Swatches]);
@@ -237,28 +258,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 blocks.extend(installed.into_iter().map(|src| Block::Note(src.name)));
                 blocks
             }
-            Tab::Account => vec![
-                Block::Header("Account"),
-                Block::Tiles(vec![
-                    self.kobo_rows(&s, &[SettingAction::OpenAccount])
-                        .into_iter()
-                        .next()
-                        .unwrap_or_else(|| {
-                            row(
-                                "Account",
-                                "\u{203A}",
-                                "",
-                                PrefAction::Kobo(SettingAction::OpenAccount),
-                            )
-                        }),
-                    row(
-                        "Profile",
-                        &self.active_profile,
-                        "who is reading: library, progress and taste",
-                        PrefAction::Profile,
-                    ),
-                ]),
-            ],
+            Tab::Account => self.desk_account_blocks(),
             Tab::Updates => vec![
                 Block::Header("Updates"),
                 Block::Tiles({
@@ -277,6 +277,122 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 )),
             ],
         }
+    }
+
+    /// Storage, as the Kobo's Storage screen shows it: how full, the
+    /// action that frees space, and what is biggest on disk.
+    fn desk_storage_blocks(&self, s: &gideon_core::Settings) -> Vec<Block> {
+        let stats = self.storage_stats();
+        let limit = s.storage_size_limit;
+        let pct = if limit.bytes() > 0 {
+            (stats.used.saturating_mul(100) / limit.bytes()).min(100)
+        } else {
+            0
+        };
+        let mut blocks = vec![
+            Block::Header("Storage"),
+            Block::Tiles(vec![
+                (
+                    "Used".to_string(),
+                    format!("{} of {limit}", human_size(stats.used)),
+                    format!(
+                        "{pct}% \u{B7} {} chapters \u{B7} {} series",
+                        stats.chapters, stats.series
+                    ),
+                    PrefAction::Info,
+                ),
+                (
+                    "Free up space now".to_string(),
+                    String::new(),
+                    "least recently read first, down to the limit".to_string(),
+                    PrefAction::FreeSpace,
+                ),
+            ]),
+        ];
+        let biggest = self.storage_by_series();
+        if !biggest.is_empty() {
+            blocks.push(Block::Note("Biggest on disk:".to_string()));
+            for (title, bytes, chapters) in biggest.into_iter().take(3) {
+                blocks.push(Block::Note(format!(
+                    "{title} \u{2014} {} \u{B7} {chapters} chapters",
+                    human_size(bytes)
+                )));
+            }
+        }
+        blocks
+    }
+
+    /// The Account tab: the sync account and the profiles, each action a
+    /// tile here rather than a Kobo screen.
+    fn desk_account_blocks(&self) -> Vec<Block> {
+        let row = |l: &str, v: &str, d: &str, a: PrefAction| {
+            (l.to_string(), v.to_string(), d.to_string(), a)
+        };
+        let account = match self.account_email() {
+            Some(email) => vec![
+                row(
+                    "Signed in",
+                    &email,
+                    &crate::sync::status_line().unwrap_or_default(),
+                    PrefAction::Info,
+                ),
+                row(
+                    "Sync now",
+                    "",
+                    "progress and library, in the background",
+                    PrefAction::SyncNow,
+                ),
+                row(
+                    "Sign out",
+                    "",
+                    "this Mac stops syncing",
+                    PrefAction::SignOut,
+                ),
+            ],
+            None => vec![row(
+                "Sign in",
+                "\u{203A}",
+                "the email and password you set up on the web",
+                PrefAction::SignIn,
+            )],
+        };
+        let mut profiles: Vec<PrefRow> = self
+            .known_profiles()
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let (value, detail) = if name == self.active_profile {
+                    ("reading", "the library and progress shown now")
+                } else {
+                    ("", "switch to this profile")
+                };
+                row(&name, value, detail, PrefAction::SwitchProfile(i))
+            })
+            .collect();
+        profiles.push(row(
+            "New profile\u{2026}",
+            "\u{203A}",
+            "another reader: own library, progress and taste",
+            PrefAction::NewProfile,
+        ));
+        if self
+            .known_profiles()
+            .iter()
+            .any(|p| p == gideon_core::DEFAULT_PROFILE)
+        {
+            profiles.push(row(
+                "Name the default profile\u{2026}",
+                "\u{203A}",
+                "give it a name of its own",
+                PrefAction::NameDefault,
+            ));
+        }
+        vec![
+            Block::Header("Sync account"),
+            Block::Tiles(account),
+            Block::Header("Profiles"),
+            Block::Tiles(profiles),
+        ]
     }
 
     /// The Appearance tab's window controls: light, dark, or as macOS is
@@ -584,7 +700,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         lay.tiles
             .iter()
             .find(|(r, _)| r.contains(x, y))
-            .map(|(_, row)| Hot::PrefTile(row.3))
+            .map(|(_, row)| row.3)
+            .filter(|a| *a != PrefAction::Info)
+            .map(Hot::PrefTile)
     }
 
     /// Everything while the window is open: it is modal.
@@ -681,9 +799,56 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 self.open_sources()?;
                 return Ok(Flow::Continue);
             }
-            PrefAction::Profile => {
+            PrefAction::SwitchProfile(i) => {
+                let Some(name) = self.known_profiles().into_iter().nth(i) else {
+                    return Ok(Flow::Continue);
+                };
+                if name != self.active_profile {
+                    self.desk_prefs_leave();
+                    self.switch_profile(&name)?;
+                }
+                return Ok(Flow::Continue);
+            }
+            PrefAction::NewProfile | PrefAction::NameDefault | PrefAction::SignIn => {
+                // These are typed: the window steps aside for the field.
                 self.desk_prefs_leave();
-                self.open_profile_menu()?;
+                self.keyboard_paints = 0;
+                self.keyboard_shift = false;
+                self.push(match action {
+                    PrefAction::NewProfile => Screen::NewProfile {
+                        name: String::new(),
+                    },
+                    PrefAction::NameDefault => Screen::ConvertDefault {
+                        name: String::new(),
+                    },
+                    _ => Screen::AccountEmail {
+                        email: String::new(),
+                    },
+                })?;
+                return Ok(Flow::Continue);
+            }
+            PrefAction::Info => return Ok(Flow::Continue),
+            PrefAction::FreeSpace => {
+                let freed = self.enforce_storage_limit();
+                self.desk_notice(if freed > 0 {
+                    format!("Freed {}", gideon_core::StorageSize(freed))
+                } else {
+                    "Already within the storage limit".to_string()
+                });
+                self.render_current(RefreshMode::Partial)?;
+                return Ok(Flow::Continue);
+            }
+            PrefAction::SyncNow => {
+                self.trigger_sync();
+                self.desk_notice("Syncing in the background".to_string());
+                self.render_current(RefreshMode::Partial)?;
+                return Ok(Flow::Continue);
+            }
+            PrefAction::SignOut => {
+                if let Some(account) = self.account() {
+                    let _ = account.sign_out();
+                }
+                self.render_current(RefreshMode::Partial)?;
                 return Ok(Flow::Continue);
             }
             PrefAction::CheckNow => {

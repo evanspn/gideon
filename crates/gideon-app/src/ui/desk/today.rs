@@ -35,6 +35,16 @@ pub(in crate::ui) enum TodayHit {
     Chapters,
     /// A Waiting-for-you row.
     Row(usize),
+    /// A Recently finished item.
+    Finished(usize),
+    /// A Recently added item.
+    Added(usize),
+}
+
+/// What to show under the heatmap: Recently finished, Recently added.
+pub(in crate::ui) struct Shelves {
+    pub finished: Vec<Entry>,
+    pub added: Vec<Entry>,
 }
 
 /// Where Today's parts sit, in content coordinates.
@@ -46,6 +56,10 @@ pub(in crate::ui) struct TodayLayout {
     pub card: Rect,
     pub hits: Vec<(TodayHit, Rect)>,
     wait_head: Rect,
+    /// The Recently finished and Recently added headers (two columns only).
+    shelf_heads: Option<(Rect, Rect)>,
+    /// Each shelf's item cells, two to a line.
+    shelf_cell_w: u32,
     /// How many Waiting rows fit.
     rows: usize,
     row_w: u32,
@@ -92,6 +106,51 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             gap: cgap,
         };
         let left_bottom = heat.y + heat.height() + g.px(34.0);
+        let row_h = g.px(LIST_ROW_PT);
+        // Recently finished and Recently added, under the heatmap, each a
+        // header over lines of two rows: as many lines as the window has
+        // room for, shared between the two.
+        let mut shelf_heads = None;
+        let shelf_cell_w = left_w / 2;
+        let mut shelf_hits = Vec::new();
+        if two {
+            let head = g.px(HEAD_PT);
+            let gap_y = g.px(18.0);
+            let room = h.saturating_sub(left_bottom + g.px(8.0) + (head + g.px(4.0)) * 2 + gap_y);
+            let lines = (room / row_h.max(1)) as usize;
+            // Each shelf takes the lines its items need (one at least), the
+            // finished first, at most two lines each when both want more.
+            let shelves = self.desk_today_shelves();
+            let need = |n: usize| n.div_ceil(2).max(1);
+            let first = need(shelves.finished.len())
+                .min(2)
+                .min(lines.saturating_sub(1));
+            let second = need(shelves.added.len())
+                .min(lines.saturating_sub(first))
+                .min(3);
+            if first > 0 && second > 0 {
+                let fh = Rect::new(pad, left_bottom, left_w, head);
+                let mut y = fh.bottom() + g.px(4.0);
+                for i in 0..first * 2 {
+                    let (c, l) = ((i % 2) as u32, (i / 2) as u32);
+                    shelf_hits.push((
+                        TodayHit::Finished(i),
+                        Rect::new(pad + c * shelf_cell_w, y + l * row_h, shelf_cell_w, row_h),
+                    ));
+                }
+                y += first as u32 * row_h + gap_y;
+                let ah = Rect::new(pad, y, left_w, head);
+                y = ah.bottom() + g.px(4.0);
+                for i in 0..second * 2 {
+                    let (c, l) = ((i % 2) as u32, (i / 2) as u32);
+                    shelf_hits.push((
+                        TodayHit::Added(i),
+                        Rect::new(pad + c * shelf_cell_w, y + l * row_h, shelf_cell_w, row_h),
+                    ));
+                }
+                shelf_heads = Some((fh, ah));
+            }
+        }
 
         let (rx, ry) = if two {
             (pad + left_w + gap, pad)
@@ -113,7 +172,6 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             Rect::new(bx + resume_w + g.px(8.0), by, chapters_w, bh),
         ));
         let wait_head = Rect::new(rx, card.bottom() + g.px(22.0), right_w, g.px(HEAD_PT));
-        let row_h = g.px(LIST_ROW_PT);
         let top = wait_head.bottom() + g.px(4.0);
         let rows = (h.saturating_sub(top + g.px(8.0)) / row_h.max(1)) as usize;
         for i in 0..rows {
@@ -122,6 +180,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 Rect::new(rx, top + i as u32 * row_h, right_w, row_h),
             ));
         }
+        hits.extend(shelf_hits);
         TodayLayout {
             stats,
             heat_head,
@@ -130,6 +189,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             card,
             hits,
             wait_head,
+            shelf_heads,
+            shelf_cell_w,
             rows,
             row_w: right_w,
         }
@@ -444,7 +505,140 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 copy_into_rgb(&mut canvas, &page, r.x, r.y);
             }
         });
+
+        // Recently finished, Recently added.
+        if let Some((fh, ah)) = lay.shelf_heads {
+            let shelves = self.desk_today_shelves();
+            for (head, label, note, items, hit) in [
+                (
+                    fh,
+                    "Recently finished",
+                    "",
+                    &shelves.finished,
+                    TodayHit::Finished as fn(usize) -> TodayHit,
+                ),
+                (
+                    ah,
+                    "Recently added",
+                    "drop .cbz / .epub anywhere to add",
+                    &shelves.added,
+                    TodayHit::Added,
+                ),
+            ] {
+                widgets::draw_section_header(
+                    &mut canvas,
+                    head.x,
+                    head.y,
+                    head.w,
+                    head.h,
+                    label,
+                    g.pxf(14.0),
+                    &t,
+                );
+                if !note.is_empty() {
+                    let px = g.pxf(11.5);
+                    let nw = measure_text(px, note, false);
+                    text(
+                        &mut canvas,
+                        head.right().saturating_sub(nw + g.px(10.0)),
+                        head.y + head.h.saturating_sub(px as u32) / 2,
+                        px,
+                        note,
+                        nw + 1,
+                        false,
+                        BLACK,
+                    );
+                }
+                if items.is_empty() {
+                    let empty = if label == "Recently finished" {
+                        "Nothing finished yet."
+                    } else {
+                        "Nothing added yet."
+                    };
+                    text(
+                        &mut canvas,
+                        head.x + g.px(4.0),
+                        head.bottom() + g.px(14.0),
+                        g.pxf(12.5),
+                        empty,
+                        head.w,
+                        false,
+                        MUTED,
+                    );
+                }
+                self.with_progress(|app, store| {
+                    for (i, entry) in items.iter().enumerate() {
+                        let Some((_, r)) = lay.hits.iter().find(|(h, _)| *h == hit(i)) else {
+                            break;
+                        };
+                        let mut page = RgbPage::new_white(lay.shelf_cell_w.max(1), r.h.max(1));
+                        let hot = hover == Some(Hot::Today(hit(i)));
+                        app.draw_desk_row(
+                            &mut page, entry, store, &index, &places, false, hot, &g, &t, 16,
+                        );
+                        copy_into_rgb(&mut canvas, &page, r.x, r.y);
+                    }
+                });
+            }
+        }
         canvas
+    }
+
+    /// Recently finished (every chapter of a series read, or a book read to
+    /// its end) and recently added (a series' folder or a book's file,
+    /// newest first), Today's two shelves.
+    pub(in crate::ui) fn desk_today_shelves(&self) -> Shelves {
+        let series = self.scan_library_items().unwrap_or_default();
+        let books = gideon_core::books::scan(&self.books_dir).unwrap_or_default();
+        let places = gideon_core::BookPlaces::load(&self.books_dir);
+        let born = |path: &std::path::Path| -> u64 {
+            std::fs::metadata(path)
+                .and_then(|m| m.created().or_else(|_| m.modified()))
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs())
+        };
+        let mut finished: Vec<(u64, Entry)> = Vec::new();
+        let mut added: Vec<(u64, Entry)> = Vec::new();
+        self.with_progress(|_, store| {
+            for card in &series {
+                let done = card
+                    .chapters
+                    .iter()
+                    .all(|c| store.get(&c.relative_path).is_some_and(|p| p.is_finished()));
+                if done {
+                    finished.push((card.latest_read_at(store), Entry::Series(card.clone())));
+                }
+                let dir = card
+                    .series
+                    .clone()
+                    .unwrap_or_else(|| card.chapters[0].relative_path.clone());
+                added.push((
+                    born(&self.library_dir.join(dir)),
+                    Entry::Series(card.clone()),
+                ));
+            }
+        });
+        for card in self.book_cards(&books) {
+            let Some(book) = card.books.first() else {
+                continue;
+            };
+            if let Some(p) = places.get(&book.relative_path).filter(|p| p.is_finished()) {
+                let at = p.finished_at.unwrap_or(p.updated_at);
+                finished.push((at, Entry::Book(card.clone())));
+            }
+            added.push((
+                born(&self.books_dir.join(&book.relative_path)),
+                Entry::Book(card),
+            ));
+        }
+        finished.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        // Newest first; the same moment (a fixture, a batch copy) by title.
+        added.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title().cmp(&b.1.title())));
+        Shelves {
+            finished: finished.into_iter().map(|(_, e)| e).collect(),
+            added: added.into_iter().map(|(_, e)| e).collect(),
+        }
     }
 
     /// What is under (`x`, `y`) in content coordinates, if it does
@@ -462,6 +656,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 matches!(self.continue_target(), Some(ContinueTarget::Manga(_))).then_some(hit)
             }
             TodayHit::Row(i) => (i < self.waiting_rows_all().len()).then_some(hit),
+            TodayHit::Finished(i) => (i < self.desk_today_shelves().finished.len()).then_some(hit),
+            TodayHit::Added(i) => (i < self.desk_today_shelves().added.len()).then_some(hit),
         }
     }
 
@@ -480,6 +676,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     self.open_book_reader(book)?;
                     Ok(Flow::Continue)
                 }
+                None => Ok(Flow::Continue),
+            },
+            Some(TodayHit::Finished(i)) => match self.desk_today_shelves().finished.get(i) {
+                Some(entry) => self.desk_open(&entry.clone()),
+                None => Ok(Flow::Continue),
+            },
+            Some(TodayHit::Added(i)) => match self.desk_today_shelves().added.get(i) {
+                Some(entry) => self.desk_open(&entry.clone()),
                 None => Ok(Flow::Continue),
             },
             None => Ok(Flow::Continue),

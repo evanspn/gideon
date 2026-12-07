@@ -1,10 +1,14 @@
 # Dropping a .cbz on the window copies it into the library and shows the
-# Manga list, with a note at the foot of the window ("Added 1 manga").
+# Manga list with what came selected (its accent bar; the inspector shows
+# it), and a note at the foot of the window ("Added 1 manga").
 dkey cmd+4
 wait-frame
 drop ci/desktop-e2e/drop/Dropped.cbz
 wait-frame
 shot dropped.png
+# The dropped series is selected, not the first row.
+expect-pixel 214 565 #a85f38 8
+expect-pixel 214 70 #ffffff 8
 # The note: a black pill centred under the content, white text.
 expect-pixel 770 855 #000000 8
 # The next click puts it away.

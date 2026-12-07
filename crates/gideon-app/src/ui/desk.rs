@@ -30,13 +30,16 @@ use gideon_device::{DeskKey, Mods};
 use gideon_render::text::{draw_text, measure_text};
 
 use super::*;
+use chrome::SENDS_MENU;
 
 pub(super) mod appearance;
 mod book;
+mod chrome;
 pub(super) mod extras;
 pub(super) mod field;
 pub(super) mod prefs;
 pub(super) mod reader;
+pub(super) mod scroll;
 pub(super) mod today;
 pub(super) mod window;
 
@@ -129,13 +132,13 @@ pub(super) enum Dest {
 }
 
 impl Dest {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Dest::Today => "Today",
             Dest::Manga => "Manga",
             Dest::Books => "Books",
             Dest::Discover => "Discover",
-            Dest::Settings => "Settings",
+            Dest::Settings => "Preferences",
         }
     }
 
@@ -465,6 +468,15 @@ pub(super) enum MenuAction {
     MarkSeriesRead,
     /// Fetch the next N chapters past the furthest one downloaded.
     DownloadNext(usize),
+    /// The profile menu: switch to the profile at this index of
+    /// `known_profiles`.
+    Profile(usize),
+    /// The profile menu: name and create a new profile.
+    NewProfile,
+    /// The profile menu: give the default profile a name.
+    NameDefault,
+    /// The queue the web sent: find this one (index into `cached_sends`).
+    Send(usize),
 }
 
 /// An open context menu: the Kobo long-press sheet's actions at the
@@ -510,6 +522,10 @@ pub(super) enum Tool {
     List,
     Grid,
     Sort,
+    /// A chapter list's order (Source, 1 → N, N → 1).
+    ChapterSort,
+    /// What the web queued to send here, with a count badge.
+    Sends,
     Search,
 }
 
@@ -551,6 +567,9 @@ pub(super) struct DeskState {
     last_click: Option<(Instant, String)>,
     /// Scroll travel not yet turned into a page flip on a paged Kobo list.
     scroll_carry: i32,
+    /// How far each scrolling Kobo list is scrolled, in pixels, by its
+    /// depth in the stack (see `scroll`).
+    pub list_scroll: Vec<u32>,
     /// Manga series and books, for the sidebar counts.
     counts: (usize, usize),
     /// A ⌘ shortcut that ended a reading session, to be handled by the
@@ -583,6 +602,9 @@ pub(super) struct DeskState {
     pub window: Option<Box<dyn window::DeskWindow>>,
     /// The pointer shape last asked for.
     pub cursor: Option<window::DeskCursor>,
+    /// How many sends the web has queued (`sync::cached_sends`), read once
+    /// a frame for the toolbar's badge.
+    pub sends: std::cell::Cell<usize>,
     /// The pointer is hidden (full screen reading, the mouse at rest).
     pub cursor_hidden: bool,
     /// Where the pointer last hovered.
@@ -614,6 +636,7 @@ impl DeskState {
             menu: None,
             last_click: None,
             scroll_carry: 0,
+            list_scroll: Vec::new(),
             counts: (0, 0),
             pending_key: None,
             opening_book: false,
@@ -629,6 +652,7 @@ impl DeskState {
             window: None,
             cursor: None,
             cursor_hidden: false,
+            sends: std::cell::Cell::new(0),
             pointer: None,
             reader_fullscreen: false,
             reader_owns_fullscreen: false,
@@ -980,6 +1004,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     pub(super) fn render_desk(&mut self, mode: RefreshMode) -> Result<()> {
         self.desk_sync_layout();
+        if let Some(desk) = self.desk.as_ref() {
+            desk.sends
+                .set(crate::sync::cached_sends(&self.library_dir).len());
+        }
         let content = self.compose_desk_content()?;
         self.present_desk_content(Some(content), mode)
     }
@@ -1004,6 +1032,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.draw_desk_toolbar(&mut frame, &g);
         self.draw_desk_sidebar(&mut frame, &g);
         self.draw_desk_notice(&mut frame, &g);
+        self.draw_desk_text_popover(&mut frame, &g);
         if let Some(menu) = self.desk.as_ref().and_then(|d| d.menu.clone()) {
             self.draw_desk_menu(&mut frame, &g, &menu);
         }
@@ -1045,6 +1074,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         if let Some(spread) = self.compose_desk_book_spread()? {
             return Ok(spread);
+        }
+        if let Some(list) = self.compose_desk_list()? {
+            return Ok(list);
         }
         let mut canvas = match self.compose_final() {
             Ok(canvas) => canvas,
@@ -1206,6 +1238,46 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         true,
                         BLACK,
                     );
+                }
+                Tool::ChapterSort => {
+                    let fill = if hot { t.accent_wash() } else { WHITE };
+                    fill_rect_rgb(frame, r.x, r.y, r.w, r.h, fill);
+                    stroke_rect(frame, r, g, BLACK);
+                    centered_text(
+                        frame,
+                        r,
+                        g.pxf(12.0),
+                        &format!("Sort: {} \u{25BE}", self.desk_chapter_sort_label()),
+                        true,
+                        BLACK,
+                    );
+                }
+                Tool::Sends => {
+                    let open = self
+                        .desk
+                        .as_ref()
+                        .and_then(|d| d.menu.as_ref())
+                        .is_some_and(|m| m.key == SENDS_MENU);
+                    if hot || open {
+                        fill_rect_rgb(frame, r.x, r.y, r.w, r.h, t.accent_wash());
+                    }
+                    draw_bell(frame, r, g);
+                    let n = self.desk.as_ref().map_or(0, |d| d.sends.get());
+                    let label = if n > 9 {
+                        "9+".to_string()
+                    } else {
+                        n.to_string()
+                    };
+                    let bpx = g.pxf(10.0);
+                    let bw = (measure_text(bpx, &label, true) + g.px(8.0)).max(g.px(15.0));
+                    let badge = Rect::new(
+                        r.right().saturating_sub(bw.min(r.w)),
+                        r.y,
+                        bw.min(r.w),
+                        g.px(15.0),
+                    );
+                    fill_rect_rgb(frame, badge.x, badge.y, badge.w, badge.h, t.accent);
+                    centered_text(frame, badge, bpx, &label, true, WHITE);
                 }
                 Tool::Search => {
                     let searching = self.desk.as_ref().is_some_and(|d| d.searching);
@@ -1391,7 +1463,25 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let h = g.px(26.0);
         let y = bar.y + bar.h.saturating_sub(h) / 2;
         let mut right = g.width.saturating_sub(g.px(12.0));
+        // The bell, when the web has queued something to send here.
+        if self.desk.as_ref().is_some_and(|d| d.sends.get() > 0) {
+            let bell = Rect::new(
+                right.saturating_sub(icon + g.px(10.0)),
+                iy,
+                icon + g.px(10.0),
+                icon,
+            );
+            out.push((Tool::Sends, bell));
+            right = bell.x.saturating_sub(g.px(10.0));
+        }
         let search = Rect::new(right.saturating_sub(search_w), y, search_w, h);
+        if self.screen_has_sort() && self.sheet.is_none() {
+            let w = measure_text(g.pxf(12.0), "Sort: Chapter 1 first \u{25BE}", true) + g.px(20.0);
+            out.push((
+                Tool::ChapterSort,
+                Rect::new(right.saturating_sub(w), y + g.px(2.0), w, h - g.px(4.0)),
+            ));
+        }
         if self.desk_library_active() {
             out.push((Tool::Search, search));
             right = search.x.saturating_sub(g.px(10.0));
@@ -2358,6 +2448,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 if g.toolbar.contains(x, y) {
                     return Routed::Done(self.desk_tap_toolbar(&g, x, y));
                 }
+                if let Some(r) = self.desk_text_popover_rect(&g) {
+                    return Routed::Done(self.desk_tap_text_popover(r, x, y));
+                }
                 if g.sidebar.contains(x, y) {
                     return Routed::Done(self.desk_tap_sidebar(&g, x, y));
                 }
@@ -2383,6 +2476,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     if let Some(result) = self.desk_tap_entry(lx, ly) {
                         return Routed::Done(result);
                     }
+                    // A scrolling list: the row under the pointer, on its page.
+                    return match self.desk_list_point(lx, ly) {
+                        Some((x, y)) => Routed::Pass(UiEvent::Tap { x, y }),
+                        None => Routed::Done(Ok(Flow::Continue)),
+                    };
                 }
                 Routed::Pass(UiEvent::Tap { x: lx, y: ly })
             }
@@ -2392,10 +2490,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 if self.desk_library_active() && self.sheet.is_none() {
                     return Routed::Done(self.desk_context(&g, x, y));
                 }
-                match local(x, y) {
-                    Some((lx, ly)) => Routed::Pass(UiEvent::LongPress { x: lx, y: ly }),
-                    None => Routed::Done(Ok(Flow::Continue)),
-                }
+                self.desk_list_press(local(x, y))
             }
             UiEvent::Hold { x, y } => match local(x, y) {
                 Some((lx, ly)) if !self.desk_library_active() => {
@@ -2404,6 +2499,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 _ => Routed::Done(Ok(Flow::Continue)),
             },
             UiEvent::Drag { x0, y0, x1, y1 } | UiEvent::Swipe { x0, y0, x1, y1 } => {
+                if let Some(r) = self.desk_text_popover_rect(&g) {
+                    let released = matches!(event, UiEvent::Swipe { .. });
+                    return Routed::Done(self.desk_drag_text_popover(r, x0, y0, x1, released));
+                }
                 if local(x0, y0).is_none() || self.desk_library_active() {
                     return Routed::Done(Ok(Flow::Continue));
                 }
@@ -2432,10 +2531,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     return Routed::Done(self.desk_context(&g, x, y));
                 }
                 // On a Kobo screen a right-click is its long press.
-                match local(x, y) {
-                    Some((lx, ly)) => Routed::Pass(UiEvent::LongPress { x: lx, y: ly }),
-                    None => Routed::Done(Ok(Flow::Continue)),
-                }
+                self.desk_list_press(local(x, y))
             }
             UiEvent::Hover { x, y } => Routed::Done(self.desk_hover(&g, x, y)),
             UiEvent::Appearance { dark } => Routed::Done(self.desk_system_appearance(dark)),
@@ -2492,10 +2588,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 self.push(Screen::Listings { source })?;
                 Ok(Flow::Continue)
             }
-            Some(Hot::Profile) => {
-                self.open_profile_menu()?;
-                Ok(Flow::Continue)
-            }
+            Some(Hot::Profile) => self.desk_open_profiles(g),
             _ => Ok(Flow::Continue),
         }
     }
@@ -2531,6 +2624,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 self.render_current(RefreshMode::Partial)?;
                 Ok(Flow::Continue)
             }
+            Tool::ChapterSort => {
+                self.cycle_chapter_sort_quiet();
+                self.desk_set_list_scroll(0);
+                self.render_current(RefreshMode::Partial)?;
+                Ok(Flow::Continue)
+            }
+            Tool::Sends => self.desk_open_sends(g),
             Tool::Search => {
                 // The caret goes where the click was, as in any Mac field.
                 if let Some((_, r)) = self
@@ -2890,6 +2990,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 .render_current(RefreshMode::Partial)
                 .map(|_| Flow::Continue);
         };
+        if let Some(result) = self.desk_window_menu_action(&action) {
+            return result;
+        }
         let Some(entry) = self
             .desk_entries()
             .into_iter()
@@ -3021,11 +3124,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if self.desk_today_active() {
             return Ok(Flow::Continue);
         }
-        // A Kobo screen pages rather than scrolls: half a content area of
-        // travel turns one page, so a flick does not race through them.
         if !g.content.contains(x, y) || self.sheet.is_some() {
             return Ok(Flow::Continue);
         }
+        // The long lists scroll, by the pixel.
+        if self.desk_list_rows().is_some() {
+            return self.desk_scroll_list(dy);
+        }
+        // Any other Kobo screen that pages: half a content area of travel
+        // turns one page, so a flick does not race through them.
         let step = (self.layout.height / 2).max(1) as i32;
         let mut flips: i64 = 0;
         if let Some(desk) = self.desk.as_mut() {
@@ -3166,6 +3273,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if self.desk_library_active() && self.sheet.is_none() {
             return self.desk_library_key(key);
         }
+        if self.sheet.is_none() {
+            if let Some(result) = self.desk_list_key(key) {
+                return result;
+            }
+        }
         // A Kobo screen: page keys page, as a remote's do.
         match key.page_direction() {
             Some(forward) => {
@@ -3302,6 +3414,29 @@ fn menu_row_rect(menu: &Menu, g: &Geom, i: usize) -> Rect {
         r.w.saturating_sub(2),
         row_h.saturating_sub(1),
     )
+}
+
+/// A bell, in the toolbar icons' line style.
+fn draw_bell(frame: &mut RgbPage, r: Rect, g: &Geom) {
+    let s = g.px(16.0) as i32;
+    let (x, y) = (
+        (r.x + g.px(4.0)) as i32,
+        (r.y + r.h.saturating_sub(s as u32) / 2 + g.px(2.0)) as i32,
+    );
+    let p = |a: i32, b: i32| (x + a * s / 16, y + b * s / 16);
+    let line = |f: &mut RgbPage, a: (i32, i32), b: (i32, i32)| {
+        stroke_line(f, a.0, a.1, b.0, b.1, g, BLACK)
+    };
+    line(frame, p(8, 1), p(8, 2));
+    line(frame, p(5, 3), p(11, 3));
+    line(frame, p(5, 3), p(4, 6));
+    line(frame, p(11, 3), p(12, 6));
+    line(frame, p(4, 6), p(4, 10));
+    line(frame, p(12, 6), p(12, 10));
+    line(frame, p(4, 10), p(2, 12));
+    line(frame, p(12, 10), p(14, 12));
+    line(frame, p(2, 12), p(14, 12));
+    line(frame, p(6, 14), p(10, 14));
 }
 
 /// The hover tint: the accent at a twentieth, paler than the selection's
