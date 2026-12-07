@@ -1,0 +1,48 @@
+# Every bottom-nav tab, from the Today landing screen (libra-colour,
+# 1264x1680). The active tab's underline is ink-rust (#a85f38) at y=1675;
+# tab centres: Library 158, Today 474, Discover 790, Settings 1106.
+
+# Landing: Today, painted with a Full refresh.
+expect-flush full
+expect-pixel 474 1675 #a85f38 8
+shot today.png
+
+tap 158 1625
+wait-frame
+expect-flush full
+expect-changed
+expect-pixel 158 1675 #a85f38 8
+expect-pixel 474 1675 #ffffff
+shot library.png
+
+tap 790 1625
+wait-frame
+expect-flush full
+expect-changed
+expect-pixel 790 1675 #a85f38 8
+expect-pixel 158 1675 #ffffff
+shot discover.png
+
+# Settings opens the quick-settings sheet over the current screen: a
+# bounded region, so a Partial refresh. The sheet's top rule is at y=875.
+tap 1106 1625
+wait-frame
+expect-flush partial
+expect-changed
+expect-pixel 632 875 #000000 8
+shot settings.png
+
+# Its close button (top right) reveals Discover again.
+tap 1228 910
+wait-frame
+expect-changed
+expect-pixel 790 1675 #a85f38 8
+shot settings-closed.png
+
+tap 474 1625
+wait-frame
+expect-flush full
+expect-changed
+expect-pixel 474 1675 #a85f38 8
+shot today-again.png
+quit

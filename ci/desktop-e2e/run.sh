@@ -1,0 +1,35 @@
+#!/bin/sh
+# Run every desktop e2e script headlessly against a fresh fixture library.
+#
+#   ci/desktop-e2e/run.sh [path/to/gideon] [out-dir]
+#
+# Each script gets its own library (ci/make_fixture.py; reading progress is
+# stored beside the CBZs) and its own GIDEON_DATA_DIR, so scripts never see
+# each other's state. Shots go to <out-dir>/<script>/. Exits non-zero if
+# any script fails.
+set -u
+cd "$(dirname "$0")/../.."
+
+bin="${1:-target/release/gideon}"
+out="${2:-${TMPDIR:-/tmp}/gideon-desktop-e2e}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+failed=""
+for script in ci/desktop-e2e/*.gdscript; do
+    name="$(basename "$script" .gdscript)"
+    python3 ci/make_fixture.py "$work/$name/Manga" >/dev/null
+    rm -rf "$out/$name"
+    echo "== $name"
+    if ! GIDEON_DATA_DIR="$work/$name/data" "$bin" browse \
+        --library "$work/$name/Manga" --headless \
+        --script "$script" --script-out "$out/$name"; then
+        failed="$failed $name"
+    fi
+done
+
+if [ -n "$failed" ]; then
+    echo "failed:$failed (shots in $out)"
+    exit 1
+fi
+echo "all desktop e2e scripts passed (shots in $out)"

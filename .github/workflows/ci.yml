@@ -176,6 +176,17 @@ jobs:
           # The right size is not enough: a blank (one-colour) frame passes
           # that. Require real content.
           python3 ci/png_colors.py "$RUNNER_TEMP/first-frame.png" --min 16
+      # Drive the real app headlessly through scripted taps, swipes and keys
+      # (ci/desktop-e2e/*.gdscript), each against a fresh fixture library.
+      - name: Desktop e2e scripts (headless)
+        if: needs.changes.outputs.code == 'true'
+        run: ci/desktop-e2e/run.sh target/release/gideon "$RUNNER_TEMP/desktop-e2e"
+      - uses: actions/upload-artifact@v4
+        if: failure() && needs.changes.outputs.code == 'true'
+        with:
+          name: desktop-e2e-shots
+          path: ${{ runner.temp }}/desktop-e2e
+          if-no-files-found: ignore
       - name: Package gideon.app
         if: needs.changes.outputs.code == 'true'
         run: |
