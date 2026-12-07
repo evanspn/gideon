@@ -185,6 +185,32 @@ export async function loadMatches(user) {
     }));
 }
 
+/// Where the caller's devices downloaded each series from (series_origins,
+/// migration 0008; devices write it with their own JWT), as the device
+/// contract: [{ series, mal_id, source_id, source_name, manga_id,
+/// manga_title, cover_url }]. Throws on a failed read.
+export async function loadOrigins(user) {
+  const res = await rest(
+    user,
+    "series_origins?select=series_key,mal_id,source_id,source_name,manga_id,manga_title,cover_url&order=series_key.asc"
+  );
+  if (!res.ok) throw new HttpError(502, "couldn't read series origins");
+  const rows = await res.json().catch(() => null);
+  if (!Array.isArray(rows)) throw new HttpError(502, "couldn't read series origins");
+  const str = (v) => (typeof v === "string" ? v : "");
+  return rows
+    .filter((r) => str(r?.series_key) && str(r?.source_id) && str(r?.manga_id))
+    .map((r) => ({
+      series: r.series_key,
+      mal_id: Number.isInteger(r.mal_id) && r.mal_id > 0 ? r.mal_id : null,
+      source_id: r.source_id,
+      source_name: str(r.source_name),
+      manga_id: r.manga_id,
+      manga_title: str(r.manga_title),
+      cover_url: str(r.cover_url) || null,
+    }));
+}
+
 // --- MAL tokens ---------------------------------------------------------------------
 
 /// Exchange a grant at MAL's token endpoint. Returns the stored token shape.

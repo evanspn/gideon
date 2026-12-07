@@ -7,10 +7,17 @@
 // verified with Supabase Auth; the MAL connection used is the caller's own
 // (row-level security on mal_links). Devices never see a MAL token.
 //
-//   GET    /api/mal-progress               → { linked, username, entries, matches }
+//   GET    /api/mal-progress               → { linked, username, entries, matches, origins }
+//            entries: [{ mal_id, title, chapters_read, status, score,
+//            num_chapters (0 = ongoing), cover_url }] — the whole list, so
+//            every device's Library can show each series, downloaded or not.
 //            matches: [{ series, mal_id, source, confidence }] — which MAL
 //            entry each library series (folder name) is; mal_id null = "not
 //            on MyAnimeList"; [] when the table can't be read.
+//            origins: [{ series, mal_id, source_id, source_name, manga_id,
+//            manga_title, cover_url }] — where a device downloaded each
+//            series from (series_origins, written by devices), so another
+//            device can offer it; [] when the table can't be read.
 //   POST   /api/mal-progress               { updates: [...] } → { results }
 //   POST   /api/mal-progress?action=link   { access_token, refresh_token, expires_in, username }
 //                                            (moves a browser-held connection server-side)
@@ -22,6 +29,7 @@ import {
   HttpError,
   loadLink,
   loadMatches,
+  loadOrigins,
   malFetch,
   saveLink,
   sendError,
@@ -47,7 +55,7 @@ async function pull(user, ctx) {
     const res = await malFetch(
       user,
       ctx,
-      `users/@me/mangalist?fields=list_status&limit=1000&nsfw=true&offset=${offset}`
+      `users/@me/mangalist?fields=list_status,num_chapters&limit=1000&nsfw=true&offset=${offset}`
     );
     if (!res.ok) throw malStatusError(res);
     const d = await res.json().catch(() => ({}));
@@ -61,6 +69,8 @@ async function pull(user, ctx) {
         status: ls.status || "",
         score: ls.score || 0,
         updated_at: ls.updated_at || null,
+        num_chapters: Number.isInteger(e.node.num_chapters) ? e.node.num_chapters : 0,
+        cover_url: e.node.main_picture?.medium || e.node.main_picture?.large || null,
       });
     }
     if (!d.paging?.next || !(d.data || []).length) break;
@@ -161,11 +171,14 @@ export default async function handler(req, res) {
       if (!ctx.link) return res.status(409).json({ error: "not-linked", linked: false });
       // Matches are a convenience for devices: a failed read must never
       // cost the pull itself.
-      const [entries, matches] = await Promise.all([
+      const [entries, matches, origins] = await Promise.all([
         pull(user, ctx),
         loadMatches(user).catch(() => []),
+        loadOrigins(user).catch(() => []),
       ]);
-      return res.status(200).json({ linked: true, username: ctx.link.username, entries, matches });
+      return res
+        .status(200)
+        .json({ linked: true, username: ctx.link.username, entries, matches, origins });
     }
     if (req.method === "DELETE") {
       await deleteLink(user);

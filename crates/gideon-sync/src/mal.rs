@@ -152,6 +152,12 @@ pub struct MalEntry {
     pub status: String,
     #[serde(default)]
     pub score: u32,
+    /// The series' chapter count on MAL; 0 while it is still running.
+    #[serde(default)]
+    pub num_chapters: u32,
+    /// MAL's cover picture, for a series not on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
 }
 
 /// What the server did with one pushed update.
@@ -199,6 +205,11 @@ pub trait MalTransport {
     fn matches(&self) -> Vec<ServerMatch> {
         Vec::new()
     }
+    /// The account's series origins that came with the last pull (see
+    /// [`crate::mal_shelf::SeriesOrigin`]); empty when the transport has none.
+    fn origins(&self) -> Vec<crate::mal_shelf::SeriesOrigin> {
+        Vec::new()
+    }
 }
 
 /// A series ↔ MyAnimeList match the user's account keeps server-side
@@ -212,6 +223,10 @@ pub struct ServerMatch {
     pub mal_id: Option<u32>,
     #[serde(default)]
     pub user: bool,
+    /// An automatic match below the confident threshold (0.75–0.9): used,
+    /// but the reader confirms it before a download rests on it.
+    #[serde(default)]
+    pub flagged: bool,
 }
 
 /// What one [`reconcile`] did.
@@ -227,6 +242,8 @@ pub struct ReconcileReport {
     pub entries: Option<Vec<MalEntry>>,
     /// Per-series matches that came with it.
     pub matches: Vec<ServerMatch>,
+    /// Where each account series was downloaded from.
+    pub origins: Vec<crate::mal_shelf::SeriesOrigin>,
     /// Why the run stopped short, if it did. A push failure means no pull
     /// happened (push-then-pull is the order, always).
     pub error: Option<MalError>,
@@ -270,6 +287,7 @@ pub fn reconcile<T: MalTransport>(transport: &T, pending: &[MalUpdate]) -> Recon
         Ok(entries) => {
             report.entries = Some(entries);
             report.matches = transport.matches();
+            report.origins = transport.origins();
         }
         Err(e) => report.error = Some(e),
     }
@@ -344,6 +362,14 @@ pub struct MalState {
     /// directory (see [`ServerMatch`]).
     #[serde(default)]
     pub matches: BTreeMap<String, ServerMatch>,
+    /// Where the account's series were downloaded from, from the last pull.
+    #[serde(default)]
+    pub origins: Vec<crate::mal_shelf::SeriesOrigin>,
+    /// What this device last published to `series_origins`, by series
+    /// ([`crate::mal_shelf::SeriesOrigin::signature`]), so a sync only
+    /// sends what changed.
+    #[serde(default)]
+    pub origins_sent: BTreeMap<String, String>,
 }
 
 /// The last pulled MAL list, kept beside `progress.json` so a series added
@@ -653,6 +679,7 @@ pub struct SiteTransport {
     access_token: String,
     agent: ureq::Agent,
     matches: std::cell::RefCell<Vec<ServerMatch>>,
+    origins: std::cell::RefCell<Vec<crate::mal_shelf::SeriesOrigin>>,
 }
 
 impl SiteTransport {
@@ -667,6 +694,7 @@ impl SiteTransport {
                 .timeout(std::time::Duration::from_secs(45))
                 .build(),
             matches: std::cell::RefCell::new(Vec::new()),
+            origins: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -770,10 +798,15 @@ pub fn parse_matches(body: &str) -> Vec<ServerMatch> {
                         serde_json::Value::Null => None,
                         id => Some(u32::try_from(id.as_u64().filter(|n| *n > 0)?).ok()?),
                     };
+                    let user = r["source"].as_str() == Some("user");
+                    // Confident is 0.9 and up (web/malmatch.js); a missing
+                    // confidence is an older row or a user pick.
+                    let flagged = !user && r["confidence"].as_f64().is_some_and(|c| c < 0.9);
                     Some(ServerMatch {
                         series,
                         mal_id,
-                        user: r["source"].as_str() == Some("user"),
+                        user,
+                        flagged,
                     })
                 })
                 .collect()
@@ -802,11 +835,16 @@ impl MalTransport for SiteTransport {
         )?;
         let entries = parse_pull(&body)?;
         *self.matches.borrow_mut() = parse_matches(&body);
+        *self.origins.borrow_mut() = crate::mal_shelf::parse_origins(&body);
         Ok(entries)
     }
 
     fn matches(&self) -> Vec<ServerMatch> {
         self.matches.borrow().clone()
+    }
+
+    fn origins(&self) -> Vec<crate::mal_shelf::SeriesOrigin> {
+        self.origins.borrow().clone()
     }
 }
 
@@ -832,6 +870,8 @@ mod tests {
             chapters_read,
             status: "reading".into(),
             score: 0,
+            num_chapters: 0,
+            cover_url: None,
         }
     }
 

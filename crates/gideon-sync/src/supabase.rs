@@ -448,6 +448,25 @@ impl SupabaseTransport {
         Ok(())
     }
 
+    /// Upsert this device's series origins (`series_origins`, migration
+    /// 0008), keyed by the JWT's user and `series_key`.
+    pub fn upsert_series_origins(&self, rows: &serde_json::Value) -> Result<()> {
+        let resp = self
+            .agent
+            .post(
+                &self
+                    .config
+                    .rest_url("series_origins?on_conflict=user_id,series_key"),
+            )
+            .set("apikey", &self.config.anon_key)
+            .set("Authorization", &self.auth_header())
+            .set("Content-Type", "application/json")
+            .set("Prefer", "resolution=merge-duplicates,return=minimal")
+            .send_json(rows.clone());
+        check_ok(resp)?;
+        Ok(())
+    }
+
     /// This user's pending "send to Kobo" titles, newest first. Best-effort:
     /// a transport error just means "no sends to show this sweep".
     pub fn fetch_pending_sends(&self) -> Result<Vec<SendItem>> {

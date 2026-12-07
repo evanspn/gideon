@@ -17,6 +17,8 @@ export function fakeBackend() {
     matches: new Map(),
     // Set to make the mal_matches read fail.
     matchesDown: false,
+    // user id → series_origins rows (written by devices).
+    origins: new Map(),
     // MAL side: access token → MAL account; refresh token → MAL account.
     malAccess: new Map(),
     malRefresh: new Map(),
@@ -97,6 +99,13 @@ export function fakeBackend() {
       if (method === "GET") return json(200, b.matches.get(user) || []);
     }
 
+    // --- PostgREST: series_origins under RLS (reads only, from the API) ---
+    if (url.pathname === "/rest/v1/series_origins") {
+      const user = jwtUser(init);
+      if (!user) return json(401, {});
+      if (method === "GET") return json(200, b.origins.get(user) || []);
+    }
+
     // --- MyAnimeList token endpoint ---
     if (url.hostname === "myanimelist.net" && url.pathname === "/v1/oauth2/token") {
       const p = new URLSearchParams(init.body.toString());
@@ -136,7 +145,15 @@ export function fakeBackend() {
         const all = [...list.entries()];
         const page = all.slice(offset, offset + b.pageSize);
         return json(200, {
-          data: page.map(([id, ls]) => ({ node: { id, title: `Manga ${id}` }, list_status: ls })),
+          data: page.map(([id, ls]) => ({
+            node: {
+              id,
+              title: `Manga ${id}`,
+              ...(b.catalog.has(id) ? { num_chapters: b.catalog.get(id) } : {}),
+              main_picture: { medium: `https://cdn.myanimelist.net/images/manga/${id}.jpg` },
+            },
+            list_status: ls,
+          })),
           paging: offset + b.pageSize < all.length ? { next: "more" } : {},
         });
       }

@@ -92,3 +92,54 @@ create trigger mal_matches_keep_user_pick
 -- Signed-in users only; never anon.
 revoke all on public.mal_matches from anon;
 grant select, insert, update, delete on public.mal_matches to authenticated;
+
+-- Where each library series was downloaded from, per user, so a series on
+-- the reader's MyAnimeList that one device downloaded can be offered for
+-- download on the others (their Library lists the whole MAL list; see
+-- docs/SYNC.md). Devices upsert their own rows with their own JWT
+-- (on_conflict=user_id,series_key); GET /api/mal-progress returns them as
+-- `origins`. No tokens, no content: a source id, the source's manga id and
+-- titles. series_key is the series folder name, as in mal_matches.
+
+create table if not exists public.series_origins (
+    user_id     uuid        not null default auth.uid() references auth.users (id) on delete cascade,
+    series_key  text        not null check (char_length(series_key) between 1 and 1024),
+    mal_id      integer     check (mal_id is null or mal_id > 0),
+    source_id   text        not null check (char_length(source_id) between 1 and 256),
+    source_name text        check (source_name is null or char_length(source_name) <= 256),
+    manga_id    text        not null check (char_length(manga_id) between 1 and 1024),
+    manga_title text        check (manga_title is null or char_length(manga_title) <= 512),
+    cover_url   text        check (cover_url is null or char_length(cover_url) <= 2048),
+    updated_at  timestamptz not null default now(),
+    primary key (user_id, series_key)
+);
+
+alter table public.series_origins enable row level security;
+
+drop policy if exists "series_origins: own select" on public.series_origins;
+create policy "series_origins: own select" on public.series_origins
+    for select using (auth.uid() = user_id);
+
+drop policy if exists "series_origins: own write" on public.series_origins;
+create policy "series_origins: own write" on public.series_origins
+    for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create or replace function public.series_origins_touch()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+    new.updated_at := now();
+    return new;
+end;
+$$;
+
+drop trigger if exists series_origins_touch on public.series_origins;
+create trigger series_origins_touch
+    before update on public.series_origins
+    for each row execute function public.series_origins_touch();
+
+-- Signed-in users only; never anon.
+revoke all on public.series_origins from anon;
+grant select, insert, update, delete on public.series_origins to authenticated;

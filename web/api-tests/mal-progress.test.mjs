@@ -266,3 +266,30 @@ test("a failed matches read returns matches: [] and still pulls the list", async
   assert.deepEqual(res.body.matches, []);
   assert.equal(res.body.entries.length, 1);
 });
+
+// --- the whole list for every device's Library --------------------------------
+
+test("GET carries chapter totals, covers and the caller's series origins only", async () => {
+  await linkAlice();
+  listOf("mal-alice").set(10, { num_chapters_read: 12, status: "reading", score: 0 });
+  listOf("mal-alice").set(11, { num_chapters_read: 0, status: "plan_to_read", score: 0 });
+  b.catalog.set(10, 40);
+  b.origins.set("user-alice", [
+    { series_key: "Ten", mal_id: 10, source_id: "src", source_name: "Src", manga_id: "m10", manga_title: "Ten", cover_url: null },
+    { series_key: "", source_id: "src", manga_id: "bad" },
+  ]);
+  b.origins.set("user-bob", [{ series_key: "Bob's", mal_id: 7, source_id: "s", manga_id: "m" }]);
+  const res = await run({ headers: as("jwt-alice") });
+  assert.equal(res.statusCode, 200);
+  const ten = res.body.entries.find((e) => e.mal_id === 10);
+  assert.equal(ten.num_chapters, 40);
+  assert.equal(ten.cover_url, "https://cdn.myanimelist.net/images/manga/10.jpg");
+  assert.equal(res.body.entries.find((e) => e.mal_id === 11).num_chapters, 0, "ongoing");
+  assert.deepEqual(res.body.origins, [
+    { series: "Ten", mal_id: 10, source_id: "src", source_name: "Src", manga_id: "m10", manga_title: "Ten", cover_url: null },
+  ]);
+  const read = b.calls.find((c) => c.url.includes("/rest/v1/series_origins"));
+  assert.equal(read.init.headers.Authorization, "Bearer jwt-alice");
+  const list = malCalls().find((c) => c.url.includes("mangalist"));
+  assert.ok(list.url.includes("num_chapters"), "asks MAL for chapter totals");
+});

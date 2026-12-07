@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod account;
 pub mod mal;
+pub mod mal_shelf;
 pub mod supabase;
 
 #[derive(Debug, thiserror::Error)]

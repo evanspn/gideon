@@ -416,6 +416,92 @@ impl Account {
         .unwrap_or_default()
     }
 
+    /// The reader's MyAnimeList list as Library entries for the series that
+    /// are NOT on this device (see [`crate::mal_shelf`]). `None` when there
+    /// is no cached list (signed out, never linked, never synced) — the
+    /// Library then shows only what is on the device, as before. Local file
+    /// reads only; safe on the UI thread. Never touches the library.
+    pub fn mal_shelf(&self) -> Option<Vec<crate::mal_shelf::ShelfEntry>> {
+        let list_path = self.dir.join(crate::mal::LIST_FILE);
+        if !list_path.exists() {
+            return None;
+        }
+        let entries = crate::mal::load_list(&list_path);
+        let state = self.mal_state();
+        let on_device: std::collections::BTreeSet<u32> =
+            self.mal_series().iter().map(|(s, _)| s.mal_id).collect();
+        // This device's own records come first: a series downloaded here
+        // once (and since deleted) still knows its source.
+        let mut origins = self.index_origins(false);
+        origins.extend(state.origins.iter().cloned());
+        Some(crate::mal_shelf::build_shelf(
+            &entries,
+            &on_device,
+            &state.matches,
+            &origins,
+        ))
+    }
+
+    /// Where this device's series came from, with the MAL id each maps to:
+    /// those with chapters on the device (`on_device`), or those without.
+    fn index_origins(&self, on_device: bool) -> Vec<crate::mal_shelf::SeriesOrigin> {
+        let library = self.library_dir();
+        let index = SeriesIndex::load(&library);
+        let matches = self.mal_state().matches;
+        index
+            .iter()
+            .filter_map(|(dir, r)| {
+                let here = self.mapped_series(&library, &index, &matches, dir);
+                let has_files = series_chapters(&library, dir, 0).is_some();
+                if has_files != on_device || r.source_id.is_empty() || r.manga_id.is_empty() {
+                    return None;
+                }
+                let mal_id = here
+                    .map(|(s, _)| s.mal_id)
+                    .or_else(|| r.mal_override.filter(|id| *id > 0))
+                    .or_else(|| r.meta.as_ref().and_then(|m| m.mal_id));
+                Some(crate::mal_shelf::SeriesOrigin {
+                    series: dir.to_string(),
+                    mal_id,
+                    source_id: r.source_id.clone(),
+                    source_name: r.source_name.clone(),
+                    manga_id: r.manga_id.clone(),
+                    manga_title: r.manga_title.clone(),
+                    cover_url: r.cover_url.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Where a MyAnimeList entry's cover is cached on this device.
+    pub fn mal_cover_path(&self, mal_id: u32) -> PathBuf {
+        self.dir.join("mal_covers").join(format!("{mal_id}.img"))
+    }
+
+    /// Publish where this device's series came from (`series_origins`), so
+    /// the account's other devices can offer them for download. Sends only
+    /// what changed since the last publish. Best-effort: a project without
+    /// the table answers 404 and nothing else is affected.
+    fn publish_origins(&self, access_token: &str, state: &mut MalState) {
+        let mine = self.index_origins(true);
+        let changed: Vec<crate::mal_shelf::SeriesOrigin> = mine
+            .into_iter()
+            .filter(|o| state.origins_sent.get(&o.series) != Some(&o.signature()))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let transport = SupabaseTransport::new(self.config.clone(), access_token.to_string());
+        match transport.upsert_series_origins(&crate::mal_shelf::origins_rows(&changed)) {
+            Ok(()) => {
+                for o in changed {
+                    state.origins_sent.insert(o.series.clone(), o.signature());
+                }
+            }
+            Err(e) => eprintln!("sync: couldn't publish series origins ({e})"),
+        }
+    }
+
     /// Where MAL says to pick a series up when that chapter isn't on the
     /// device: `Some((chapter number, completed))` when MAL's next chapter
     /// (or, for a completed series, any) isn't among the downloaded files.
@@ -583,6 +669,13 @@ impl Account {
                 .iter()
                 .map(|m| (m.series.clone(), m.clone()))
                 .collect();
+            state.origins = report.origins.clone();
+            // The run may have refreshed the session; use the newest token.
+            let token = self
+                .session()
+                .map(|s| s.access_token)
+                .unwrap_or_else(|| session.access_token.clone());
+            self.publish_origins(&token, &mut state);
             state.save(&state_path).ok();
             let _ = series;
             let plain: Vec<SeriesChapters> =
@@ -742,9 +835,137 @@ mod tests {
                 chapters_read: *n,
                 status: (*status).into(),
                 score: 0,
+                num_chapters: 0,
+                cover_url: None,
             })
             .collect();
         crate::mal::save_list(&acct.dir.join(crate::mal::LIST_FILE), &list).unwrap();
+    }
+
+    fn list_entry(id: u32, title: &str, read: u32, status: &str) -> crate::mal::MalEntry {
+        crate::mal::MalEntry {
+            mal_id: id,
+            title: title.into(),
+            chapters_read: read,
+            status: status.into(),
+            score: 0,
+            num_chapters: 40,
+            cover_url: None,
+        }
+    }
+
+    fn files_in(lib: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for dir in std::fs::read_dir(lib).unwrap().flatten() {
+            if dir.path().is_dir() && !dir.file_name().to_string_lossy().starts_with('.') {
+                for f in std::fs::read_dir(dir.path()).unwrap().flatten() {
+                    out.push(format!(
+                        "{}/{}",
+                        dir.file_name().to_string_lossy(),
+                        f.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn no_cached_list_means_no_mal_entries_in_the_library() {
+        let (_lib, acct) = mal_library();
+        assert_eq!(acct.mal_shelf(), None);
+    }
+
+    #[test]
+    fn the_mal_list_joins_the_library_without_touching_local_files() {
+        let (lib, acct) = mal_library();
+        let before = files_in(lib.path());
+        // 2 is "Matched" and 7 is "Pinned", both on this device; 500 and 501
+        // are not; 3 is "OptedOut"'s metadata id, which the override
+        // says isn't this series — so it is a MAL entry of its own.
+        crate::mal::save_list(
+            &acct.dir.join(crate::mal::LIST_FILE),
+            &[
+                list_entry(2, "Matched", 3, "reading"),
+                list_entry(7, "Pinned", 1, "reading"),
+                list_entry(500, "Far Away", 12, "reading"),
+                list_entry(501, "Someday", 0, "plan_to_read"),
+                list_entry(3, "Other Three", 5, "on_hold"),
+            ],
+        )
+        .unwrap();
+        let shelf = acct.mal_shelf().unwrap();
+        let ids: Vec<u32> = shelf.iter().map(|e| e.mal_id).collect();
+        assert_eq!(ids, vec![500, 3, 501], "only what isn't here, status order");
+        assert_eq!(shelf[0].progress_label(), "Ch 12 of 40");
+
+        // 500 leaves MAL; "Matched" (on this device) does too.
+        crate::mal::save_list(
+            &acct.dir.join(crate::mal::LIST_FILE),
+            &[list_entry(501, "Someday", 0, "reading")],
+        )
+        .unwrap();
+        let shelf = acct.mal_shelf().unwrap();
+        assert_eq!(shelf.len(), 1);
+        assert_eq!(shelf[0].status, "reading", "status follows MAL");
+        assert_eq!(
+            files_in(lib.path()),
+            before,
+            "no local file is ever removed"
+        );
+    }
+
+    #[test]
+    fn an_origin_from_another_device_or_an_old_download_is_offered() {
+        let (lib, acct) = mal_library();
+        crate::mal::save_list(
+            &acct.dir.join(crate::mal::LIST_FILE),
+            &[
+                list_entry(600, "From The Mac", 4, "reading"),
+                list_entry(601, "Deleted Here", 9, "reading"),
+            ],
+        )
+        .unwrap();
+        let mut state = acct.mal_state();
+        state.origins = vec![crate::mal_shelf::SeriesOrigin {
+            series: "From The Mac".into(),
+            mal_id: Some(600),
+            source_id: "src".into(),
+            source_name: "Source".into(),
+            manga_id: "m600".into(),
+            manga_title: "From The Mac".into(),
+            cover_url: None,
+        }];
+        state.save(&acct.mal_state_path()).unwrap();
+        // A series this device downloaded once; its chapters are gone.
+        let mut index = SeriesIndex::load(lib.path());
+        index.record(
+            "Deleted Here",
+            gideon_core::SeriesRef {
+                source_id: "src".into(),
+                source_name: "Source".into(),
+                manga_id: "m601".into(),
+                manga_title: "Deleted Here".into(),
+                meta: Some(gideon_core::SeriesMeta {
+                    mal_id: Some(601),
+                    score: Some(7.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        index.save(lib.path()).unwrap();
+        let shelf = acct.mal_shelf().unwrap();
+        let by = |id: u32| shelf.iter().find(|e| e.mal_id == id).unwrap();
+        assert_eq!(by(600).origin.as_ref().unwrap().manga_id, "m600");
+        assert_eq!(by(601).origin.as_ref().unwrap().manga_id, "m601");
+        assert!(!by(600).needs_pick() && !by(601).needs_pick());
+        // Only series with chapters here are published as this device's.
+        assert!(acct
+            .index_origins(true)
+            .iter()
+            .all(|o| o.series != "Deleted Here"));
     }
 
     fn ten_pages(_: &Path) -> Option<usize> {
@@ -849,6 +1070,7 @@ mod tests {
                 series: "Matched".into(),
                 mal_id: Some(77),
                 user: true,
+                flagged: false,
             },
         );
         state.matches.insert(
@@ -857,6 +1079,7 @@ mod tests {
                 series: "Unmatched".into(),
                 mal_id: Some(88),
                 user: false,
+                flagged: false,
             },
         );
         state.save(&acct.mal_state_path()).unwrap();
