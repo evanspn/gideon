@@ -540,6 +540,11 @@ pub(super) struct DeskState {
     pub pending_key: Option<(DeskKey, Mods)>,
     /// A book is being opened: lay it out for the reading columns.
     pub opening_book: bool,
+    /// Screens Back left, newest last: ⌘] returns to them. Any other way of
+    /// going somewhere clears it, as a browser does.
+    pub forward: Vec<Screen>,
+    /// The next push is ⌘] itself, which must not clear `forward`.
+    pub going_forward: bool,
     /// `DeskPrefs::book_columns == "two"`, read once.
     pub book_two: std::cell::Cell<Option<bool>>,
     /// macOS is in dark mode (the window's theme; false headless).
@@ -575,6 +580,8 @@ impl DeskState {
             counts: (0, 0),
             pending_key: None,
             opening_book: false,
+            forward: Vec::new(),
+            going_forward: false,
             book_two: std::cell::Cell::new(None),
             system_dark: false,
             dark: std::cell::Cell::new(None),
@@ -2527,7 +2534,29 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if matches!(self.screen(), Screen::BookReader { .. }) {
             return self.close_book();
         }
+        if self.stack.len() > 1 {
+            let left = self.screen().clone();
+            if let Some(desk) = self.desk.as_mut() {
+                desk.forward.push(left);
+            }
+        }
         self.pop()
+    }
+
+    /// ⌘]: back to the screen Back just left.
+    pub(super) fn desk_forward(&mut self) -> Result<Flow> {
+        let Some(screen) = self.desk.as_mut().and_then(|d| d.forward.pop()) else {
+            return Ok(Flow::Continue);
+        };
+        if let Some(desk) = self.desk.as_mut() {
+            desk.going_forward = true;
+        }
+        let pushed = self.push(screen);
+        if let Some(desk) = self.desk.as_mut() {
+            desk.going_forward = false;
+        }
+        pushed?;
+        Ok(Flow::Continue)
     }
 
     fn desk_tap_library(&mut self, g: &Geom, x: u32, y: u32) -> Result<Flow> {
@@ -2979,6 +3008,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     'i' if self.desk_library_active() => return self.desk_toggle_inspector(),
                     's' if mods.alt => return self.desk_toggle_sidebar(),
                     '[' => return self.desk_back(),
+                    ']' => return self.desk_forward(),
                     'f' => {
                         if !self.desk_library_active() {
                             let dest =
