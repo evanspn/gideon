@@ -279,18 +279,15 @@ fn author_hint(title: &str) -> Option<String> {
     looks_like_name.then(|| inner.to_string())
 }
 
-/// Pick the entry of a Jikan `/manga?q=` response whose title *is* `query`
-/// (normalised) and return its metadata, or `None` when nothing matches that
-/// strictly.
-///
-/// Novels are dropped the way the web sync drops them: MyAnimeList lists a
-/// manga and its light-novel original under near-identical titles, and the
-/// novel's chapter count and score describe a different work.
+/// [`parse_metadata_match_with`] without an author hint.
+#[cfg(test)]
 pub fn parse_metadata_match(body: &[u8], query: &str) -> Result<Option<SeriesMeta>> {
     parse_metadata_match_with(body, query, None)
 }
 
-/// [`parse_metadata_match`] with an author hint (see [`author_hint`]).
+/// Pick the entry of a Jikan `/manga?q=` response whose title *is* `query`
+/// (normalised) and return its metadata, or `None` when nothing matches
+/// that strictly. `author` is a hint from the folder name ([`author_hint`]).
 ///
 /// A candidate matches when ANY title MyAnimeList has for it — main,
 /// English, Japanese, synonyms, the `titles` list — equals the query once
