@@ -127,8 +127,9 @@ KOReader, does this).
 
 For fast UI iteration, the `desktop` feature runs the real `gideon browse` UI
 in a window on a Mac: the mouse is the finger (click = tap, drag = swipe,
-hold = long-press), Left/Right and PageUp/PageDown turn pages like a
-Bluetooth remote, and Esc or Cmd-W closes, as gideon's own exit does.
+hold = long-press), and the keys a Bluetooth remote sends turn pages —
+Right, Down, PageDown, Space and Enter forward; Left, Up and PageUp back.
+Esc, Cmd-W, Cmd-Q or closing the window closes, as gideon's own exit does.
 
 ```sh
 cargo run -p gideon-app --features desktop --release -- browse --library path/to/manga
@@ -142,11 +143,21 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
 - `--screenshot out.png`: render the first frame headlessly and exit.
   `GIDEON_DESKTOP_CAPTURE=out.png` saves what the live window shows.
 - Settings and sources live in `~/Library/Application Support/gideon`
-  (override with `GIDEON_DATA_DIR`). Any folder of CBZs works as a library;
-  `python3 ci/make_fixture.py path/to/manga` makes a small sample.
-- Battery, frontlight, suspend, Wi-Fi and Bluetooth are stubbed; source
-  fetches use the Mac's network. None of the Kobo device code (framebuffer,
-  evdev, MTK radios, suspend) runs.
+  (override with `GIDEON_DATA_DIR`). That is not where the default
+  (non-desktop) build keeps them (`~/.config/gideon`), so the two builds
+  don't share settings or installed sources unless you point
+  `GIDEON_DATA_DIR` at one of them.
+- Any folder of CBZs works as a library; `python3 ci/make_fixture.py
+  path/to/manga` makes a small sample. Books (EPUBs) go in a `Books/`
+  folder beside the library folder, as on the Kobo.
+- Battery, frontlight and suspend are stubbed. Wi-Fi and Bluetooth are not
+  stubbed but skipped: their code checks for a Kobo (`on_device()`) and does
+  nothing elsewhere, and source fetches use the Mac's network. Don't set
+  `GIDEON_WIFI_FORCE=1` here — it makes the Wi-Fi code run the Kobo's device
+  scripts. None of the Kobo device code (framebuffer, evdev, MTK radios,
+  suspend) runs.
+- "Check for updates" is off: updates are Kobo-only (the updater installs
+  the Kobo ARM build), so rebuild from source instead.
 
 CI uploads an unsigned arm64 build as the `gideon-desktop-macos-arm64`
 artifact. macOS quarantines downloaded binaries: run

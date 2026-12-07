@@ -200,6 +200,13 @@ const HOME_DETAILS: [&str; 5] = [
     "novels for the Kobo's own reader",
     "download the newest gideon",
 ];
+/// The "Check for updates" card's line in a build that cannot update itself
+/// (the desktop window: the updater installs the Kobo ARM binary).
+const UPDATES_UNAVAILABLE_DETAIL: &str = "Kobo-only — rebuild from source";
+/// What "Check for updates" says in such a build.
+const UPDATES_UNAVAILABLE_BODY: &str = "Updates are Kobo-only — rebuild from source.\n\
+     The updater installs the Kobo build of gideon; on this computer, \
+     pull the newest code and rebuild instead.";
 /// A tappable top row shown on Home ONLY when offline (device only): a manual
 /// "scan + reconnect" for the roam-while-idle case, without a battery-draining
 /// background connectivity poll.
@@ -1510,6 +1517,10 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// The most recent global searches (newest first, capped at
     /// [`RECENT_SEARCHES`]) for instant reopen from the search screen.
     recent_searches: Vec<RecentSearch>,
+    /// Whether this build may check for and install updates. Only the Kobo
+    /// build can: the updater swaps the running binary for the Kobo (ARM)
+    /// release, so anywhere else it would leave a binary that cannot run.
+    updates: bool,
 }
 
 /// The last look-ahead request: which chapters of which manga to keep stocked
@@ -1591,7 +1602,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             predownloader: None,
             lookahead: None,
             recent_searches: Vec::new(),
+            updates: true,
         }
+    }
+
+    /// Allow (the default) or refuse in-app updates. The desktop build turns
+    /// them off: the release it would install is the Kobo ARM binary.
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
+    pub fn with_updates(mut self, enabled: bool) -> Self {
+        self.updates = enabled;
+        self
     }
 
     /// Where downloaded books go, overriding the default beside the library.
@@ -1780,9 +1800,23 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.battery.as_ref().and_then(|probe| probe())
     }
 
+    /// Take the display and input back, ending this app. The desktop
+    /// window's Restart builds a fresh app over them (the Kobo re-execs).
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
+    pub fn into_parts(self) -> (D, I) {
+        let Self { display, input, .. } = self;
+        (display, input)
+    }
+
     /// The underlying display (for tests and headless screenshots).
     pub fn display(&self) -> &D {
         &self.display
+    }
+
+    /// Whether this app may check for and install updates.
+    #[cfg(all(test, feature = "desktop", target_os = "macos"))]
+    pub(crate) fn updates_enabled(&self) -> bool {
+        self.updates
     }
 
     #[cfg(test)]
@@ -5736,7 +5770,18 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         })
     }
 
+    /// The message a build without updates shows instead of the updater.
+    fn updates_unavailable(&mut self) -> Result<()> {
+        self.push(Screen::Message {
+            title: "Updates".to_string(),
+            body: UPDATES_UNAVAILABLE_BODY.to_string(),
+        })
+    }
+
     fn check_updates(&mut self) -> Result<()> {
+        if !self.updates {
+            return self.updates_unavailable();
+        }
         self.ensure_online()?;
         self.show_status(&["Checking for updates…"])?;
         let check = match self.gateway.check_updates() {
@@ -5769,6 +5814,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Install the update; on success the app restarts itself in place so
     /// the new version is live immediately (no manual close-and-reopen).
     fn install_update(&mut self) -> Result<Flow> {
+        if !self.updates {
+            // Unreachable through the UI (the check never offers a prompt),
+            // but never stage another platform's binary over this one.
+            self.pop()?; // leave the prompt
+            self.updates_unavailable()?;
+            return Ok(Flow::Continue);
+        }
         self.show_status(&["Downloading update…"])?;
         let body = self
             .gateway
@@ -8294,6 +8346,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             cards.push((HOME_RECONNECT_ROW, "scan and rejoin your network"));
         }
         cards.extend(HOME_ROWS.iter().copied().zip(HOME_DETAILS.iter().copied()));
+        if !self.updates {
+            for card in &mut cards {
+                if card.0 == "Check for updates" {
+                    card.1 = UPDATES_UNAVAILABLE_DETAIL;
+                }
+            }
+        }
         cards
     }
 

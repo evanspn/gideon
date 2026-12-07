@@ -14,6 +14,8 @@
 //!   page keys go through the Bluetooth-remote key table;
 //! * Esc / Cmd-W / closing the window drops the input channel, which ends
 //!   `UiApp::run` with `Exit::Close` — the same exit as the power menu's.
+//!   Cmd-Q (the app menu's Quit) does the same from `exiting`, since AppKit
+//!   ends the process as soon as that returns.
 //!
 //! Device services are stubbed: a fixed battery level, an in-memory
 //! frontlight, no suspend hook (sleep requests and idle suspend are off).
@@ -26,6 +28,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -130,9 +133,22 @@ fn run_app(
     input: DesktopInput,
 ) -> Result<()> {
     let data_dir = data_dir();
-    let saved = gideon_core::Settings::load(&data_dir).unwrap_or_default();
     let display = DesktopDisplay::new(profile.width, profile.height, sink);
-    let gateway = ui::AidokuGateway::new(data_dir.clone());
+    run_until_closed(display, input, |display, input| {
+        build_app(display, input, library, start, &data_dir)
+    })
+}
+
+/// The desktop app, configured from the saved settings.
+fn build_app(
+    display: DesktopDisplay,
+    input: DesktopInput,
+    library: &Path,
+    start: Option<ui::StartScreen>,
+    data_dir: &Path,
+) -> ui::UiApp<DesktopDisplay, DesktopInput, ui::AidokuGateway> {
+    let saved = gideon_core::Settings::load(data_dir).unwrap_or_default();
+    let gateway = ui::AidokuGateway::new(data_dir.to_path_buf());
     let mut app = ui::UiApp::new(display, input, gateway, library.to_path_buf())
         .with_books_dir(ui::books_dir_for(library))
         .with_profile(&saved.active_profile)
@@ -144,21 +160,79 @@ fn run_app(
             brightness: saved.frontlight_brightness.min(100) as u8,
             warmth: saved.frontlight_warmth.min(100) as u8,
         }))
-        .with_settings_dir(data_dir)
+        .with_settings_dir(data_dir.to_path_buf())
         .with_battery(Box::new(|| Some(DESKTOP_BATTERY)))
-        .with_charger(Box::new(|| false));
+        .with_charger(Box::new(|| false))
+        // The updater installs the Kobo ARM release over the running
+        // binary; on a Mac that leaves a binary that cannot exec.
+        .with_updates(false);
     if let Some(start) = start {
         app = app.with_start(start);
     }
     // No sleeper: the desktop never suspends (and so never idle-suspends).
+    app
+}
+
+/// Run the app until it closes. On the Kobo, Restart re-execs the binary
+/// for a fresh app; here the window stays, so the display and input carry
+/// over into an app built from scratch, which lands where a new launch
+/// would (not back on the power menu Restart was chosen from).
+fn run_until_closed<D, I, G>(
+    display: D,
+    input: I,
+    mut build: impl FnMut(D, I) -> ui::UiApp<D, I, G>,
+) -> Result<()>
+where
+    D: gideon_device::Display,
+    I: gideon_device::InputSource,
+    G: ui::SourceGateway,
+{
+    let mut app = build(display, input);
     loop {
         match app.run()? {
-            // On the Kobo this re-execs the binary; here the window stays,
-            // so just run the loop again.
-            ui::Exit::Restart => continue,
+            ui::Exit::Restart => {
+                let (display, input) = app.into_parts();
+                app = build(display, input);
+            }
             ui::Exit::Close => return Ok(()),
         }
     }
+}
+
+/// Run `body` on the app thread. `on_exit` runs when the thread is done
+/// with the app — from a drop guard, so a panic in `body` runs it too and
+/// the window closes promptly instead of waiting on a dead app.
+fn spawn_app_thread<B, N>(body: B, on_exit: N) -> std::io::Result<JoinHandle<Result<()>>>
+where
+    B: FnOnce() -> Result<()> + Send + 'static,
+    N: FnOnce() + Send + 'static,
+{
+    struct OnDrop<N: FnOnce()>(Option<N>);
+    impl<N: FnOnce()> Drop for OnDrop<N> {
+        fn drop(&mut self) {
+            if let Some(on_exit) = self.0.take() {
+                on_exit();
+            }
+        }
+    }
+    std::thread::Builder::new()
+        .name("gideon-app".into())
+        .spawn(move || {
+            let _exit = OnDrop(Some(on_exit));
+            body()
+        })
+}
+
+/// The app thread's outcome once the window is gone. The thread signals
+/// its exit before it has quite finished, so this joins it rather than
+/// trusting `is_finished` — except when `abandoned` (the close grace period
+/// ran out with it still busy), where the process exit ends it instead.
+fn app_thread_result(worker: JoinHandle<Result<()>>, abandoned: bool) -> Result<()> {
+    if abandoned && !worker.is_finished() {
+        eprintln!("gideon: the app was still busy when the window closed; quitting anyway");
+        return Ok(());
+    }
+    worker.join().map_err(|_| anyhow!("app thread panicked"))?
 }
 
 /// `--screenshot`: run the real event loop headless, save the first frame
@@ -171,19 +245,18 @@ fn screenshot_first_frame(
 ) -> Result<()> {
     let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
     let (sender, input) = input_channel();
-    let worker = std::thread::Builder::new()
-        .name("gideon-app".into())
-        .spawn(move || {
+    let worker = spawn_app_thread(
+        move || {
             let sink: FrameSink = Box::new(move |frame| {
                 let _ = frame_tx.send(frame);
             });
             run_app(&library, profile, start, sink, input)
-        })?;
+        },
+        || {},
+    )?;
     let frame = frame_rx.recv_timeout(Duration::from_secs(120));
     drop(sender);
-    let joined = worker
-        .join()
-        .map_err(|_| anyhow!("the app thread panicked"))?;
+    let joined = app_thread_result(worker, false);
     let frame = match frame {
         Ok(frame) => frame,
         Err(_) => {
@@ -245,9 +318,8 @@ fn run_window(
         let shared = shared.clone();
         let frame_proxy = proxy.clone();
         let exit_proxy = proxy.clone();
-        std::thread::Builder::new()
-            .name("gideon-app".into())
-            .spawn(move || {
+        spawn_app_thread(
+            move || {
                 let sink: FrameSink = Box::new(move |frame: Frame| {
                     {
                         let mut s = shared.lock().unwrap();
@@ -261,13 +333,12 @@ fn run_window(
                     }
                     let _ = frame_proxy.send_event(UserEvent::Frame);
                 });
-                let result = run_app(&library, profile, start, sink, input);
-                if let Err(e) = &result {
-                    eprintln!("gideon: {e:#}");
-                }
+                run_app(&library, profile, start, sink, input)
+            },
+            move || {
                 let _ = exit_proxy.send_event(UserEvent::AppExited);
-                result
-            })?
+            },
+        )?
     };
 
     let mut window_app = WindowApp {
@@ -280,23 +351,18 @@ fn run_window(
         surface: None,
         shown: None,
         flash_started: None,
-        pressed: false,
+        contact: None,
         cursor: (0.0, 0.0),
         modifiers: ModifiersState::empty(),
         closing_since: None,
+        worker: Some(worker),
+        grace_expired: false,
+        exit_requested: false,
         capture: std::env::var_os("GIDEON_DESKTOP_CAPTURE").map(PathBuf::from),
         _proxy: proxy,
     };
     event_loop.run_app(&mut window_app)?;
-
-    // The app normally finished first (that is what ends the loop); after a
-    // forced quit it may still be mid-download, and the process exit ends it.
-    if worker.is_finished() {
-        worker
-            .join()
-            .map_err(|_| anyhow!("the app thread panicked"))??;
-    }
-    Ok(())
+    window_app.finish()
 }
 
 struct WindowApp {
@@ -312,12 +378,19 @@ struct WindowApp {
     shown: Option<Frame>,
     /// When the current `--eink` flash began.
     flash_started: Option<Instant>,
-    /// Left mouse button held: a finger on the panel.
-    pressed: bool,
+    /// Left mouse button held: a finger on the panel, at this panel point.
+    contact: Option<(u32, u32)>,
     /// Last cursor position, in window pixels.
     cursor: (f64, f64),
     modifiers: ModifiersState,
     closing_since: Option<Instant>,
+    /// The app thread, until its result is collected.
+    worker: Option<JoinHandle<Result<()>>>,
+    /// The close grace period ran out with the app still busy.
+    grace_expired: bool,
+    /// We asked the event loop to exit (as opposed to AppKit terminating
+    /// the app from its Quit menu item).
+    exit_requested: bool,
     /// `GIDEON_DESKTOP_CAPTURE=out.png`: save every presented window buffer.
     capture: Option<PathBuf>,
     _proxy: EventLoopProxy<UserEvent>,
@@ -356,7 +429,59 @@ fn remote_key(code: KeyCode) -> Option<u16> {
     })
 }
 
+/// What a left-button change means to the app. `contact` is the finger
+/// on the panel (its last point), if any. A release outside the window can
+/// get lost, leaving a contact stuck down; the next press then lifts it
+/// first, so that press starts a gesture of its own.
+fn left_button(
+    contact: &mut Option<(u32, u32)>,
+    state: ElementState,
+    at: (u32, u32),
+) -> Vec<PointerEvent> {
+    let (x, y) = at;
+    match state {
+        ElementState::Pressed => {
+            let mut events = Vec::new();
+            if let Some((lx, ly)) = contact.take() {
+                events.push(PointerEvent::Up { x: lx, y: ly });
+            }
+            *contact = Some(at);
+            events.push(PointerEvent::Down { x, y });
+            events
+        }
+        ElementState::Released => match contact.take() {
+            Some(_) => vec![PointerEvent::Up { x, y }],
+            None => Vec::new(),
+        },
+    }
+}
+
+/// Wait up to `grace` for the app thread to finish; true if it did.
+fn wait_for_app(worker: &JoinHandle<Result<()>>, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    while !worker.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 impl WindowApp {
+    /// The app thread's result, once the event loop is done.
+    fn finish(&mut self) -> Result<()> {
+        match self.worker.take() {
+            Some(worker) => app_thread_result(worker, self.grace_expired),
+            None => Ok(()),
+        }
+    }
+
+    fn exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.exit_requested = true;
+        event_loop.exit();
+    }
+
     fn send(&self, event: PointerEvent) {
         if let Some(sender) = &self.sender {
             sender.send(event);
@@ -524,7 +649,7 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                     self.schedule(event_loop);
                 }
             }
-            UserEvent::AppExited => event_loop.exit(),
+            UserEvent::AppExited => self.exit(event_loop),
         }
     }
 
@@ -532,7 +657,8 @@ impl ApplicationHandler<UserEvent> for WindowApp {
         if let StartCause::ResumeTimeReached { .. } = cause {
             if let Some(since) = self.closing_since {
                 if since.elapsed() >= CLOSE_GRACE {
-                    event_loop.exit();
+                    self.grace_expired = true;
+                    self.exit(event_loop);
                 }
                 return;
             }
@@ -543,6 +669,30 @@ impl ApplicationHandler<UserEvent> for WindowApp {
         }
     }
 
+    /// The loop is ending. Normally because we asked (the app exited, or
+    /// the grace period ran out); but the default macOS app menu's Quit
+    /// (Cmd-Q, or Quit from the Dock) goes to `NSApplication terminate:`,
+    /// which ends the process right after this returns — `run_app` never
+    /// returns, so nothing after it runs. Give the app the same close and
+    /// grace period here, and exit with its result.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.exit_requested {
+            return;
+        }
+        self.sender = None;
+        if let Some(worker) = &self.worker {
+            self.grace_expired = !wait_for_app(worker, CLOSE_GRACE);
+        }
+        let code = match self.finish() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error: {e:?}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => self.close(event_loop),
@@ -550,8 +700,9 @@ impl ApplicationHandler<UserEvent> for WindowApp {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
-                if self.pressed {
+                if self.contact.is_some() {
                     let (x, y) = self.panel_point();
+                    self.contact = Some((x, y));
                     self.send(PointerEvent::Move { x, y });
                 }
             }
@@ -560,17 +711,9 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                let (x, y) = self.panel_point();
-                match state {
-                    ElementState::Pressed if !self.pressed => {
-                        self.pressed = true;
-                        self.send(PointerEvent::Down { x, y });
-                    }
-                    ElementState::Released if self.pressed => {
-                        self.pressed = false;
-                        self.send(PointerEvent::Up { x, y });
-                    }
-                    _ => {}
+                let at = self.panel_point();
+                for event in left_button(&mut self.contact, state, at) {
+                    self.send(event);
                 }
             }
             WindowEvent::KeyboardInput {
@@ -602,6 +745,161 @@ impl ApplicationHandler<UserEvent> for WindowApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desktop_app_is_built_without_updates() {
+        // Its updater would install the Kobo ARM binary over this one.
+        let dir = tempfile::tempdir().unwrap();
+        let (_sender, input) = input_channel();
+        let display = DesktopDisplay::new(600, 800, Box::new(|_| {}));
+        let app = build_app(display, input, dir.path(), None, dir.path());
+        assert!(!app.updates_enabled());
+    }
+
+    #[test]
+    fn restart_builds_a_fresh_app_that_lands_on_the_landing_screen() {
+        // The power menu's Restart: on the Kobo a re-exec, here a new app
+        // over the same display and input. Re-running the old app instead
+        // repainted the power menu it was chosen from.
+        use gideon_device::{FakeInput, UiEvent};
+        let (w, h) = (600, 800);
+        let l = ui::UiLayout::new(w, h);
+        let events = vec![
+            // The power icon, top right of the landing screen (Today)…
+            UiEvent::Tap {
+                x: w - 2,
+                y: l.title_h / 2,
+            },
+            // …then its Restart row (row 0 is Wi-Fi, 2 is Close).
+            UiEvent::Tap {
+                x: w / 2,
+                y: l.row_top(1) + l.row_h / 2,
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("Manga");
+        std::fs::create_dir_all(&library).unwrap();
+        let (tx, rx) = mpsc::channel::<Frame>();
+        let sink: FrameSink = Box::new(move |f| {
+            let _ = tx.send(f);
+        });
+        let display = DesktopDisplay::new(w, h, sink);
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut builds = Vec::new();
+        run_until_closed(display, FakeInput::new(events), |display, input| {
+            frames.extend(rx.try_iter());
+            builds.push(frames.len());
+            ui::UiApp::new(
+                display,
+                input,
+                ui::AidokuGateway::new(dir.path().join("data")),
+                library.clone(),
+            )
+            .with_books_dir(dir.path().join("Books"))
+            .with_settings_dir(dir.path().join("data"))
+            .with_clock(|| 1_700_000_000)
+        })
+        .unwrap();
+        frames.extend(rx.try_iter());
+
+        assert_eq!(builds.len(), 2, "Restart built a second app");
+        let restarted = builds[1];
+        assert!(restarted >= 2 && restarted < frames.len(), "{builds:?}");
+        let first = &frames[0];
+        let menu = &frames[restarted - 1];
+        let after = &frames[restarted];
+        assert_ne!(menu.pixels, first.pixels, "the power menu was on screen");
+        assert_eq!(
+            after.pixels, first.pixels,
+            "the first frame after Restart is the landing screen, not the power menu"
+        );
+        assert_eq!(after.mode, RefreshMode::Full);
+    }
+
+    #[test]
+    fn an_app_error_reaches_the_exit_code_even_when_signalled_before_the_thread_ends() {
+        // The exit signal fires while the thread is still unwinding out of
+        // its closure; checking `is_finished` at that moment used to drop
+        // the error and exit 0.
+        let (tx, rx) = mpsc::channel();
+        let worker = spawn_app_thread(
+            || Err(anyhow!("library vanished")),
+            move || {
+                let _ = tx.send(());
+                // Keep the thread alive past the signal, as a slow unwind would.
+                std::thread::sleep(Duration::from_millis(100));
+            },
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!worker.is_finished(), "still running when signalled");
+        let err = app_thread_result(worker, false).unwrap_err();
+        assert!(format!("{err:#}").contains("library vanished"), "{err:#}");
+    }
+
+    #[test]
+    fn a_panicking_app_still_closes_the_window_and_fails() {
+        let (tx, rx) = mpsc::channel();
+        let worker = spawn_app_thread(
+            || panic!("boom (expected by this test)"),
+            move || {
+                let _ = tx.send(());
+            },
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the exit signal fires on panic, so the window closes");
+        let err = app_thread_result(worker, false).unwrap_err();
+        assert_eq!(err.to_string(), "app thread panicked");
+    }
+
+    #[test]
+    fn a_clean_exit_and_an_abandoned_busy_app_both_succeed() {
+        let worker = spawn_app_thread(|| Ok(()), || {}).unwrap();
+        assert!(app_thread_result(worker, false).is_ok());
+
+        // Past the grace period with the app still busy: quit anyway.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let busy = spawn_app_thread(
+            move || {
+                let _ = release_rx.recv();
+                Err(anyhow!("too late to matter"))
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(!wait_for_app(&busy, Duration::from_millis(20)));
+        assert!(app_thread_result(busy, true).is_ok());
+        drop(release_tx);
+    }
+
+    #[test]
+    fn a_lost_mouse_up_is_released_before_the_next_press() {
+        let mut contact = None;
+        assert_eq!(
+            left_button(&mut contact, ElementState::Pressed, (10, 20)),
+            vec![PointerEvent::Down { x: 10, y: 20 }]
+        );
+        // The release happened outside the window and never arrived; the
+        // finger was last seen at (40, 50).
+        contact = Some((40, 50));
+        assert_eq!(
+            left_button(&mut contact, ElementState::Pressed, (300, 400)),
+            vec![
+                PointerEvent::Up { x: 40, y: 50 },
+                PointerEvent::Down { x: 300, y: 400 }
+            ]
+        );
+        assert_eq!(
+            left_button(&mut contact, ElementState::Released, (305, 401)),
+            vec![PointerEvent::Up { x: 305, y: 401 }]
+        );
+        // A stray release with nothing down is ignored.
+        assert_eq!(
+            left_button(&mut contact, ElementState::Released, (1, 1)),
+            vec![]
+        );
+    }
 
     #[test]
     fn eink_flash_goes_black_then_white_then_shows_the_frame() {

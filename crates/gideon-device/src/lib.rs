@@ -5,12 +5,14 @@
 //! * [`MemoryDisplay`] — in-memory, used by tests and headless rendering.
 //! * `KoboDisplay` (feature `kobo`) — Linux framebuffer with mxcfb e-ink
 //!   refresh ioctls, for actual Kobo hardware.
-//! * [`desktop::DesktopDisplay`] — hands frames to a desktop window (the
-//!   macOS build in gideon-app's `desktop` feature).
+//! * `desktop::DesktopDisplay` — hands frames to a desktop window (the
+//!   macOS build in gideon-app's `desktop` feature). Compiled on macOS (and
+//!   in tests) only, so it never ships in the Kobo library.
 
 use gideon_render::{GrayPage, RgbPage};
 
 pub mod bluetooth;
+#[cfg(any(test, target_os = "macos"))]
 pub mod desktop;
 pub mod gesture;
 pub mod input;
@@ -274,6 +276,10 @@ pub(crate) fn overlay_into(
 
 /// Like [`blit_into`], but for packed RGB (3 bytes per pixel) buffers.
 /// Same window/centering/padding semantics as the grayscale version.
+#[cfg_attr(
+    not(any(test, feature = "kobo", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) fn blit_rgb_into(
     buffer: &mut [u8],
     screen_w: u32,

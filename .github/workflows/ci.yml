@@ -134,7 +134,9 @@ jobs:
           ./target/debug/gideon library /tmp/manga | grep -F "(page 2/3)"
 
   # The macOS desktop window build (`desktop` feature): fast UI iteration on
-  # a Mac. Compiles the window backend, runs the suite with it on, renders
+  # a Mac. Lints and tests the two crates the feature touches (gideon-app and
+  # gideon-device, whose gesture tests now run here too; the rest of the
+  # workspace is platform-neutral and covered by the Linux jobs), renders
   # the first frame headlessly as a smoke test, and uploads an unsigned
   # arm64 binary. It exercises none of the Kobo device paths.
   desktop:
@@ -153,10 +155,10 @@ jobs:
         if: needs.changes.outputs.code == 'true'
       - name: Clippy (desktop feature)
         if: needs.changes.outputs.code == 'true'
-        run: cargo clippy --workspace --all-targets --features gideon-app/desktop -- -D warnings
+        run: cargo clippy -p gideon-app -p gideon-device --all-targets --features gideon-app/desktop -- -D warnings
       - name: Run tests (desktop feature)
         if: needs.changes.outputs.code == 'true'
-        run: cargo test --workspace --features gideon-app/desktop
+        run: cargo test -p gideon-device -p gideon-app --features gideon-app/desktop
       - name: Build release binary
         if: needs.changes.outputs.code == 'true'
         run: cargo build -p gideon-app --features desktop --release
@@ -169,6 +171,9 @@ jobs:
           sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/first-frame.png" | tee "$RUNNER_TEMP/dims.txt"
           grep -q 'pixelWidth: 1264' "$RUNNER_TEMP/dims.txt"
           grep -q 'pixelHeight: 1680' "$RUNNER_TEMP/dims.txt"
+          # The right size is not enough: a blank (one-colour) frame passes
+          # that. Require real content.
+          python3 ci/png_colors.py "$RUNNER_TEMP/first-frame.png" --min 16
       - name: Package
         if: needs.changes.outputs.code == 'true'
         run: |
