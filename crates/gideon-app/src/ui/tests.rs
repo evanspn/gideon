@@ -81,6 +81,8 @@ struct FakeGateway {
     covers: std::cell::Cell<usize>,
     /// Source ids passed to `uninstall_source`, in order.
     uninstalled: RefCell<Vec<String>>,
+    /// Chapter ids passed to `download_chapter`, in order.
+    downloaded: RefCell<Vec<String>>,
     /// OPDS catalogues the Books card shows.
     catalogs: Vec<gideon_core::BookCatalog>,
     /// Canned HTTP bodies the book methods run the REAL OPDS client over —
@@ -112,6 +114,7 @@ impl Default for FakeGateway {
             dmg_downloads: std::cell::Cell::new(0),
             covers: std::cell::Cell::new(0),
             uninstalled: RefCell::new(Vec::new()),
+            downloaded: RefCell::new(Vec::new()),
             catalogs: Vec::new(),
             web: gideon_sources::FakeFetcher::new(),
         }
@@ -185,10 +188,11 @@ impl SourceGateway for FakeGateway {
         &self,
         _source_id: &str,
         _manga_id: &str,
-        _chapter_id: &str,
+        chapter_id: &str,
         library: &Path,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<PathBuf> {
+        self.downloaded.borrow_mut().push(chapter_id.to_string());
         let download = self
             .download
             .as_ref()
@@ -1613,7 +1617,7 @@ fn library_paginates_with_prev_next() {
     app.run().unwrap();
 
     // Two pages: next, next (clamped), prev -> page 0.
-    let Screen::Library { page, items } = app.screen() else {
+    let Screen::Library { page, items, .. } = app.screen() else {
         panic!("expected library screen");
     };
     eprintln!(
@@ -14803,4 +14807,197 @@ fn shelf_view_tap_on_a_cover_cell_opens_that_series() {
     app.run().unwrap();
 
     assert_eq!(opened_chapters(&lib), vec![order[2].clone()]);
+}
+
+// --- the Library lists the MyAnimeList list ---
+
+/// A signed-in, linked device's cached MyAnimeList list: "Tidewater Saga"
+/// (12 of 40 read, its source known from another device) and "Second
+/// Spring" (no source known), neither on this device.
+fn write_mal_cache(lib: &Path, extra: &[(u32, &str)]) {
+    let gideon = lib.join(".gideon");
+    std::fs::create_dir_all(&gideon).unwrap();
+    let mut list = vec![
+        serde_json::json!({"mal_id": 9101, "title": "Tidewater Saga", "chapters_read": 12,
+            "status": "reading", "score": 0, "num_chapters": 40}),
+        serde_json::json!({"mal_id": 9104, "title": "Second Spring", "chapters_read": 0,
+            "status": "plan_to_read", "score": 0, "num_chapters": 18}),
+    ];
+    for (id, title) in extra {
+        list.push(
+            serde_json::json!({"mal_id": id, "title": title, "chapters_read": 1,
+            "status": "reading", "score": 0, "num_chapters": 5}),
+        );
+    }
+    std::fs::write(
+        gideon.join("mal_list.json"),
+        serde_json::to_vec(&list).unwrap(),
+    )
+    .unwrap();
+    let state = serde_json::json!({"linked": true, "baselined": true, "origins": [
+        {"series": "Tidewater Saga", "mal_id": 9101, "source_id": "src", "source_name": "Src",
+         "manga_id": "tide", "manga_title": "Tidewater Saga"}
+    ]});
+    std::fs::write(
+        gideon.join("mal_state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+}
+
+fn mal_entries(app: &UiApp<MemoryDisplay, FakeInput, FakeGateway>) -> Vec<MalItem> {
+    let Screen::Library { mal, .. } = app.screen() else {
+        panic!("expected the library");
+    };
+    mal.clone()
+}
+
+#[test]
+fn the_library_lists_mal_entries_that_are_not_on_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_cbz(&lib.join("Local/Chapter 1.cbz"), 2);
+    write_mal_cache(&lib, &[]);
+    let mut app = app(&lib, FakeGateway::default(), vec![tap_nav(0)]);
+    app.run().unwrap();
+    let mal = mal_entries(&app);
+    let titles: Vec<_> = mal.iter().map(|e| e.title.as_str()).collect();
+    assert_eq!(titles, ["Tidewater Saga", "Second Spring"]);
+    assert_eq!(mal[0].progress_label(), "Ch 12 of 40");
+    assert!(!mal[0].needs_pick());
+    assert!(mal[1].needs_pick(), "no source known: the picker");
+    // The local series is still there, and nothing was fetched.
+    let Screen::Library { items, .. } = app.screen() else {
+        unreachable!()
+    };
+    assert_eq!(items.len(), 1);
+    assert!(app.gateway.downloaded.borrow().is_empty());
+}
+
+#[test]
+fn opening_a_mal_entry_raises_its_sheet_partially_and_cancel_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    std::fs::create_dir_all(&lib).unwrap();
+    write_mal_cache(&lib, &[]);
+    let mut app = app(&lib, FakeGateway::default(), vec![tap_nav(0)]);
+    app.run().unwrap();
+    let entry = mal_entries(&app)[0].clone();
+    let before = app.display().flushes.len();
+    app.open_mal_sheet(entry.clone()).unwrap();
+    // A sheet over a list that does not move: no flash.
+    assert_eq!(&app.display().flushes[before..], [RefreshMode::Partial]);
+    assert!(matches!(app.sheet, Some(Sheet::MalEntry { .. })));
+    let rows = mal_library::mal_sheet_rows(&entry);
+    assert_eq!(rows[0].0, "Download chapter 13");
+    // Cancel (the last row) reveals the list: Full, as every dismissal.
+    let before = app.display().flushes.len();
+    app.tap_mal_sheet(rows.len() - 1, entry).unwrap();
+    assert_eq!(&app.display().flushes[before..], [RefreshMode::Full]);
+    assert!(app.sheet.is_none());
+    assert!(
+        app.gateway.downloaded.borrow().is_empty(),
+        "nothing downloads"
+    );
+}
+
+#[test]
+fn download_from_a_mal_entry_fetches_the_mal_chapter_and_links_the_series() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    std::fs::create_dir_all(&lib).unwrap();
+    write_mal_cache(&lib, &[]);
+    let gateway = FakeGateway {
+        chapters: (1..=20)
+            .rev()
+            .map(|n| ChapterEntry {
+                id: format!("c{n}"),
+                num: Some(n as f32),
+                title: None,
+                lang: Some("en".into()),
+            })
+            .collect(),
+        download: Some(Box::new(|library, _| {
+            let path = library.join("Tidewater Saga/Chapter 13.cbz");
+            make_cbz(&path, 2);
+            Ok(path)
+        })),
+        ..FakeGateway::default()
+    };
+    let mut app = app(&lib, gateway, vec![tap_nav(0)]);
+    app.run().unwrap();
+    let entry = mal_entries(&app)[0].clone();
+    app.open_mal_sheet(entry.clone()).unwrap();
+    app.tap_mal_sheet(0, entry).unwrap();
+    // Only MAL's next chapter: 13, not chapter 1 and not the whole series.
+    assert_eq!(*app.gateway.downloaded.borrow(), ["c13"]);
+    assert!(lib.join("Tidewater Saga/Chapter 13.cbz").exists());
+    // The series is pinned to the MAL entry it was opened from.
+    let index = gideon_core::SeriesIndex::load(&lib);
+    assert_eq!(
+        index.get("Tidewater Saga").and_then(|r| r.mal_override),
+        Some(9101)
+    );
+    assert!(app.mal_link.is_none());
+    // Back on the Library, it is now a local series, not a MAL entry.
+    let titles: Vec<_> = mal_entries(&app).into_iter().map(|e| e.title).collect();
+    assert_eq!(titles, ["Second Spring"]);
+}
+
+#[test]
+fn find_a_source_for_an_unmatched_mal_entry_searches_its_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    std::fs::create_dir_all(&lib).unwrap();
+    write_mal_cache(&lib, &[]);
+    let gateway = FakeGateway {
+        installed: RefCell::new(vec![SourceEntry {
+            id: "src".into(),
+            name: "Src".into(),
+        }]),
+        ..FakeGateway::default()
+    };
+    let mut app = app(&lib, gateway, vec![tap_nav(0)]);
+    app.run().unwrap();
+    let entry = mal_entries(&app)[1].clone();
+    assert_eq!(
+        mal_library::mal_sheet_rows(&entry)[0].0,
+        "Find a source\u{2026}"
+    );
+    app.tap_mal_sheet(0, entry).unwrap();
+    assert!(app
+        .gateway
+        .searches
+        .borrow()
+        .iter()
+        .any(|q| q == "Second Spring"));
+    assert_eq!(app.mal_link, Some(9104));
+    assert!(app.gateway.downloaded.borrow().is_empty());
+}
+
+#[test]
+fn a_new_mal_list_refreshes_the_library_full_only_when_it_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_cbz(&lib.join("Local/Chapter 1.cbz"), 2);
+    write_mal_cache(&lib, &[]);
+    let mut app = app(&lib, FakeGateway::default(), vec![tap_nav(0)]);
+    app.run().unwrap();
+    // A sync lands the same list: no repaint at all.
+    app.mal_list_seen = u64::MAX;
+    let before = app.display().flushes.len();
+    app.refresh_mal_if_new().unwrap();
+    assert_eq!(app.display().flushes.len(), before);
+    // One added on MAL: the rows move, so Full.
+    write_mal_cache(&lib, &[(9200, "Added Later")]);
+    app.mal_list_seen = u64::MAX;
+    app.refresh_mal_if_new().unwrap();
+    assert_eq!(&app.display().flushes[before..], [RefreshMode::Full]);
+    assert_eq!(mal_entries(&app).len(), 3);
+    // Removed from MAL: its entry goes, the local files stay.
+    std::fs::write(lib.join(".gideon/mal_list.json"), b"[]").unwrap();
+    app.mal_list_seen = u64::MAX;
+    app.refresh_mal_if_new().unwrap();
+    assert!(mal_entries(&app).is_empty());
+    assert!(lib.join("Local/Chapter 1.cbz").exists());
 }

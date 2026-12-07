@@ -41,6 +41,9 @@ const RULE: [u8; 3] = [0xCC, 0xCC, 0xCC];
 /// Black. Text is drawn in it at every size, in every theme.
 const INK: [u8; 3] = [0x00, 0x00, 0x00];
 
+/// The paper under a remote bar's hatching.
+const PAPER: [u8; 3] = [0xFF, 0xFF, 0xFF];
+
 /// The colours one profile spends, by role rather than by hue, so a widget
 /// asks for "the chip tint" and gets whatever this profile uses for it.
 ///
@@ -343,6 +346,87 @@ fn draw_chip(
     chip_w
 }
 
+/// An outlined chip: a 1px ink frame on the paper with the label inside,
+/// for states that are about somewhere else (a MyAnimeList entry not on
+/// this device). Same sizing contract as [`draw_chip`].
+#[allow(clippy::too_many_arguments)]
+fn draw_outline_chip(
+    canvas: &mut RgbPage,
+    layer: &mut GrayPage,
+    clip: &Clip,
+    x: u32,
+    y: u32,
+    avail: u32,
+    h: u32,
+    text: &str,
+    px: f32,
+) -> u32 {
+    let pad = scaled(px, 0.45, 2);
+    let min_w = pad * 2 + scaled(px, 0.6, 3);
+    if avail < min_w || h < 2 || text.is_empty() {
+        return 0;
+    }
+    let label_w = measure_text(px, text, false);
+    let chip_w = (label_w + pad * 2).min(avail);
+    stroke_box(canvas, clip, x, y, chip_w, h, INK);
+    draw_text(
+        layer,
+        (x + pad).saturating_sub(clip.x0),
+        center_y(y, h, px).saturating_sub(clip.y0),
+        px,
+        text,
+        chip_w - pad * 2,
+        false,
+    );
+    chip_w
+}
+
+/// A 1px frame.
+fn stroke_box(canvas: &mut RgbPage, clip: &Clip, x: u32, y: u32, w: u32, h: u32, c: [u8; 3]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    fill_rect(canvas, clip, x, y, w, 1, c);
+    fill_rect(canvas, clip, x, y + h - 1, w, 1, c);
+    fill_rect(canvas, clip, x, y, 1, h, c);
+    fill_rect(canvas, clip, x + w - 1, y, 1, h, c);
+}
+
+/// MyAnimeList's progress for a series not on this device: an ink outline
+/// with a diagonally hatched run. Hatching (not a lighter fill) so it
+/// differs from a local bar on a mono panel too.
+#[allow(clippy::too_many_arguments)]
+fn draw_remote_progress(
+    canvas: &mut RgbPage,
+    clip: &Clip,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    pct: f32,
+    t: &Theme,
+) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    let pct = if pct.is_finite() {
+        pct.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    fill_rect(canvas, clip, x, y, w, h, PAPER);
+    let filled = (w as f32 * pct) as u32;
+    let stripe = (h / 2).max(2);
+    for dy in 0..h {
+        for dx in 0..filled.min(w) {
+            if ((dx + dy) / stripe).is_multiple_of(2) {
+                fill_rect(canvas, clip, x + dx, y + dy, 1, 1, t.bar);
+            }
+        }
+    }
+    stroke_box(canvas, clip, x, y, w, h, INK);
+}
+
 /// A progress bar: a grey track with a filled run, and a 1px ink underline
 /// when the series is finished.
 ///
@@ -494,6 +578,12 @@ pub struct LibraryRow<'a> {
     pub pct: f32,
     pub next: &'a str,
     pub finished: bool,
+    /// A series on the reader's MyAnimeList that is not on this device.
+    /// Drawn by form, not colour, so it reads on a mono panel: the status
+    /// and the `genres` slot become outlined chips (no fill) and the bar is
+    /// an outlined track with a hatched run — "progress from MAL, nothing
+    /// here".
+    pub remote: bool,
 }
 
 /// One row of the library list: title and recency on the first line,
@@ -603,7 +693,39 @@ pub fn draw_library_row(
     let chips_right = dl_x.saturating_sub(gap).max(cx);
 
     if let Some(status) = row.status {
-        let used = draw_chip(
+        let used = if row.remote {
+            draw_outline_chip(
+                canvas,
+                &mut layer,
+                &clip,
+                cx,
+                chip_y,
+                chips_right.saturating_sub(cx),
+                chip_h,
+                status,
+                small,
+            )
+        } else {
+            draw_chip(
+                canvas,
+                &mut layer,
+                &clip,
+                cx,
+                chip_y,
+                chips_right.saturating_sub(cx),
+                chip_h,
+                status,
+                small,
+                t.status_tint,
+            )
+        };
+        if used > 0 {
+            cx += used + gap / 2;
+        }
+    }
+    if row.remote && !row.genres.is_empty() {
+        // "not downloaded": a second outlined chip, the row's marker.
+        draw_outline_chip(
             canvas,
             &mut layer,
             &clip,
@@ -611,13 +733,9 @@ pub fn draw_library_row(
             chip_y,
             chips_right.saturating_sub(cx),
             chip_h,
-            status,
+            row.genres,
             small,
-            t.status_tint,
         );
-        if used > 0 {
-            cx += used + gap / 2;
-        }
     }
     // Genres are plain text, not a second chip. Two tinted pills a single
     // luma level apart read as one smear at 150ppi, and on a panel without a
@@ -625,7 +743,7 @@ pub fn draw_library_row(
     // separate by FORM: the status is a filled chip because it is one of a
     // few fixed states, the genres are a line of words because they are a
     // list.
-    if !row.genres.is_empty() {
+    if !row.remote && !row.genres.is_empty() {
         let room = chips_right.saturating_sub(cx);
         if room > 0 {
             draw_text(
@@ -644,17 +762,30 @@ pub fn draw_library_row(
     let b2 = y + band * 2;
     let bar_h = scaled(text_px, 0.32, 6);
     let bar_w = (avail * 2 / 5).max(1);
-    draw_progress(
-        canvas,
-        &clip,
-        x0,
-        center_y(b2, band, bar_h as f32),
-        bar_w,
-        bar_h,
-        row.pct,
-        row.finished,
-        t,
-    );
+    if row.remote {
+        draw_remote_progress(
+            canvas,
+            &clip,
+            x0,
+            center_y(b2, band, bar_h as f32),
+            bar_w,
+            bar_h,
+            row.pct,
+            t,
+        );
+    } else {
+        draw_progress(
+            canvas,
+            &clip,
+            x0,
+            center_y(b2, band, bar_h as f32),
+            bar_w,
+            bar_h,
+            row.pct,
+            row.finished,
+            t,
+        );
+    }
 
     let tx = x0 + bar_w + gap;
     let next_w = measure_text(small, row.next, false).min(avail / 3);
@@ -1226,6 +1357,7 @@ mod tests {
             pct: 0.49,
             next: "Ch. 105",
             finished: false,
+            remote: false,
         }
     }
 
@@ -2357,6 +2489,50 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_remote_row_is_marked_by_form_not_fill() {
+        // A MyAnimeList entry not on the device: no tinted status chip, and
+        // a hatched bar (many ink/bar changes along a line) where a local
+        // row has a solid run. Holds in every theme, mono included.
+        let (w, h) = (900, 150);
+        for (name, t) in THEMES {
+            let draw = |remote: bool| {
+                let mut c = RgbPage::new_white(w, h);
+                let r = LibraryRow { remote, ..row() };
+                draw_library_row(&mut c, 0, 0, w, h, &r, 20.0, &t);
+                c
+            };
+            let (local, remote) = (draw(false), draw(true));
+            let count = |c: &RgbPage, rgb: [u8; 3]| {
+                (0..h)
+                    .flat_map(|y| (0..w).map(move |x| (x, y)))
+                    .filter(|&(x, y)| c.pixel(x, y) == rgb)
+                    .count()
+            };
+            if t.status_tint != [0xFF; 3] {
+                // A stray anti-aliased text pixel may match; a filled chip
+                // is hundreds.
+                let (l, r) = (count(&local, t.status_tint), count(&remote, t.status_tint));
+                assert!(l > 100, "{name}: local chip");
+                assert!(r * 20 < l, "{name}: remote chip filled ({r} vs {l})");
+            }
+            let changes = |c: &RgbPage| {
+                (h * 2 / 3..h)
+                    .map(|y| {
+                        (1..w)
+                            .filter(|&x| (c.pixel(x, y) == t.bar) != (c.pixel(x - 1, y) == t.bar))
+                            .count()
+                    })
+                    .max()
+                    .unwrap_or(0)
+            };
+            assert!(
+                changes(&remote) > 4 * changes(&local).max(2),
+                "{name}: remote bar is not hatched"
+            );
         }
     }
 }

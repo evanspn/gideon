@@ -16,6 +16,7 @@ mod desk;
 mod gateway;
 mod highlights;
 mod layout;
+mod mal_library;
 mod metadata;
 mod text_sheet;
 mod words;
@@ -178,6 +179,8 @@ use gideon_render::text::{draw_text, measure_text, measure_text_in, FontFamily};
 use gideon_render::{
     calendar, heatmap, rotate_page, rotate_page_rgb, widgets, FitMode, GrayPage, RgbPage,
 };
+use gideon_sync::mal_shelf::ShelfEntry as MalItem;
+use mal_library::{mal_sheet_rows, mal_sheet_title};
 
 use crate::reader::Reader;
 use metadata::MetadataQueue;
@@ -363,6 +366,9 @@ enum Sheet {
     /// Finished books past the cleanup delay, offered for deletion when the
     /// Books tab opens — never deleted without asking.
     CleanFinishedBooks { books: Vec<gideon_core::Book> },
+    /// A MyAnimeList entry that isn't on this device: download from its
+    /// matched source at MAL's chapter, or find a source. See `mal_library`.
+    MalEntry { entry: Box<MalItem> },
 }
 
 /// The English dictionary the reader offers to download: WordNet 3.1,
@@ -521,6 +527,9 @@ struct SeriesRowText {
     pct: f32,
     next: String,
     finished: bool,
+    /// A MyAnimeList entry not on this device (drawn by form, see
+    /// [`widgets::LibraryRow::remote`]).
+    remote: bool,
 }
 
 impl SeriesRowText {
@@ -536,8 +545,17 @@ impl SeriesRowText {
             pct: self.pct,
             next: &self.next,
             finished: self.finished,
+            remote: self.remote,
         }
     }
+}
+
+/// What is under a tap in the Library: a series on this device, or a
+/// MyAnimeList entry that isn't.
+#[derive(Debug, Clone)]
+enum LibraryCell {
+    Series(SeriesCard),
+    Mal(MalItem),
 }
 
 /// Group scanned library entries into shelf cards: one per top-level
@@ -650,6 +668,10 @@ enum Screen {
     Library {
         items: Vec<SeriesCard>,
         page: usize,
+        /// The reader's MyAnimeList entries NOT on this device, listed after
+        /// `items` and drawn "not downloaded" (see `mal_library`). Empty when
+        /// signed out or never synced.
+        mal: Vec<MalItem>,
     },
     /// The Library's Books tab: the EPUBs and PDFs in the Books folder, the
     /// ones the Kobo's own reader opens. A sibling of the manga Library (the
@@ -1460,6 +1482,14 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// The profile-resolved library directory: every scan, download and
     /// progress path goes through this.
     library_dir: PathBuf,
+    /// The MyAnimeList entry the reader opened from the Library to download
+    /// (see `mal_library`): the next download is tied to it. Cleared when
+    /// they go back to a destination.
+    mal_link: Option<u32>,
+    /// The MyAnimeList list generation the Library last showed
+    /// (`sync::mal_list_generation`), so a sync that brings a new list
+    /// refreshes it.
+    mal_list_seen: u64,
     /// The library ROOT passed at startup; profile dirs hang off it (the
     /// "default" profile IS the root).
     base_library: PathBuf,
@@ -1674,6 +1704,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             stack: vec![Screen::Library {
                 items: Vec::new(),
                 page: 0,
+                mal: Vec::new(),
             }],
             reader_fit: FitMode::Contain,
             full_refresh_interval: 8,
@@ -1706,6 +1737,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             predownloader: None,
             lookahead: None,
             recent_searches: Vec::new(),
+            mal_link: None,
+            mal_list_seen: crate::sync::mal_list_generation(),
             updates: true,
             dmg_updates: false,
             update_notice: Arc::new(Mutex::new(None)),
@@ -1754,6 +1787,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             StartScreen::Library => Screen::Library {
                 items: self.scan_library_items().unwrap_or_default(),
                 page: 0,
+                mal: self.scan_mal_shelf(),
             },
             StartScreen::Books => {
                 self.library_tab = LibraryTab::Books;
@@ -2054,6 +2088,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 continue;
             }
+            // A sync that landed a new MyAnimeList list while the Library
+            // sat on screen: show it (see `mal_library`).
+            if let Err(e) = self.refresh_mal_if_new() {
+                self.show_error(&e)?;
+            }
             let event = if self.sleeper.is_some() {
                 let mut idle_since = std::time::Instant::now();
                 loop {
@@ -2062,6 +2101,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     match polled {
                         Ok(Some(event)) => break Ok(event),
                         Ok(None) => {
+                            if let Err(e) = self.refresh_mal_if_new() {
+                                self.show_error(&e)?;
+                            }
                             if idle_since.elapsed() >= self.idle_suspend {
                                 idle_since = std::time::Instant::now();
                                 if let Err(e) = self.sleep_now() {
@@ -2403,6 +2445,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             self.lookahead = None;
         }
         self.stack.pop();
+        if self.stack.len() == 1 {
+            // Back at a destination: a "find a source" for a MAL entry that
+            // was abandoned must not link the next unrelated download.
+            self.mal_link = None;
+        }
         // Returning to the library: rebuild it from disk so chapters downloaded
         // (and the last-opened record written) while it sat on the stack are
         // reflected. Without this the card is a stale snapshot, and a cover tap
@@ -2444,11 +2491,20 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             return Ok(());
         }
         let items = self.scan_library_items()?;
+        let mal = self.scan_mal_shelf();
         let capacity = self.library_page_capacity();
-        let max_page = items.len().div_ceil(capacity).saturating_sub(1);
-        if let Some(Screen::Library { items: slot, page }) = self.stack.last_mut() {
+        let max_page = (items.len() + mal.len())
+            .div_ceil(capacity)
+            .saturating_sub(1);
+        if let Some(Screen::Library {
+            items: slot,
+            page,
+            mal: mal_slot,
+        }) = self.stack.last_mut()
+        {
             *page = (*page).min(max_page);
             *slot = items;
+            *mal_slot = mal;
         }
         Ok(())
     }
@@ -2632,9 +2688,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     fn handle_long_press(&mut self, x: u32, y: u32) -> Result<Flow> {
         let screen = self.stack.last().cloned().expect("stack never empty");
         match screen {
-            Screen::Library { items, page } => {
-                let Some(card) = self.library_cell_at(&items, page, x, y) else {
-                    return Ok(Flow::Continue);
+            Screen::Library { items, page, mal } => {
+                let card = match self.library_cell_at(&items, &mal, page, x, y) {
+                    None => return Ok(Flow::Continue),
+                    // A MAL entry not on the device has one menu: its own.
+                    Some(LibraryCell::Mal(entry)) => return self.open_mal_sheet(entry),
+                    Some(LibraryCell::Series(card)) => card,
                 };
                 // The menu targets the chapter a tap would open (the
                 // card's resume point), so "Delete this chapter" removes
@@ -2874,8 +2933,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         while self.stack.len() > 1 && !matches!(self.stack.last(), Some(Screen::Library { .. })) {
             self.stack.pop();
         }
+        let mal = self.scan_mal_shelf();
         if let Some(screen @ Screen::Library { .. }) = self.stack.last_mut() {
-            *screen = Screen::Library { items, page: 0 };
+            *screen = Screen::Library {
+                items,
+                page: 0,
+                mal,
+            };
         }
         self.render_current(RefreshMode::Full)
     }
@@ -2887,7 +2951,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let per_page = self.layout.rows_per_page();
         let shelf_capacity = self.library_page_capacity();
         match self.stack.last() {
-            Some(Screen::Library { items, .. }) => items.len().div_ceil(shelf_capacity),
+            Some(Screen::Library { items, mal, .. }) => {
+                (items.len() + mal.len()).div_ceil(shelf_capacity)
+            }
             Some(Screen::BookShelf { books, .. }) => self
                 .book_cards(books)
                 .len()
@@ -2958,7 +3024,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             return Ok(());
         };
         let (page, count) = match screen {
-            Screen::Library { items, page } => (page, items.len().div_ceil(shelf_capacity)),
+            Screen::Library { items, page, mal } => {
+                (page, (items.len() + mal.len()).div_ceil(shelf_capacity))
+            }
             Screen::BookShelf { page, .. } => (page, book_pages),
             Screen::BookSeries { books, page, .. } => (page, books.len().div_ceil(per_page)),
             Screen::BookContents { entries, page, .. } => (page, entries.len().div_ceil(per_page)),
@@ -3198,6 +3266,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 ref read_key,
                 ..
             }) => (series_dir.clone(), book_sheet_rows(read_key.as_deref())),
+            Some(Sheet::MalEntry { ref entry }) => (mal_sheet_title(entry), mal_sheet_rows(entry)),
             Some(Sheet::BookFile { ref book }) => (
                 book.title.clone(),
                 book_file_rows(book, self.book_finished(book)),
@@ -3734,6 +3803,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 series_dir,
                 read_key,
             }) => self.tap_book_sheet(index, entry, series_dir, read_key),
+            Some(Sheet::MalEntry { entry }) => self.tap_mal_sheet(index, *entry),
             Some(Sheet::Profiles { names }) => {
                 self.sheet = None;
                 match names.get(index) {
@@ -4316,6 +4386,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 active: is(Screen::Library {
                     items: Vec::new(),
                     page: 0,
+                    mal: Vec::new(),
                 }) || is(Screen::BookShelf {
                     books: Vec::new(),
                     page: 0,
@@ -4394,7 +4465,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 Ok(Flow::Continue)
             }
-            Screen::Library { items, page } => self.tap_library_cell(&items, page, x, y),
+            Screen::Library { items, page, mal } => self.tap_library_cell(&items, &mal, page, x, y),
             // The reader takes its taps in handle_tap, by zone, before the
             // row hit-test; nothing reaches here.
             Screen::BookReader { .. } => Ok(Flow::Continue),
@@ -4829,11 +4900,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.trigger_sync();
         let items = self.scan_library_items()?;
         self.trigger_metadata_backfill(&items);
+        let mal = self.scan_mal_shelf();
+        self.mal_link = None;
         // The Library is a nav DESTINATION, not a child screen: it replaces
         // the root the way the other three tabs do. Pushing it instead put a
         // Back button and the paging buttons in the bottom strip and took
         // the nav bar away entirely, so the tab you just tapped vanished.
-        self.goto_root(Screen::Library { items, page: 0 })
+        self.goto_root(Screen::Library {
+            items,
+            page: 0,
+            mal,
+        })
     }
 
     /// Show one tab of the Library. Opening a tab re-reads its folder, so a
@@ -6222,6 +6299,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             &chapter.id,
             &cbz_path,
         );
+        // Downloaded for a MyAnimeList entry the reader opened from the
+        // Library: tie the series to that entry, then level it with MAL.
+        self.link_download_to_mal(&cbz_path);
         // Keep within the storage budget: evict the least-recently-read
         // downloads if this one pushed us over. The just-downloaded chapter is
         // newest, so it's never the one evicted.
@@ -6639,10 +6719,18 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     fn library_cell_at(
         &self,
         items: &[SeriesCard],
+        mal: &[MalItem],
         page: usize,
         x: u32,
         y: u32,
-    ) -> Option<SeriesCard> {
+    ) -> Option<LibraryCell> {
+        // Local series first, then the MAL entries, as both views draw them.
+        let cell = |i: usize| -> Option<LibraryCell> {
+            match items.get(i) {
+                Some(card) => Some(LibraryCell::Series(card.clone())),
+                None => mal.get(i - items.len()).cloned().map(LibraryCell::Mal),
+            }
+        };
         if self.load_settings().library_view == "list" {
             let local_y = y.checked_sub(self.layout.content_top())?;
             let per_page = self.list_rows_per_page();
@@ -6650,20 +6738,22 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             if row >= per_page || x >= self.layout.width {
                 return None;
             }
-            return items.get(page * per_page + row).cloned();
+            return cell(page * per_page + row);
         }
         let shelf = self.shelf_layout();
         let capacity = shelf.capacity().max(1);
         let local_y = y.saturating_sub(self.layout.content_top());
-        let visible = items.len().saturating_sub(page * capacity).min(capacity);
-        for cell in 0..visible {
-            let (cx, cy) = shelf.cell_origin(cell);
+        let visible = (items.len() + mal.len())
+            .saturating_sub(page * capacity)
+            .min(capacity);
+        for i in 0..visible {
+            let (cx, cy) = shelf.cell_origin(i);
             if x >= cx
                 && x < cx + shelf.cell_width()
                 && local_y >= cy
                 && local_y < cy + shelf.cell_height()
             {
-                return Some(items[page * capacity + cell].clone());
+                return cell(page * capacity + i);
             }
         }
         None
@@ -6672,15 +6762,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     fn tap_library_cell(
         &mut self,
         items: &[SeriesCard],
+        mal: &[MalItem],
         page: usize,
         x: u32,
         y: u32,
     ) -> Result<Flow> {
-        let Some(card) = self.library_cell_at(items, page, x, y) else {
-            return Ok(Flow::Continue);
-        };
-        let card = card.clone();
-        self.open_series_card(&card)
+        match self.library_cell_at(items, mal, page, x, y) {
+            None => Ok(Flow::Continue),
+            Some(LibraryCell::Series(card)) => self.open_series_card(&card),
+            Some(LibraryCell::Mal(entry)) => self.open_mal_sheet(entry),
+        }
     }
 
     /// Open a series and read on: resume where it was left, and keep going
@@ -7844,11 +7935,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             }
             return Ok(Some(canvas));
         }
-        let Some(Screen::Library { items, page }) = self.stack.last() else {
+        let Some(Screen::Library { items, page, mal }) = self.stack.last() else {
             return Ok(None);
         };
         if self.load_settings().library_view == "list" {
-            return Ok(Some(self.compose_library_list(items, *page)));
+            return Ok(Some(self.compose_library_list(items, mal, *page)));
         }
         let l = &self.layout;
         let shelf = self.shelf_layout();
@@ -7861,13 +7952,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if !nav && !visible().any(|c| self.cover_path(c.cover_entry()).exists()) {
             return Ok(None);
         }
-        let page_count = items.len().div_ceil(capacity).max(1);
+        let page_count = (items.len() + mal.len()).div_ceil(capacity).max(1);
         // A screen with the nav bar must not also put paging buttons in the
         // bottom strip — they land underneath the tabs. Paging lives in the
         // title bar's "‹ 2/3 ›" instead (see `title_pager_zones`).
         let mut chrome = compose_chrome_paged(l, "", *page, page_count, !nav, 0, !nav);
         draw_library_tabs(&mut chrome, l, LibraryTab::Manga);
-        let grid = compose_shelf_rgb(&self.shelf_entries_for_page(items, *page, &shelf), &shelf);
+        let grid = compose_shelf_rgb(
+            &self.shelf_entries_for_page(items, mal, *page, &shelf),
+            &shelf,
+        );
         let mut canvas = RgbPage::from_gray(&chrome);
         copy_into_rgb(&mut canvas, &grid, 0, l.content_top());
         if nav {
@@ -8426,10 +8520,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// This is the view the metadata exists for. The cover shelf stays the
     /// default for people who browse by art; `library_view` picks between
     /// them and the title bar toggles it.
-    fn compose_library_list(&self, items: &[SeriesCard], page: usize) -> RgbPage {
+    fn compose_library_list(&self, items: &[SeriesCard], mal: &[MalItem], page: usize) -> RgbPage {
         let l = &self.layout;
         let per_page = self.list_rows_per_page();
-        let page_count = items.len().div_ceil(per_page).max(1);
+        let page_count = (items.len() + mal.len()).div_ceil(per_page).max(1);
         let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
         let index = gideon_core::SeriesIndex::load(&self.library_dir);
 
@@ -8447,6 +8541,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let mut canvas = RgbPage::from_gray(&chrome);
         let row_h = self.list_row_height();
 
+        let shown = items.len().saturating_sub(page * per_page).min(per_page);
         self.with_progress(|app, store| {
             for (i, card) in items
                 .iter()
@@ -8496,6 +8591,29 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
             }
         });
+        // Then the MyAnimeList entries that aren't on this device, in the
+        // rows left on this page.
+        let first_mal = (page * per_page).saturating_sub(items.len());
+        for (j, entry) in mal
+            .iter()
+            .skip(first_mal)
+            .take(per_page - shown)
+            .enumerate()
+        {
+            let i = shown + j;
+            let y = l.content_top() + i as u32 * row_h;
+            self.draw_mal_list_row(&mut canvas, entry, y, row_h, per_page, &theme);
+            if i + 1 < per_page {
+                fill_rect_rgb(
+                    &mut canvas,
+                    l.pad,
+                    y + row_h - 1,
+                    l.width.saturating_sub(l.pad * 2),
+                    1,
+                    [0xDD, 0xDD, 0xDD],
+                );
+            }
+        }
         if nav {
             let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
             widgets::draw_nav_bar(
@@ -8586,6 +8704,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 },
             },
             finished: finished > 0 && finished >= total,
+            remote: false,
         }
     }
 
@@ -9041,7 +9160,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 "Connect",
                 self.keyboard_shift,
             ),
-            Screen::Library { items, page } => self.compose_library(items, *page)?,
+            Screen::Library { items, page, mal } => self.compose_library(items, mal, *page)?,
             Screen::BookShelf { books, page } => self.compose_book_shelf(books, *page),
             Screen::BookSeries { title, books, page } => {
                 let places = gideon_core::BookPlaces::load(&self.books_dir);
@@ -9491,21 +9610,29 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
     }
 
-    fn compose_library(&self, items: &[SeriesCard], page: usize) -> Result<GrayPage> {
+    fn compose_library(
+        &self,
+        items: &[SeriesCard],
+        mal: &[MalItem],
+        page: usize,
+    ) -> Result<GrayPage> {
         let l = &self.layout;
         let shelf = self.shelf_layout();
         let capacity = shelf.capacity().max(1);
-        let page_count = items.len().div_ceil(capacity).max(1);
+        let page_count = (items.len() + mal.len()).div_ceil(capacity).max(1);
 
         let nav = self.screen_has_nav();
         let mut canvas = compose_chrome_paged(l, "", page, page_count, !nav, 0, !nav);
         draw_library_tabs(&mut canvas, l, LibraryTab::Manga);
-        if items.is_empty() {
+        if items.is_empty() && mal.is_empty() {
             self.draw_empty_library_hint(&mut canvas);
             return Ok(canvas);
         }
 
-        let grid = compose_shelf(&self.shelf_entries_for_page(items, page, &shelf), &shelf);
+        let grid = compose_shelf(
+            &self.shelf_entries_for_page(items, mal, page, &shelf),
+            &shelf,
+        );
         copy_into(&mut canvas, &grid, 0, l.content_top());
         Ok(canvas)
     }
@@ -10493,6 +10620,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     fn shelf_entries_for_page(
         &self,
         items: &[SeriesCard],
+        mal: &[MalItem],
         page: usize,
         shelf: &ShelfLayout,
     ) -> Vec<ShelfEntry> {
@@ -10505,7 +10633,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 .cell_height()
                 .saturating_sub(shelf.title_height + shelf.progress_bar_height),
         );
-        self.with_progress(|app, store| {
+        let mut entries: Vec<ShelfEntry> = self.with_progress(|app, store| {
             items
                 .iter()
                 .skip(page * capacity)
@@ -10516,7 +10644,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     progress: card.progress(store),
                 })
                 .collect()
-        })
+        });
+        // MyAnimeList entries not on this device fill the rest of the page:
+        // a "not downloaded" cover and MAL's progress.
+        let room = capacity - entries.len();
+        let first_mal = (page * capacity).saturating_sub(items.len());
+        for entry in mal.iter().skip(first_mal).take(room) {
+            entries.push(ShelfEntry {
+                cover: self.mal_cover(entry, cell, capacity),
+                title: entry.title.clone(),
+                progress: Some(entry.pct()),
+            });
+        }
+        entries
     }
 
     /// Run `f` with the (cached) ProgressStore: the disk read + JSON parse

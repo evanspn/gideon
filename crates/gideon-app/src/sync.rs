@@ -7,7 +7,7 @@
 //! and dropped, and the local `progress.json` stays authoritative.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gideon_sync::account::Account;
@@ -294,6 +294,10 @@ pub fn spawn_sync(library_dir: &Path, gateway: Option<Box<dyn SourceGateway + Se
                 // progress merge above (which it must follow: MAL has the
                 // last word on chapter counts).
                 mal_sweep(&account);
+                #[cfg(feature = "desktop")]
+                if let Some(gateway) = gateway.as_deref() {
+                    fetch_mal_covers(&account, gateway);
+                }
                 // Book places ride the same sweep. Best-effort: a project
                 // without migration 0007 answers 404 and the manga sync above
                 // still counts.
@@ -335,6 +339,70 @@ pub fn spawn_sync(library_dir: &Path, gateway: Option<Box<dyn SourceGateway + Se
     });
 }
 
+/// Bumped each time a MyAnimeList pull lands a list, so the Library (which
+/// lists the whole MAL list) can refresh when a sync brings a new one.
+static MAL_LIST_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// The current MyAnimeList list generation (see [`MAL_LIST_GEN`]).
+pub fn mal_list_generation() -> u64 {
+    MAL_LIST_GEN.load(Ordering::Acquire)
+}
+
+/// The reader's MyAnimeList entries that are not on this device, for the
+/// Library (see `gideon_sync::mal_shelf`): from the cached list, so it works
+/// offline and never blocks. Empty when there is no list (signed out, never
+/// linked, never synced). Never touches the library's files.
+pub fn mal_shelf(library_dir: &Path) -> Vec<gideon_sync::mal_shelf::ShelfEntry> {
+    account(library_dir)
+        .and_then(|a| a.mal_shelf())
+        .unwrap_or_default()
+}
+
+/// Where a MyAnimeList entry's cover is cached for this profile.
+pub fn mal_cover_path(library_dir: &Path, mal_id: u32) -> Option<PathBuf> {
+    account(library_dir).map(|a| a.mal_cover_path(mal_id))
+}
+
+/// Fetch the covers of MAL entries not on this device that aren't cached
+/// yet (MAL's medium picture, a few KB each). Desktop only: a Kobo's
+/// bandwidth and storage go to chapters, and its Library shows a
+/// placeholder instead. Best-effort; a failure is retried next sync.
+#[cfg(feature = "desktop")]
+fn fetch_mal_covers(account: &Account, gateway: &dyn SourceGateway) {
+    let Some(shelf) = account.mal_shelf() else {
+        return;
+    };
+    let mut fetched = 0;
+    for entry in &shelf {
+        if fetched >= MAX_COVERS_PER_SYNC {
+            break;
+        }
+        let Some(url) = entry.cover_url.as_deref() else {
+            continue;
+        };
+        // MAL serves its pictures from its own CDN, over https only.
+        if !url.starts_with("https://cdn.myanimelist.net/") {
+            continue;
+        }
+        let path = account.mal_cover_path(entry.mal_id);
+        if path.exists() {
+            continue;
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        fetched += 1;
+        if let Err(e) = gateway.download_cover(url, &path) {
+            eprintln!("sync: couldn't fetch a MyAnimeList cover ({e:#})");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// The most MAL covers one sync fetches.
+#[cfg(feature = "desktop")]
+const MAX_COVERS_PER_SYNC: usize = 60;
+
 /// Set by "Sync now": the next MyAnimeList run ignores the failure backoff.
 static MANUAL_MAL: AtomicBool = AtomicBool::new(false);
 
@@ -365,6 +433,7 @@ fn mal_sweep(account: &Account) {
     match account.sync_mal(now(), &mal_site(), manual, &mut page_count) {
         Ok(o) if o.skipped => {}
         Ok(o) => {
+            MAL_LIST_GEN.fetch_add(1, Ordering::AcqRel);
             if o.pushed + o.raised + o.lowered > 0 {
                 eprintln!(
                     "sync: MyAnimeList — pushed {}, {} chapter(s) marked read, {} unread, {} waiting",

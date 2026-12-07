@@ -71,6 +71,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         &self,
         entry: &Entry,
     ) -> Vec<(String, String, MenuAction)> {
+        // A MyAnimeList entry not on this device has nothing on disk.
+        if matches!(entry, Entry::Mal(_)) {
+            return Vec::new();
+        }
         let mut rows = vec![(
             "Show in Finder".to_string(),
             String::new(),
@@ -109,6 +113,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 None => self.library_dir.join(&card.chapters.first()?.relative_path),
             }),
             Entry::Book(card) => card.books.first().map(|b| b.path.clone()),
+            Entry::Mal(_) => None,
         }
     }
 

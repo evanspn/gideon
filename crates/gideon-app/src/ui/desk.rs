@@ -412,6 +412,8 @@ impl Items {
 pub(super) enum Entry {
     Series(SeriesCard),
     Book(BookCard),
+    /// A series on the reader's MyAnimeList that isn't on this device.
+    Mal(MalItem),
 }
 
 impl Entry {
@@ -427,6 +429,7 @@ impl Entry {
                 .first()
                 .map(|b| b.relative_path.clone())
                 .unwrap_or_default(),
+            Entry::Mal(entry) => format!("mal:{}", entry.mal_id),
         }
     }
 
@@ -434,6 +437,7 @@ impl Entry {
         match self {
             Entry::Series(card) => card.title(),
             Entry::Book(card) => card.title.clone(),
+            Entry::Mal(entry) => entry.title.clone(),
         }
     }
 }
@@ -454,6 +458,8 @@ pub(super) enum MenuAction {
     MarkSeriesRead,
     /// Fetch the next N chapters past the furthest one downloaded.
     DownloadNext(usize),
+    /// Row `i` of a MyAnimeList entry's sheet (`mal_sheet_rows`).
+    Mal(usize),
 }
 
 /// An open context menu: the Kobo long-press sheet's actions at the
@@ -504,6 +510,8 @@ enum Button {
     Continue,
     AllChapters,
     BookAction(String),
+    /// A MyAnimeList entry not on this device: download, chapters, search.
+    Mal(mal_library::MalAction),
 }
 
 /// The desktop layout's own state. Everything else (the screen stack, the
@@ -798,7 +806,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         };
         let needle = desk.filter.trim().to_lowercase();
         let mut entries: Vec<(Entry, f32, u64)> = match self.stack.first() {
-            Some(Screen::Library { items, .. }) => self.with_progress(|_, store| {
+            Some(Screen::Library { items, mal, .. }) => self.with_progress(|_, store| {
                 items
                     .iter()
                     .map(|card| {
@@ -813,6 +821,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             + card.progress(store).unwrap_or(0.0) * 1e-3;
                         (Entry::Series(card.clone()), pct, card.latest_read_at(store))
                     })
+                    // The MAL entries not on this device, after them; never
+                    // read here, so they stay last under Recent.
+                    .chain(mal.iter().map(|e| (Entry::Mal(e.clone()), e.pct(), 0)))
                     .collect()
             }),
             Some(Screen::BookShelf { books, .. }) => self
@@ -829,7 +840,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             entries.retain(|(e, ..)| {
                 let author = match e {
                     Entry::Book(card) => card.author.clone().unwrap_or_default(),
-                    Entry::Series(_) => String::new(),
+                    Entry::Series(_) | Entry::Mal(_) => String::new(),
                 };
                 e.title().to_lowercase().contains(&needle)
                     || author.to_lowercase().contains(&needle)
@@ -1278,10 +1289,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if !self.desk_library_active() {
             return None;
         }
-        let n = self.desk_entries().len();
+        let entries = self.desk_entries();
+        let mal = entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Mal(_)))
+            .count();
+        let n = entries.len() - mal;
+        let on_mal = |s: String| match mal {
+            0 => s,
+            m => format!("{s} \u{00B7} {m} more on MyAnimeList"),
+        };
         Some(match self.desk_dest()? {
-            Dest::Manga if n == 1 => "1 series".to_string(),
-            Dest::Manga => format!("{n} series"),
+            Dest::Manga if n == 1 => on_mal("1 series".to_string()),
+            Dest::Manga => on_mal(format!("{n} series")),
             Dest::Books if n == 1 => "1 book".to_string(),
             Dest::Books => format!("{n} books"),
             _ => return None,
@@ -1747,6 +1767,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 book_text = book_row_text(card, places);
                 book_text.row()
             }
+            Entry::Mal(entry) => {
+                row_text = self.mal_row_text(entry);
+                row_text.row()
+            }
         };
         widgets::draw_library_row(
             page,
@@ -1796,6 +1820,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let pct = match entry {
             Entry::Series(card) => card.progress(store).unwrap_or(0.0),
             Entry::Book(card) => card.progress.unwrap_or(0.0),
+            Entry::Mal(entry) => entry.pct(),
         };
         let by = ty + (px * 1.4) as u32 + g.px(4.0);
         let bh = g.px(4.0).max(2);
@@ -1817,9 +1842,20 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if r.is_empty() {
             return;
         }
+        // A MAL entry without a cached picture is drawn, not blitted, so it
+        // follows the appearance (a picture keeps its own colours in dark).
+        if let Entry::Mal(mal) = entry {
+            let cached = crate::sync::mal_cover_path(&self.library_dir, mal.mal_id)
+                .is_some_and(|p| p.exists());
+            if !cached {
+                draw_mal_placeholder(page, r, &mal.title);
+                return;
+            }
+        }
         let image = match entry {
             Entry::Series(card) => self.shelf_cover(card.cover_entry(), (r.w, r.h), capacity),
             Entry::Book(card) => self.book_cover(card, (r.w, r.h), capacity),
+            Entry::Mal(entry) => self.mal_cover(entry, (r.w, r.h), capacity),
         };
         // The shelf's own placeholder is a tiny grey card; a first page of
         // one flat colour (a blank or a solid test page) is no cover either.
@@ -1898,6 +1934,27 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         };
                         push(shown, accent, Button::BookAction(label));
                     }
+                }
+            }
+            Entry::Mal(entry) => {
+                use mal_library::MalAction;
+                if entry.needs_pick() {
+                    push(
+                        "Find a source\u{2026}".to_string(),
+                        true,
+                        Button::Mal(MalAction::FindSource),
+                    );
+                } else {
+                    push(
+                        format!("Download chapter {}", entry.start_chapter()),
+                        true,
+                        Button::Mal(MalAction::Download),
+                    );
+                    push(
+                        "All chapters".to_string(),
+                        false,
+                        Button::Mal(MalAction::AllChapters),
+                    );
                 }
             }
         }
@@ -1988,6 +2045,40 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     fill_rect_rgb(canvas, chip.x, chip.y, chip.w, chip.h, t.status_tint);
                     centered_text(canvas, chip, g.pxf(11.0), &format, true, BLACK);
                 }
+            }
+            Entry::Mal(entry) => {
+                text(
+                    canvas,
+                    lay.text_x,
+                    y,
+                    small,
+                    &format!("On your MyAnimeList \u{00B7} {}", entry.status_label()),
+                    tw,
+                    false,
+                    MUTED,
+                );
+                y += (small * 1.6) as u32;
+                // "Not downloaded": an outlined chip, as on the row.
+                let label = "Not downloaded";
+                let chip = Rect::new(
+                    lay.text_x,
+                    y,
+                    measure_text(g.pxf(11.0), label, false) + g.px(12.0),
+                    g.px(18.0),
+                );
+                stroke_rect_color(canvas, chip, g.px(1.0).max(1), BLACK);
+                centered_text(canvas, chip, g.pxf(11.0), label, false, BLACK);
+                y += chip.h + g.px(10.0);
+                text(
+                    canvas,
+                    lay.text_x,
+                    y,
+                    g.pxf(14.0),
+                    &format!("{} read", entry.progress_label()),
+                    tw,
+                    true,
+                    BLACK,
+                );
             }
         }
 
@@ -2100,6 +2191,85 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         lay.rows_y + shown as u32 * lay.row_h + g.px(6.0),
                         px,
                         &format!("and {} more", lay.chapters.len() - shown),
+                        inner.w,
+                        false,
+                        MUTED,
+                    );
+                }
+            }
+            Entry::Mal(entry) => {
+                widgets::draw_section_header(
+                    canvas,
+                    inner.x,
+                    inner.y,
+                    inner.w,
+                    inner.h,
+                    "MyAnimeList",
+                    g.pxf(15.0),
+                    t,
+                );
+                let source = match &entry.origin {
+                    Some(o) if !entry.needs_pick() => o.source_name.clone(),
+                    Some(o) => format!("{} (check the match)", o.source_name),
+                    None => "none matched yet".to_string(),
+                };
+                let rows = [
+                    ("Status", entry.status_label().to_string()),
+                    ("Read", entry.progress_label()),
+                    (
+                        "Next",
+                        if entry.status == "completed" {
+                            "completed".to_string()
+                        } else {
+                            format!("Chapter {}", entry.start_chapter())
+                        },
+                    ),
+                    ("Source", source),
+                    ("On this device", "nothing downloaded".to_string()),
+                ];
+                for (i, (k, v)) in rows.iter().enumerate() {
+                    let r = Rect::new(
+                        inner.x,
+                        lay.rows_y + i as u32 * lay.row_h,
+                        inner.w,
+                        lay.row_h,
+                    );
+                    fill_rect_rgb(canvas, r.x, r.bottom() - 1, r.w, 1, [0xE6, 0xE6, 0xE6]);
+                    let px = g.pxf(12.5);
+                    let ty = r.y + (r.h.saturating_sub(px as u32)) / 2;
+                    let kw = measure_text(px, k, true);
+                    text(canvas, r.x, ty, px, k, kw, true, BLACK);
+                    let vx = r.x + kw + g.px(12.0);
+                    let vw = measure_text(px, v, false).min(r.right().saturating_sub(vx));
+                    text(
+                        canvas,
+                        r.right().saturating_sub(vw),
+                        ty,
+                        px,
+                        v,
+                        vw,
+                        false,
+                        BLACK,
+                    );
+                }
+                let px = g.pxf(11.5);
+                let note = if entry.needs_pick() {
+                    "Search opens with this title; what you download is linked to this entry."
+                        .to_string()
+                } else {
+                    format!(
+                        "Only chapter {} downloads; earlier chapters count as read from MyAnimeList.",
+                        entry.start_chapter()
+                    )
+                };
+                let ny = lay.rows_y + rows.len() as u32 * lay.row_h + g.px(10.0);
+                for (i, line) in wrap_text(px, &note, inner.w).iter().take(3).enumerate() {
+                    text(
+                        canvas,
+                        inner.x,
+                        ny + i as u32 * (px * 1.4) as u32,
+                        px,
+                        line,
                         inner.w,
                         false,
                         MUTED,
@@ -2635,6 +2805,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     Some(book) => self.book_file_action(book.clone(), Some(&label)),
                     None => Ok(Flow::Continue),
                 },
+                (Button::Mal(action), Entry::Mal(mal)) => self.run_mal_action(action, mal),
                 _ => Ok(Flow::Continue),
             };
         }
@@ -2669,6 +2840,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         match entry {
             Entry::Series(card) => self.open_series_card(card),
+            Entry::Mal(mal) => self.desk_open_mal(mal),
             Entry::Book(card) => {
                 let Some(book) = card.books.first().cloned() else {
                     return Ok(Flow::Continue);
@@ -2682,6 +2854,21 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
             }
         }
+    }
+
+    /// Open a MyAnimeList entry that isn't on this device: select it and
+    /// show the inspector, which offers the download (nothing downloads
+    /// until a button is pressed).
+    pub(super) fn desk_open_mal(&mut self, entry: &MalItem) -> Result<Flow> {
+        let key = Entry::Mal(entry.clone()).key();
+        self.desk_set_selected(Some(key));
+        if let Some(desk) = self.desk.as_mut() {
+            desk.menu = None;
+            desk.inspector = true;
+            desk.overlay_open = true;
+        }
+        self.render_current(RefreshMode::Partial)?;
+        Ok(Flow::Continue)
     }
 
     /// A series' chapter list (the long-press sheet's first row).
@@ -2722,6 +2909,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 {
                     if !dismiss {
                         rows.push((label, value, MenuAction::SeriesSheet(i)));
+                    }
+                }
+            }
+            Entry::Mal(mal) => {
+                for (i, (label, value, dismiss)) in
+                    mal_library::mal_sheet_rows(mal).into_iter().enumerate()
+                {
+                    if !dismiss {
+                        rows.push((label, value, MenuAction::Mal(i)));
                     }
                 }
             }
@@ -2835,6 +3031,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             (MenuAction::ShowInFinder, _) => self.desk_show_in_finder(&entry),
             (MenuAction::MarkSeriesRead, Entry::Series(card)) => self.desk_mark_series_read(card),
             (MenuAction::DownloadNext(n), Entry::Series(card)) => self.desk_download_next(card, n),
+            (MenuAction::Mal(index), Entry::Mal(mal)) => {
+                self.run_mal_action(mal_library::mal_action(mal, index), mal)
+            }
             _ => self
                 .render_current(RefreshMode::Partial)
                 .map(|_| Flow::Continue),
@@ -3152,6 +3351,7 @@ fn book_row_text(card: &BookCard, places: &gideon_core::BookPlaces) -> SeriesRow
         None => ("new".to_string(), 0.0, false),
     };
     SeriesRowText {
+        remote: false,
         title: card.title.clone(),
         score: None,
         status: None,
@@ -3535,6 +3735,45 @@ fn draw_cover_placeholder(page: &mut RgbPage, r: Rect, title: &str) {
         }
         text(page, r.x + inset * 2, y, px, &line, max_w, true, WHITE);
         y += line_h;
+    }
+}
+
+/// A MyAnimeList entry with no picture: paper, a dashed ink frame and the
+/// title, and "not downloaded" when it fits — the same marks as the Kobo's.
+fn draw_mal_placeholder(page: &mut RgbPage, r: Rect, title: &str) {
+    fill_rect_rgb(page, r.x, r.y, r.w, r.h, WHITE);
+    let t = (r.w / 60).max(1);
+    let dash = (t * 4).max(4);
+    for i in (0..r.w).step_by((dash * 2) as usize) {
+        let w = dash.min(r.w - i);
+        fill_rect_rgb(page, r.x + i, r.y, w, t, BLACK);
+        fill_rect_rgb(page, r.x + i, r.bottom().saturating_sub(t), w, t, BLACK);
+    }
+    for i in (0..r.h).step_by((dash * 2) as usize) {
+        let h = dash.min(r.h - i);
+        fill_rect_rgb(page, r.x, r.y + i, t, h, BLACK);
+        fill_rect_rgb(page, r.right().saturating_sub(t), r.y + i, t, h, BLACK);
+    }
+    let inset = (r.w / 14).max(2);
+    let px = (r.w as f32 / 7.0).clamp(7.0, 22.0);
+    let max_w = r.w.saturating_sub(inset * 2);
+    if max_w < 8 || r.h < px as u32 * 2 {
+        return;
+    }
+    let line_h = (px * 1.25) as u32;
+    let mut y = r.y + inset;
+    for line in wrap_text(px, title, max_w) {
+        if y + line_h > r.bottom().saturating_sub(line_h + inset) {
+            break;
+        }
+        text(page, r.x + inset, y, px, &line, max_w, true, BLACK);
+        y += line_h;
+    }
+    let small = (px * 0.8).max(9.0);
+    let label = "not downloaded";
+    if measure_text(small, label, false) <= max_w {
+        let ly = r.bottom().saturating_sub(inset + (small * 1.3) as u32);
+        text(page, r.x + inset, ly, small, label, max_w, false, BLACK);
     }
 }
 
