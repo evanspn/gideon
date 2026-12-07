@@ -35,8 +35,18 @@ pub(super) mod appearance;
 mod book;
 pub(super) mod extras;
 pub(super) mod field;
+pub(super) mod prefs;
 pub(super) mod reader;
 pub(super) mod today;
+
+/// The modifiers the menu bar's "Check for Updates…" sends with `u`: every
+/// one, so no typed chord collides with it.
+pub(crate) const CHECK_UPDATES_MODS: Mods = Mods {
+    cmd: true,
+    shift: true,
+    alt: true,
+    ctrl: true,
+};
 
 /// Toolbar height, in points.
 const TOOLBAR_PT: f32 = 44.0;
@@ -483,6 +493,10 @@ pub(super) enum Hot {
     MenuRow(usize),
     /// Something on the desktop Today.
     Today(today::TodayHit),
+    /// A Preferences tab.
+    PrefTab(usize),
+    /// A Preferences tile.
+    PrefTile(prefs::PrefAction),
 }
 
 /// A toolbar control.
@@ -551,6 +565,8 @@ pub(super) struct DeskState {
     /// A one-line note at the foot of the window (what an action did),
     /// until the next click or key.
     pub notice: Option<String>,
+    /// Preferences is open, on this tab.
+    pub prefs_tab: Option<usize>,
     /// `DeskPrefs::book_columns == "two"`, read once.
     pub book_two: std::cell::Cell<Option<bool>>,
     /// macOS is in dark mode (the window's theme; false headless).
@@ -589,6 +605,7 @@ impl DeskState {
             forward: Vec::new(),
             going_forward: false,
             notice: None,
+            prefs_tab: None,
             book_two: std::cell::Cell::new(None),
             system_dark: false,
             dark: std::cell::Cell::new(None),
@@ -667,6 +684,26 @@ impl DeskPrefs {
             .copied()
             .unwrap_or(manga_rtl || self.direction == "rtl")
     }
+}
+
+thread_local! {
+    /// The title the Kobo screen in the content area gave its chrome, for
+    /// the toolbar: in the desktop window a pushed screen's title is the
+    /// toolbar's, not a bar of its own (`compose_chrome_paged`).
+    static SCREEN_TITLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called by the Kobo chrome when it is laid out for the content area.
+pub(super) fn set_screen_title(title: &str) {
+    SCREEN_TITLE.with(|t| *t.borrow_mut() = Some(title.to_string()));
+}
+
+fn screen_title() -> Option<String> {
+    SCREEN_TITLE.with(|t| t.borrow().clone())
+}
+
+fn clear_screen_title() {
+    SCREEN_TITLE.with(|t| *t.borrow_mut() = None);
 }
 
 /// What the desktop layout did with an event.
@@ -949,8 +986,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if let Some(menu) = self.desk.as_ref().and_then(|d| d.menu.clone()) {
             self.draw_desk_menu(&mut frame, &g, &menu);
         }
+        if let Some(tab) = self.desk_prefs_open() {
+            self.draw_desk_prefs(&mut frame, &g, tab);
+        }
         if self.desk_dark() {
             appearance::to_dark(&mut frame);
+        }
+        if let Some(tab) = self.desk_prefs_open() {
+            self.draw_desk_prefs_backdrop(&mut frame, &g, tab);
         }
         self.display.blit_rgb(&frame, 0)?;
         self.display.flush(mode)?;
@@ -961,6 +1004,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// the stack laid out at the content's size (`self.layout`), with any
     /// open sheet over either.
     fn compose_desk_content(&mut self) -> Result<RgbPage> {
+        clear_screen_title();
         if matches!(self.stack.last(), Some(Screen::Home)) {
             self.home_offline = !self.is_online();
         }
@@ -1268,7 +1312,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
     }
 
-    fn desk_title(&self) -> String {
+    pub(super) fn desk_title(&self) -> String {
+        if self.stack.len() > 1 {
+            if let Some(title) = screen_title().filter(|t| !t.is_empty()) {
+                return title;
+            }
+        }
         self.desk_dest()
             .map(|d| d.label().to_string())
             .unwrap_or_else(|| "gideon".to_string())
@@ -2258,6 +2307,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 .contains(x, y)
                 .then(|| (x - g.content.x, y - g.content.y))
         };
+        if let Some(tab) = self.desk_prefs_open() {
+            if let UiEvent::Resize { .. } = event {
+                return Routed::Pass(event);
+            }
+            return Routed::Done(self.desk_prefs_event(&g, tab, event));
+        }
         let clamp = |x: u32, y: u32| -> (u32, u32) {
             (
                 x.clamp(g.content.x, g.content.right().saturating_sub(1)) - g.content.x,
@@ -2385,7 +2440,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             Dest::Manga => self.open_library_tab(LibraryTab::Manga)?,
             Dest::Books => self.open_library_tab(LibraryTab::Books)?,
             Dest::Discover => self.goto_root(Screen::Home)?,
-            Dest::Settings => self.goto_root(Screen::Settings)?,
+            // Settings are the Preferences pane here, over whatever is open.
+            Dest::Settings => return self.desk_open_prefs(0),
         }
         // The counts stay current without a scan per repaint.
         let before = self.desk.as_ref().map(|d| d.counts);
@@ -3028,6 +3084,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     'g' if self.desk_library_active() => return self.desk_set_view(View::Grid),
                     'i' if self.desk_library_active() => return self.desk_toggle_inspector(),
                     's' if mods.alt => return self.desk_toggle_sidebar(),
+                    // The menu bar's "Check for Updates…" (no shortcut of
+                    // its own: this chord stands for the menu item).
+                    'u' if mods == CHECK_UPDATES_MODS => {
+                        self.check_updates()?;
+                        return Ok(Flow::Continue);
+                    }
                     '[' => return self.desk_back(),
                     ']' => return self.desk_forward(),
                     'f' => {

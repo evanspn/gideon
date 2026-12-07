@@ -577,15 +577,18 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let zones = results_footer_zones(l);
         fill_gray(&mut ink, (0, l.nav_top(), l.width, 2), 0x00);
         let label_y = |z: Rect| z.1 + z.3.saturating_sub(l.text_px as u32 + 4) / 2;
-        draw_text(
-            &mut ink,
-            l.pad,
-            label_y(zones[0]),
-            l.text_px,
-            "< Back",
-            zones[0].2,
-            true,
-        );
+        // In the desktop window Back is the toolbar's.
+        if !l.desk {
+            draw_text(
+                &mut ink,
+                l.pad,
+                label_y(zones[0]),
+                l.text_px,
+                "< Back",
+                zones[0].2,
+                true,
+            );
+        }
         if error.is_none() && !feed.entries.is_empty() {
             if page > 0 {
                 let w = measure_text(l.text_px, "‹ Prev", false);
@@ -744,7 +747,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if y >= l.nav_top() {
             let zones = results_footer_zones(&l);
             let pages = results_page_count(&l, &feed);
-            if hit(zones[0], x, y) {
+            if hit(zones[0], x, y) && !l.desk {
                 return self.pop();
             }
             if hit(zones[1], x, y) && page > 0 {

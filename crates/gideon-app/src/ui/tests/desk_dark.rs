@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::ui::desk;
+use crate::ui::desk::prefs::PrefAction;
 
 type DeskApp = UiApp<MemoryDisplay, FakeInput, FakeGateway>;
 
@@ -121,21 +122,37 @@ fn system_follows_macos_and_repaints_at_once() {
 fn the_appearance_setting_cycles_persists_and_is_desktop_only() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = desk_app(tmp.path());
-    app.goto_root(Screen::Settings).unwrap();
-    let tile = |app: &DeskApp| {
-        app.settings_hit_map()
+    // Preferences → Appearance (the desktop's settings).
+    app.desk_open_prefs(2).unwrap();
+    let tap_tile = |app: &mut DeskApp| {
+        let g = app.desk_geom().unwrap();
+        let r = app
+            .desk_prefs_layout(&g, 2)
+            .tiles
             .into_iter()
-            .find(|t| t.4 == SettingAction::Appearance)
-            .expect("Settings has an Appearance tile on the desktop")
+            .find(|(_, row)| row.3 == PrefAction::Kobo(SettingAction::Appearance))
+            .expect("Preferences has an Appearance tile")
+            .0;
+        route(
+            app,
+            UiEvent::Tap {
+                x: r.x + 4,
+                y: r.y + 4,
+            },
+        );
+    };
+    let close = |app: &mut DeskApp| {
+        app.desk_close_prefs().unwrap();
     };
     // System → Light → Dark.
-    let (x, y, ..) = tile(&app);
-    app.tap_setting_at(x + 2, y + 2).unwrap();
+    tap_tile(&mut app);
     assert_eq!(app.desk_prefs().appearance, "light");
+    close(&mut app);
     assert_eq!(paper(&app), 0xFF);
-    let (x, y, ..) = tile(&app);
-    app.tap_setting_at(x + 2, y + 2).unwrap();
+    app.desk_open_prefs(2).unwrap();
+    tap_tile(&mut app);
     assert_eq!(app.desk_prefs().appearance, "dark");
+    close(&mut app);
     assert!(paper(&app) < 0x24, "the window turns dark at once");
 
     // A new session reads it back from desktop.json.

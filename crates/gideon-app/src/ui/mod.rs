@@ -13,6 +13,9 @@
 
 mod book_search;
 mod desk;
+// The menu bar's "Check for Updates…" chord (desktop build only).
+#[allow(unused_imports)]
+pub(crate) use desk::CHECK_UPDATES_MODS;
 mod gateway;
 mod highlights;
 mod layout;
@@ -1825,7 +1828,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             // The desktop layout: every screen not drawn by the desktop
             // layout itself is laid out for the content area beside the
             // sidebar, unrotated.
-            self.layout = UiLayout::new(w, h);
+            let scale = self.desk_geom().map(|g| g.scale).unwrap_or(1.0);
+            self.layout = UiLayout::desk(w, h, scale);
             return;
         }
         let (w, h) = (self.display.width(), self.display.height());
@@ -2375,6 +2379,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     // --- navigation ---
 
     fn push(&mut self, screen: Screen) -> Result<()> {
+        // The desktop window has no power menu (⌘Q quits; there is no
+        // Nickel to exit to and nothing to restart or put to sleep) and its
+        // settings are Preferences: neither Kobo screen is ever shown there.
+        if self.desk.is_some() {
+            match screen {
+                Screen::PowerMenu => return Ok(()),
+                Screen::Settings => return self.desk_open_prefs(0).map(|_| ()),
+                _ => {}
+            }
+        }
         // A text selection belongs to the page it was made on: any change of
         // screen ends it, so it can never be picked up again later.
         self.selection = None;
@@ -2556,7 +2570,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 // right edge; tapping it cycles the order.
                 if self.screen_has_sort() && x >= sort_button_x(&self.layout) {
                     self.cycle_chapter_sort()?;
-                } else if matches!(self.screen(), Screen::Home | Screen::Stats) {
+                } else if matches!(self.screen(), Screen::Home | Screen::Stats) && !self.layout.desk
+                {
                     let (w, th) = (self.layout.width, self.layout.title_h);
                     let sends = crate::sync::cached_sends(&self.library_dir);
                     // Power sits at the far right; when a notification bell is
@@ -3041,6 +3056,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// stacking onto it — what the nav bar does, exposed so tests and the
     /// demo dumps land on the same screen a real tap would.
     fn goto_root(&mut self, screen: Screen) -> Result<()> {
+        if self.desk.is_some() && matches!(screen, Screen::Settings | Screen::PowerMenu) {
+            return self.push(screen);
+        }
         // A sheet belongs to the screen it was raised over. Going somewhere
         // else without dismissing it left it floating above a screen it says
         // nothing about — and covering that screen's nav bar.
@@ -3639,6 +3657,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// Open the quick-settings sheet over the current screen.
     fn open_quick_settings(&mut self) -> Result<()> {
+        // Frontlight, warmth and the device's quick toggles mean nothing in
+        // a Mac window: its settings are Preferences.
+        if self.desk.is_some() {
+            return self.desk_open_prefs(0).map(|_| ());
+        }
         self.sheet = Some(Sheet::QuickSettings);
         // Partial: the sheet only changes the strip it covers, and the panel
         // has a non-flashing partial waveform for exactly this (GLR16, or
@@ -4800,7 +4823,24 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 self.tap_wifi_password(&ssid, &password, x, y)?;
                 Ok(Flow::Continue)
             }
+            // The desktop prompt has buttons: only Download downloads.
+            Screen::UpdatePrompt { .. } if self.layout.desk => {
+                let [download, not_now] = desk_prompt_buttons(&self.layout);
+                let inside = |(bx, by, bw, bh): (u32, u32, u32, u32)| {
+                    x >= bx && x < bx + bw && y >= by && y < by + bh
+                };
+                if inside(download) {
+                    self.install_update()
+                } else if inside(not_now) {
+                    self.pop()
+                } else {
+                    Ok(Flow::Continue)
+                }
+            }
             Screen::UpdatePrompt { .. } => self.install_update(),
+            // The desktop toolbar (and ⌘[ / Esc) is Back there; a stray
+            // click in the text must not navigate.
+            Screen::Message { .. } if self.layout.desk => Ok(Flow::Continue),
             Screen::Message { .. } => self.pop(),
         }
     }
@@ -5206,6 +5246,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         else {
             return Ok(());
         };
+        self.apply_setting_action(action)
+    }
+
+    /// Do what a settings tile does: cycle its value (saved at once, the
+    /// screen repainted in place) or open the screen it leads to. Shared by
+    /// the Kobo Settings screen and the desktop's Preferences.
+    fn apply_setting_action(&mut self, action: SettingAction) -> Result<()> {
         let mut settings = self.load_settings();
         match action {
             SettingAction::OpenWifi => return self.open_wifi(),
@@ -8627,15 +8674,24 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     fn compose_discover(&self) -> RgbPage {
         let l = &self.layout;
         let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
-        let title = home_title(
-            env!("CARGO_PKG_VERSION"),
-            &self.active_profile,
-            self.battery_now(),
-        );
+        // In the desktop window the device's status line (version, battery,
+        // power) means nothing: the heading is the page's name, and the
+        // window's own controls quit.
+        let title = if l.desk {
+            "Discover".to_string()
+        } else {
+            home_title(
+                env!("CARGO_PKG_VERSION"),
+                &self.active_profile,
+                self.battery_now(),
+            )
+        };
         let mut chrome = compose_chrome_opts(l, &title, 0, 1, false);
         // Status-icon row, right to left: power (slot 0), then a bell when the
         // web has queued sends, then Bluetooth when a remote is connected.
-        draw_power_icon(&mut chrome, l);
+        if !l.desk {
+            draw_power_icon(&mut chrome, l);
+        }
         let mut slot = 1;
         if !crate::sync::cached_sends(&self.library_dir).is_empty() {
             draw_bell_icon(&mut chrome, l, slot);
@@ -8661,7 +8717,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     value: label,
                     detail,
                 },
-                l.text_px,
+                // The tile sets its value small against the row text; the
+                // desktop's row text is already small.
+                if l.desk { l.text_px * 1.35 } else { l.text_px },
                 &theme,
             );
         }
@@ -8693,7 +8751,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     &mut layer,
                     l.pad,
                     y,
-                    l.text_px * 0.7,
+                    if l.desk {
+                        l.text_px * 0.95
+                    } else {
+                        l.text_px * 0.7
+                    },
                     "None yet — Browse sources installs one.",
                     inner,
                     false,
@@ -8707,7 +8769,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         &mut layer,
                         l.pad,
                         y,
-                        l.text_px * 0.7,
+                        if l.desk {
+                            l.text_px * 0.95
+                        } else {
+                            l.text_px * 0.7
+                        },
                         &source.name,
                         inner,
                         false,
@@ -8770,6 +8836,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             cards.push((HOME_RECONNECT_ROW, "scan and rejoin your network"));
         }
         cards.extend(HOME_ROWS.iter().copied().zip(HOME_DETAILS.iter().copied()));
+        if self.layout.desk {
+            // The Mac app checks for updates from its menu bar and
+            // Preferences, and its books are read here, not by a Kobo.
+            cards.retain(|c| c.0 != "Check for updates");
+            for card in &mut cards {
+                if card.0 == "Books" {
+                    card.1 = "public-domain catalogues";
+                }
+            }
+            return cards;
+        }
         let notice = *self.update_notice.lock().unwrap_or_else(|e| e.into_inner());
         let detail = if self.dmg_updates {
             notice
@@ -8794,6 +8871,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let l = &self.layout;
         let gap = l.pad / 2;
         let top = l.content_top() + gap;
+        if l.desk {
+            // A Mac window: three to a line, each two rows tall.
+            return widgets::GridLayout::new(
+                l.pad,
+                top,
+                l.width.saturating_sub(l.pad * 2),
+                3,
+                l.row_h * 2,
+                gap,
+            );
+        }
         let avail = l.nav_top().saturating_sub(top + gap);
         let rows = (count as u32).div_ceil(SETTINGS_COLS).max(1);
         // Comfortably tall, but not the whole panel: a card with two lines of
@@ -9276,6 +9364,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 });
                 compose_chapter_list(l, title, &rows, *page, l.page_count(entries.len()), *sort)
             }
+            Screen::UpdatePrompt { body } if l.desk => compose_desk_update_prompt(l, body),
             Screen::UpdatePrompt { body } => compose_message(l, "Update available", body),
             Screen::Message { title, body } => compose_message(l, title, body),
         })
@@ -11115,16 +11204,22 @@ fn compose_chrome_paged(
     let mut canvas = GrayPage::new_white(l.width, l.height);
     let text_y = |top: u32, h: u32| top + h.saturating_sub(l.text_px as u32 + 4) / 2;
 
-    // Title bar with a separator line.
-    draw_text(
-        &mut canvas,
-        l.pad,
-        text_y(0, l.title_h),
-        l.text_px,
-        title,
-        l.width.saturating_sub(2 * l.pad) * 2 / 3,
-        true,
-    );
+    // Title bar with a separator line. In the desktop window the title is
+    // the toolbar's (as in any Mac app), so the strip only carries the
+    // screen's own controls (pager, sort) and a hairline under them.
+    if l.desk {
+        desk::set_screen_title(title);
+    } else {
+        draw_text(
+            &mut canvas,
+            l.pad,
+            text_y(0, l.title_h),
+            l.text_px,
+            title,
+            l.width.saturating_sub(2 * l.pad) * 2 / 3,
+            true,
+        );
+    }
     if page_count > 1 {
         // The page indicator IS the pager: "‹ 2/3 ›" in the title bar, with
         // the chevrons as the tap targets. A separate row of Previous/Next
@@ -11148,11 +11243,19 @@ fn compose_chrome_paged(
             );
         }
     }
-    hline(&mut canvas, l.title_h - 1, 0x55);
+    // The desktop's strip is a hairline only when it holds a pager.
+    if !l.desk || page_count > 1 {
+        hline(&mut canvas, l.title_h - 1, if l.desk { 0xE3 } else { 0x55 });
+    }
 
     // Bottom navigation bar. A single-page list shows just [< Back]; a
     // multi-page one splits into [< Back][First][Prev][Next][Last] (see
-    // [`UiLayout::nav_buttons`]).
+    // [`UiLayout::nav_buttons`]). The desktop window has no bottom bar:
+    // Back is the toolbar's (and ⌘[ / Esc), and the title strip's
+    // "‹ 2/3 ›" pages.
+    if l.desk {
+        return canvas;
+    }
     hline(&mut canvas, l.nav_top(), 0x55);
     let nav_y = text_y(l.nav_top(), l.nav_h);
     for (target, bx, bw) in l.nav_buttons(paged_nav) {
@@ -11703,6 +11806,71 @@ fn compose_status(l: &UiLayout, lines: &[&str]) -> GrayPage {
     canvas
 }
 
+/// The desktop update prompt's buttons, Download then Not now, as
+/// `(x, y, w, h)` in content pixels. One function for drawing and hit
+/// testing.
+fn desk_prompt_buttons(l: &UiLayout) -> [(u32, u32, u32, u32); 2] {
+    let h = l.row_h;
+    let w = measure_text(l.text_px, "Not now", true) + l.pad * 2;
+    let y = l.row_top(2) + l.row_h / 4;
+    [(l.pad, y, w + l.pad, h), (l.pad * 2 + w + l.pad, y, w, h)]
+}
+
+/// The update prompt in the desktop window: what is available, and two
+/// buttons. A click anywhere else does nothing (on the Kobo the whole
+/// screen is the "install" target and Back is the way out).
+fn compose_desk_update_prompt(l: &UiLayout, body: &str) -> GrayPage {
+    let headline = body.lines().next().unwrap_or(body);
+    let mut canvas = compose_chrome(l, "Update available", 0, 1);
+    draw_text(
+        &mut canvas,
+        l.pad,
+        l.row_top(0) + l.row_h.saturating_sub(l.text_px as u32 + 4) / 2,
+        l.text_px,
+        headline,
+        l.width.saturating_sub(2 * l.pad),
+        false,
+    );
+    for ((x, y, w, h), (label, primary)) in desk_prompt_buttons(l)
+        .into_iter()
+        .zip([("Download", true), ("Not now", false)])
+    {
+        if primary {
+            book_search::fill_gray(&mut canvas, (x, y, w, h), 0x00);
+        } else {
+            for (rx, ry, rw, rh) in [
+                (x, y, w, 1),
+                (x, y + h - 1, w, 1),
+                (x, y, 1, h),
+                (x + w - 1, y, 1, h),
+            ] {
+                book_search::fill_gray(&mut canvas, (rx, ry, rw, rh), 0x00);
+            }
+        }
+        let tw = measure_text(l.text_px, label, true);
+        let tx = x + w.saturating_sub(tw) / 2;
+        let ty = y + h.saturating_sub(l.text_px as u32 + 4) / 2;
+        if primary {
+            // White on black: draw on a scratch layer and invert it in.
+            let mut layer = GrayPage::new_white(tw + 2, l.text_px as u32 * 2);
+            draw_text(&mut layer, 0, 0, l.text_px, label, tw + 1, true);
+            for ly in 0..layer.height {
+                for lx in 0..layer.width {
+                    let (cx, cy) = (tx + lx, ty + ly);
+                    if cx < canvas.width && cy < canvas.height {
+                        let v = 255 - layer.pixels[(ly * layer.width + lx) as usize];
+                        let i = (cy * canvas.width + cx) as usize;
+                        canvas.pixels[i] = canvas.pixels[i].max(v);
+                    }
+                }
+            }
+        } else {
+            draw_text(&mut canvas, tx, ty, l.text_px, label, tw + 1, true);
+        }
+    }
+    canvas
+}
+
 /// An error/info screen: chrome + word-wrapped body + a Back row.
 fn compose_message(l: &UiLayout, title: &str, body: &str) -> GrayPage {
     let mut canvas = compose_chrome(l, title, 0, 1);
@@ -11723,15 +11891,17 @@ fn compose_message(l: &UiLayout, title: &str, body: &str) -> GrayPage {
         );
         row += 1;
     }
-    draw_text(
-        &mut canvas,
-        l.pad,
-        l.row_top(row + 1) + l.row_h.saturating_sub(l.text_px as u32 + 4) / 2,
-        l.text_px,
-        "< Back",
-        max_w,
-        true,
-    );
+    if !l.desk {
+        draw_text(
+            &mut canvas,
+            l.pad,
+            l.row_top(row + 1) + l.row_h.saturating_sub(l.text_px as u32 + 4) / 2,
+            l.text_px,
+            "< Back",
+            max_w,
+            true,
+        );
+    }
     canvas
 }
 

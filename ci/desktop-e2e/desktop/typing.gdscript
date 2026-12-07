@@ -30,9 +30,9 @@ expect-pixel 300 188 #a85f38 8
 # with a caret and a Search button, and no keyboard under it.
 dkey cmd+4
 wait-frame
-tap 1100 300
+tap 420 190
 wait-frame
-tap 500 118
+tap 500 91
 wait-frame
 wait 300
 type "Moby Dick"
@@ -52,7 +52,7 @@ expect-pixel 300 118 #000000 160
 
 # Dark appearance: the field follows the frame's mapping (dark paper,
 # light text and caret).
-tap 500 118
+tap 500 91
 wait-frame
 appearance dark
 wait-frame
