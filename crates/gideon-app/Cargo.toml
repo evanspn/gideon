@@ -13,6 +13,10 @@ path = "src/main.rs"
 [features]
 # Build with the Kobo e-ink framebuffer backend.
 kobo = ["gideon-device/kobo"]
+# Run `gideon browse` in a desktop window (macOS) for fast UI iteration:
+# mouse = touch, arrow/page keys = BT page-turn remote. Never enabled for
+# the Kobo build; the window crates are macOS-only dependencies below.
+desktop = ["dep:winit", "dep:softbuffer"]
 
 [dependencies]
 anyhow.workspace = true
@@ -32,6 +36,12 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 zip.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# Desktop window (feature `desktop`). Target-specific so they can never be
+# pulled into the armv7 Kobo build, even with the feature on.
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "0.4", optional = true, default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

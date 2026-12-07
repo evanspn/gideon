@@ -13892,3 +13892,69 @@ mod all_screens {
         std::fs::write(out.join("refresh.tsv"), tsv).unwrap();
     }
 }
+
+// --- desktop window input (gideon_device::desktop) ---
+
+/// Click the mouse at a point of a half-size desktop window: through the
+/// window-to-panel mapping, the pointer channel and the shared gesture
+/// classifiers — the path the macOS window feeds the app.
+fn desktop_click(sender: &gideon_device::desktop::PointerSender, panel_x: u32, panel_y: u32) {
+    use gideon_device::desktop::{window_to_screen, PointerEvent};
+    let window = (W / 2, H / 2);
+    let at = (f64::from(panel_x) / 2.0, f64::from(panel_y) / 2.0);
+    let (x, y) = window_to_screen(at, window, (W, H));
+    assert!(sender.send(PointerEvent::Down { x, y }));
+    assert!(sender.send(PointerEvent::Up { x, y }));
+}
+
+/// Where the nav tab `zone` is, in panel coordinates (as `tap_nav`).
+fn nav_point(zone: u32) -> (u32, u32) {
+    match tap_nav(zone) {
+        UiEvent::Tap { x, y } => (x, y),
+        _ => unreachable!(),
+    }
+}
+
+fn desktop_app(
+    library: &Path,
+) -> (
+    gideon_device::desktop::PointerSender,
+    UiApp<MemoryDisplay, gideon_device::desktop::DesktopInput, FakeGateway>,
+) {
+    let (sender, input) = gideon_device::desktop::input_channel();
+    let app = UiApp::new(
+        MemoryDisplay::new(W, H),
+        input,
+        FakeGateway::default(),
+        library.to_path_buf(),
+    )
+    .with_books_dir(library.join("Books"));
+    (sender, app)
+}
+
+#[test]
+fn desktop_mouse_clicks_on_the_nav_bar_switch_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut app) = desktop_app(dir.path());
+    let (lx, ly) = nav_point(0);
+    desktop_click(&sender, lx, ly);
+    // Closing the window drops the sender: the loop ends like the power
+    // menu's Close once the queued clicks are handled.
+    drop(sender);
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    assert!(matches!(app.screen(), Screen::Library { .. }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut app) = desktop_app(dir.path());
+    desktop_click(&sender, lx, ly);
+    let (tx, ty) = nav_point(1);
+    desktop_click(&sender, tx, ty);
+    drop(sender);
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    assert!(matches!(app.screen(), Screen::Stats), "the Today tab");
+    // Landing paint + one repaint per tab switch, each a whole new screen.
+    assert_eq!(
+        app.display().flushes,
+        vec![RefreshMode::Full, RefreshMode::Full, RefreshMode::Full]
+    );
+}

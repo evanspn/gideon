@@ -10,11 +10,17 @@
 //!   the configured (GitHub-hosted) source lists
 //! * `gideon read <file.cbz>` — read on the device framebuffer (Kobo
 //!   builds) or interactively in the terminal (desktop builds)
+//! * `gideon browse` — the touch UI: on the Kobo panel (`kobo` feature), in
+//!   a macOS window (`desktop` feature), or headless with `--screenshot`
 
 // Like `ui`, the MyAnimeList client is only reachable from the on-device
 // browse UI, so it looks dead in non-kobo builds (still exercised by tests).
 #[cfg_attr(not(feature = "kobo"), allow(dead_code))]
 mod mal;
+// The macOS window backend for `browse` (fast UI iteration; exercises none
+// of the Kobo device paths).
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+mod desktop;
 mod manga;
 mod reader;
 // Reading-progress sync wiring (gideon-sync bridge). Exercised by tests and the
@@ -129,7 +135,8 @@ enum Command {
         major: bool,
     },
 
-    /// Browse the library and manga sources on the device's touch screen.
+    /// Browse the library and manga sources on the device's touch screen
+    /// (or, in `desktop` builds, in a window with the mouse as the finger).
     Browse {
         /// Library directory.
         #[arg(long, default_value = "/mnt/onboard/Manga")]
@@ -140,8 +147,11 @@ enum Command {
         screenshot: Option<PathBuf>,
         /// Which screen `--screenshot` renders: today, library, books, or
         /// reader (the first EPUB on the shelf, open at its first page).
-        #[arg(long, default_value = "library")]
-        screen: String,
+        /// Default: library (desktop builds: the app's own landing screen).
+        #[arg(long)]
+        screen: Option<String>,
+        #[command(flatten)]
+        desktop: DesktopArgs,
     },
 
     /// Open a CBZ for reading.
@@ -152,6 +162,14 @@ enum Command {
         progress_file: Option<PathBuf>,
     },
 }
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+use desktop::DesktopArgs;
+
+/// Desktop-window options; none outside `desktop` builds on macOS.
+#[cfg(not(all(feature = "desktop", target_os = "macos")))]
+#[derive(clap::Args, Debug, Clone)]
+struct DesktopArgs {}
 
 #[derive(Subcommand)]
 enum SourceCommand {
@@ -252,7 +270,8 @@ fn main() -> Result<()> {
             library,
             screenshot,
             screen,
-        } => cmd_browse(library, screenshot, &screen),
+            desktop,
+        } => cmd_browse(library, screenshot, screen.as_deref(), desktop),
         Command::Read {
             path,
             progress_file,
@@ -501,10 +520,18 @@ fn reader_settings() -> (FitMode, u32) {
 }
 
 /// Data directory holding settings.json: $GIDEON_DATA_DIR if set (the Kobo
-/// install uses .adds/gideon/data), otherwise ~/.config/gideon.
+/// install uses .adds/gideon/data), otherwise ~/.config/gideon — or, in the
+/// macOS desktop build, ~/Library/Application Support/gideon.
 fn data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("GIDEON_DATA_DIR") {
         return PathBuf::from(dir);
+    }
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("gideon");
     }
     std::env::var("HOME")
         .map(|home| PathBuf::from(home).join(".config").join("gideon"))
@@ -648,18 +675,12 @@ fn cmd_update(check_only: bool, allow_major: bool) -> Result<()> {
 
 /// Render one browse screen headlessly to a PNG (desktop builds and CI
 /// smoke tests).
-fn browse_screenshot(library: PathBuf, out: PathBuf, screen: &str) -> Result<()> {
+#[cfg_attr(all(feature = "desktop", target_os = "macos"), allow(dead_code))]
+fn browse_screenshot(library: PathBuf, out: PathBuf, screen: Option<&str>) -> Result<()> {
     use gideon_device::{Display as _, FakeInput, MemoryDisplay};
 
-    let start = match screen {
-        "today" => ui::StartScreen::Today,
-        "library" | "manga" => ui::StartScreen::Library,
-        "books" => ui::StartScreen::Books,
-        "reader" => ui::StartScreen::Reader,
-        other => {
-            anyhow::bail!("unknown screen {other:?}: expected today, library, books or reader")
-        }
-    };
+    let screen = screen.unwrap_or("library");
+    let start = parse_start_screen(screen)?;
 
     let display = MemoryDisplay::new(1072, 1448);
     let input = FakeInput::new(Vec::new());
@@ -683,8 +704,26 @@ fn browse_screenshot(library: PathBuf, out: PathBuf, screen: &str) -> Result<()>
     Ok(())
 }
 
+/// The `browse --screen` names.
+fn parse_start_screen(screen: &str) -> Result<ui::StartScreen> {
+    Ok(match screen {
+        "today" => ui::StartScreen::Today,
+        "library" | "manga" => ui::StartScreen::Library,
+        "books" => ui::StartScreen::Books,
+        "reader" => ui::StartScreen::Reader,
+        other => {
+            anyhow::bail!("unknown screen {other:?}: expected today, library, books or reader")
+        }
+    })
+}
+
 #[cfg(feature = "kobo")]
-fn cmd_browse(library: PathBuf, screenshot: Option<PathBuf>, screen: &str) -> Result<()> {
+fn cmd_browse(
+    library: PathBuf,
+    screenshot: Option<PathBuf>,
+    screen: Option<&str>,
+    _desktop: DesktopArgs,
+) -> Result<()> {
     use gideon_device::kobo::KoboDisplay;
     use gideon_device::kobo_input::KoboTouch;
     use gideon_device::{Display as _, TouchTransform};
@@ -984,14 +1023,30 @@ fn show_fatal_on_display(display: &mut impl gideon_device::Display, message: &st
     std::thread::sleep(std::time::Duration::from_secs(20));
 }
 
-#[cfg(not(feature = "kobo"))]
-fn cmd_browse(library: PathBuf, screenshot: Option<PathBuf>, screen: &str) -> Result<()> {
+#[cfg(all(feature = "desktop", target_os = "macos", not(feature = "kobo")))]
+fn cmd_browse(
+    library: PathBuf,
+    screenshot: Option<PathBuf>,
+    screen: Option<&str>,
+    desktop: DesktopArgs,
+) -> Result<()> {
+    desktop::browse(library, screenshot, screen, desktop)
+}
+
+#[cfg(not(any(feature = "kobo", all(feature = "desktop", target_os = "macos"))))]
+fn cmd_browse(
+    library: PathBuf,
+    screenshot: Option<PathBuf>,
+    screen: Option<&str>,
+    _desktop: DesktopArgs,
+) -> Result<()> {
     match screenshot {
         Some(out) => browse_screenshot(library, out, screen),
         None => {
             println!(
                 "gideon browse drives the e-ink display and touch screen, which need \
-                 a Kobo device build (--features kobo).\nUse --screenshot out.png to \
+                 a Kobo device build (--features kobo), or a macOS window \
+                 (--features desktop).\nUse --screenshot out.png to \
                  render the home screen headlessly instead."
             );
             Ok(())
