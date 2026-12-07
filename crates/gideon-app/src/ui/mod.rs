@@ -162,6 +162,11 @@ fn title_case(s: &str) -> String {
 #[cfg(test)]
 mod tests;
 
+#[cfg_attr(
+    not(all(feature = "desktop", target_os = "macos")),
+    allow(unused_imports)
+)]
+pub use desk::window::{DeskCursor, DeskWindow};
 pub use gateway::{AidokuGateway, ChapterEntry, MangaEntry, SourceEntry, SourceGateway};
 pub use layout::{page_button_advances, Key, ReaderZone, TapTarget, UiLayout};
 

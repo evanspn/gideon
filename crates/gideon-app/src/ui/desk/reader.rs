@@ -12,9 +12,27 @@
 //! Input: arrows, Space and Page Up/Down turn pages (← is next in right to
 //! left), ⌘→ goes on to the next chapter, Esc or ⌘[ goes back to the
 //! Library with the selection kept. The wheel and a two-finger scroll turn
-//! pages; a click in the left or right third turns, the middle third
-//! toggles the toolbar. Any other ⌘ shortcut leaves the chapter and is then
-//! handled by the window as usual (see `DeskState::pending_key`).
+//! pages. Any other ⌘ shortcut leaves the chapter and is then handled by
+//! the window as usual (see `DeskState::pending_key`).
+//!
+//! The pointer is a magnifying glass over the page: a click zooms to twice
+//! the fitted size around the click, a drag (or a scroll) then pans, and
+//! another click (or Esc, or a page turn) zooms back out. A click on the
+//! reader's background beside the page turns, left or right as the arrows
+//! do.
+//!
+//! The toolbars stay out of the way: moving the mouse over the page never
+//! brings them back. They show when the pointer goes to the top or bottom
+//! edge of the window ([`EDGE_PT`]), on a click in that edge band, or on
+//! Tab, and hide again a few seconds after the pointer leaves them.
+//!
+//! F (or ⌃⌘F, or the green window button) reads full screen, in a Space of
+//! its own. There the edges no longer show the toolbars on hover (only Tab
+//! or a click in the edge band does), the pointer hides after
+//! [`CURSOR_HIDE`] at rest and comes back on a move without the toolbars,
+//! and Esc steps out: zoom first, then the toolbars, then full screen. A
+//! chapter left full screen opens the next one full screen too, until the
+//! app quits.
 //!
 //! Progress is saved on every turn, through the same store the Kobo reader
 //! uses, so a crash or a quit never loses the place.
@@ -24,14 +42,23 @@ use std::time::{Duration, Instant};
 use gideon_core::CbzDocument;
 use image::DynamicImage;
 
+use super::window::DeskCursor;
 use super::*;
 
 /// The reader toolbar's height, in points.
 pub(in crate::ui) const RD_TOOLBAR_PT: f32 = 48.0;
 /// The scrubber bar's height.
 pub(in crate::ui) const RD_BOTTOM_PT: f32 = 54.0;
-/// The toolbars hide this long after the pointer last moved.
-const CHROME_HIDE: Duration = Duration::from_millis(2000);
+/// The toolbars hide this long after they were shown, or after the
+/// pointer left them.
+const CHROME_HIDE: Duration = Duration::from_millis(3000);
+/// The band along the top and bottom edges (points) that shows the
+/// toolbars: on hover in a window, on a click anywhere.
+pub(in crate::ui) const EDGE_PT: f32 = 48.0;
+/// Full screen: the pointer hides after resting this long.
+pub(in crate::ui) const CURSOR_HIDE: Duration = Duration::from_millis(1500);
+/// A click on the page zooms it to this many times its fitted size.
+const ZOOM: u32 = 2;
 /// A spread needs a landscape window at least this wide (points) …
 const SPREAD_MIN_PT: f32 = 900.0;
 /// … and at least this much wider than tall.
@@ -68,6 +95,14 @@ pub(in crate::ui) struct DeskReader {
     /// The toolbars are showing.
     pub chrome: bool,
     chrome_at: Instant,
+    /// The pointer is over the toolbars or an edge: they stay up.
+    pub pinned: bool,
+    /// Zoomed in: where the zoomed view's top-left corner is drawn.
+    pub zoom: Option<(i32, i32)>,
+    /// A pan in progress: the drag's start, and `zoom` when it began.
+    pan_from: Option<((u32, u32), (i32, i32))>,
+    /// When the pointer last moved (full screen hides it after a rest).
+    moved_at: Instant,
     pub hover: Option<RTool>,
     wheel: i32,
     wheel_quiet_until: Option<Instant>,
@@ -93,6 +128,10 @@ impl DeskReader {
             single: false,
             chrome: true,
             chrome_at: Instant::now(),
+            pinned: false,
+            zoom: None,
+            pan_from: None,
+            moved_at: Instant::now(),
             hover: None,
             wheel: 0,
             wheel_quiet_until: None,
@@ -242,6 +281,117 @@ impl DeskReader {
         self.chrome = true;
         !was
     }
+
+    fn hide_chrome(&mut self) {
+        self.chrome = false;
+        self.pinned = false;
+    }
+
+    /// The pages of the current view at their fitted size, left to right,
+    /// with where each sits in the window (a page that cannot be read
+    /// keeps its slot, with no pixels).
+    pub(in crate::ui) fn place(&mut self, g: &ReaderGeom) -> Placed {
+        let view = self.view_at(self.page, g.spread);
+        let margin = g.px(6.0);
+        let area_h = g.height.saturating_sub(margin * 2);
+        let n = view.len() as u32;
+        let slot_w = g.width.saturating_sub(margin * 2) / n.max(1);
+        let mut pages: Vec<(usize, Option<RgbPage>)> = view
+            .iter()
+            .map(|&i| (i, self.fitted(i, slot_w, area_h)))
+            .collect();
+        if self.rtl {
+            pages.reverse();
+        }
+        // Centre the whole spread so the two pages meet at the gutter.
+        let total_w: u32 = pages
+            .iter()
+            .map(|(_, p)| p.as_ref().map_or(slot_w, |p| p.width))
+            .sum();
+        let mut x = g.width.saturating_sub(total_w) / 2;
+        let mut out = Vec::with_capacity(pages.len());
+        for (i, page) in pages {
+            let (w, h) = page
+                .as_ref()
+                .map_or((slot_w, area_h), |p| (p.width, p.height));
+            out.push((i, Rect::new(x, g.height.saturating_sub(h) / 2, w, h), page));
+            x += w;
+        }
+        Placed {
+            pages: out,
+            slot: (slot_w, area_h),
+        }
+    }
+
+    /// Zoom in around (x, y), keeping that point of the page under it.
+    fn zoom_at(&mut self, g: &ReaderGeom, bbox: Rect, x: u32, y: u32) {
+        let k = ZOOM as i64;
+        let zx = x as i64 - k * (x as i64 - bbox.x as i64);
+        let zy = y as i64 - k * (y as i64 - bbox.y as i64);
+        self.zoom = Some(clamp_zoom((zx as i32, zy as i32), bbox, g));
+    }
+
+    /// Pan the zoomed view to `to`, kept over the page.
+    fn pan_to(&mut self, g: &ReaderGeom, bbox: Rect, to: (i32, i32)) {
+        if self.zoom.is_some() {
+            self.zoom = Some(clamp_zoom(to, bbox, g));
+        }
+    }
+}
+
+/// A view's pages placed in the window: (page, where, pixels), left to
+/// right, and the slot each was fitted into.
+pub(in crate::ui) struct Placed {
+    pub pages: Vec<(usize, Rect, Option<RgbPage>)>,
+    pub slot: (u32, u32),
+}
+
+impl Placed {
+    /// Everything the pages cover.
+    pub fn bbox(&self) -> Rect {
+        let Some(first) = self.pages.first() else {
+            return Rect::new(0, 0, 0, 0);
+        };
+        let x0 = first.1.x;
+        let y0 = self.pages.iter().map(|p| p.1.y).min().unwrap_or(0);
+        let x1 = self.pages.iter().map(|p| p.1.right()).max().unwrap_or(x0);
+        let y1 = self.pages.iter().map(|p| p.1.bottom()).max().unwrap_or(y0);
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+/// Keep a zoomed view over the page: centred on an axis where the zoomed
+/// page fits the window, else with no background showing past its edges.
+fn clamp_zoom((zx, zy): (i32, i32), bbox: Rect, g: &ReaderGeom) -> (i32, i32) {
+    fn axis(z: i32, len: u32, view: u32) -> i32 {
+        if len <= view {
+            ((view - len) / 2) as i32
+        } else {
+            z.clamp(view as i32 - len as i32, 0)
+        }
+    }
+    (
+        axis(zx, bbox.w * ZOOM, g.width),
+        axis(zy, bbox.h * ZOOM, g.height),
+    )
+}
+
+/// Copy `src` into `dst` with its top-left at (x, y), which may be off the
+/// frame on any side.
+fn copy_clipped(dst: &mut RgbPage, src: &RgbPage, x: i64, y: i64) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + src.width as i64).min(dst.width as i64);
+    let y1 = (y + src.height as i64).min(dst.height as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let w = (x1 - x0) as usize * 3;
+    for dy in y0..y1 {
+        let s = (((dy - y) * src.width as i64 + (x0 - x)) * 3) as usize;
+        let d = ((dy * dst.width as i64 + x0) * 3) as usize;
+        dst.pixels[d..d + w].copy_from_slice(&src.pixels[s..s + w]);
+    }
 }
 
 /// Where the reader's parts are in a `width` x `height` window.
@@ -279,6 +429,12 @@ impl ReaderGeom {
 
     fn px(&self, pt: f32) -> u32 {
         (pt * self.scale).round() as u32
+    }
+
+    /// In the band along the top or bottom edge that brings the toolbars.
+    pub fn in_edge(&self, y: u32) -> bool {
+        let edge = self.px(EDGE_PT);
+        y < edge || y >= self.height.saturating_sub(edge)
     }
 
     fn pxf(&self, pt: f32) -> f32 {
@@ -373,63 +529,64 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let g = self.desk_reader_geom();
         let mut frame = RgbPage::new_white(g.width.max(1), g.height.max(1));
         fill_rect_rgb(&mut frame, 0, 0, g.width, g.height, READER_BG);
-        let view = r.view_at(r.page, g.spread);
-        let margin = g.px(6.0);
-        let area_h = g.height.saturating_sub(margin * 2);
-        let n = view.len() as u32;
-        let slot_w = g.width.saturating_sub(margin * 2) / n.max(1);
-        // Fit every page first, then centre the whole spread so the two
-        // pages meet at the gutter.
         // Dark: the pages are drawn pre-flipped, so the frame's dark mapping
         // gives them back their own colours (see `appearance`).
         let dark = self.desk_dark();
-        let pages: Vec<(usize, Option<RgbPage>)> = view
-            .iter()
-            .map(|&i| {
-                let mut page = r.fitted(i, slot_w, area_h);
-                if let Some(p) = page.as_mut() {
-                    super::appearance::protect_rgb(&mut p.pixels, dark);
+        let placed = r.place(&g);
+        let gutter = (placed.pages.len() == 2).then(|| placed.pages[0].1.right());
+        match r.zoom {
+            None => {
+                for (i, rect, page) in &placed.pages {
+                    match page {
+                        Some(p) => {
+                            let mut p = p.clone();
+                            super::appearance::protect_rgb(&mut p.pixels, dark);
+                            copy_into_rgb(&mut frame, &p, rect.x, rect.y);
+                        }
+                        None => {
+                            fill_rect_rgb(&mut frame, rect.x, rect.y, rect.w, rect.h, WHITE);
+                            centered_text(
+                                &mut frame,
+                                *rect,
+                                g.pxf(14.0),
+                                &format!("Page {} could not be read", i + 1),
+                                false,
+                                MUTED,
+                            );
+                        }
+                    }
                 }
-                (i, page)
-            })
-            .collect();
-        let total_w: u32 = pages
-            .iter()
-            .map(|(_, p)| p.as_ref().map_or(slot_w, |p| p.width))
-            .sum();
-        let mut x = g.width.saturating_sub(total_w) / 2;
-        let ordered: Vec<&(usize, Option<RgbPage>)> = if r.rtl {
-            pages.iter().rev().collect()
-        } else {
-            pages.iter().collect()
-        };
-        for (i, page) in ordered {
-            match page {
-                Some(p) => {
-                    let y = g.height.saturating_sub(p.height) / 2;
-                    copy_into_rgb(&mut frame, p, x, y);
-                    x += p.width;
-                }
-                None => {
-                    let r = Rect::new(x, margin, slot_w, area_h);
-                    fill_rect_rgb(&mut frame, r.x, r.y, r.w, r.h, WHITE);
-                    centered_text(
-                        &mut frame,
-                        r,
-                        g.pxf(14.0),
-                        &format!("Page {} could not be read", i + 1),
-                        false,
-                        MUTED,
-                    );
-                    x += slot_w;
+                if let Some(gx) = gutter {
+                    // The gutter: a hairline where the pages meet.
+                    fill_rect_rgb(&mut frame, gx, 0, 1, g.height, [0xD8, 0xD6, 0xD2]);
                 }
             }
-        }
-        if n == 2 {
-            // The gutter: a hairline where the pages meet.
-            let gx = g.width.saturating_sub(total_w) / 2
-                + ordered_first_width(&pages, r.rtl).unwrap_or(slot_w);
-            fill_rect_rgb(&mut frame, gx, 0, 1, g.height, [0xD8, 0xD6, 0xD2]);
+            Some(zoom) => {
+                // Each page scaled afresh from its source at the zoomed
+                // size (sharper than enlarging the fitted one), placed
+                // where the zoomed view puts it.
+                let bbox = placed.bbox();
+                let (zx, zy) = clamp_zoom(zoom, bbox, &g);
+                let (sw, sh) = placed.slot;
+                let k = ZOOM as i64;
+                for (i, rect, page) in &placed.pages {
+                    if page.is_none() {
+                        continue;
+                    }
+                    if let Some(mut p) = r.fitted(*i, sw * ZOOM, sh * ZOOM) {
+                        super::appearance::protect_rgb(&mut p.pixels, dark);
+                        let x = zx as i64 + k * (rect.x as i64 - bbox.x as i64);
+                        let y = zy as i64 + k * (rect.y as i64 - bbox.y as i64);
+                        copy_clipped(&mut frame, &p, x, y);
+                    }
+                }
+                if let Some(gx) = gutter {
+                    let x = zx as i64 + k * (gx as i64 - bbox.x as i64);
+                    if (0..g.width as i64).contains(&x) {
+                        fill_rect_rgb(&mut frame, x as u32, 0, 1, g.height, [0xD8, 0xD6, 0xD2]);
+                    }
+                }
+            }
         }
         if r.chrome {
             self.draw_desk_reader_chrome(&mut frame, r, &g);
@@ -656,30 +813,94 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             desk.menu = None;
             desk.hover = None;
         }
+        // Full screen: carry on as the last chapter was read, and start
+        // with the toolbars out of the way.
+        let mut fullscreen = self.desk_fullscreen();
+        if !fullscreen {
+            let again = self.desk.as_ref().is_some_and(|d| d.reader_fullscreen);
+            if let Some(desk) = self.desk.as_mut() {
+                desk.reader_owns_fullscreen = again;
+            }
+            if again {
+                self.desk_request_fullscreen(true);
+                fullscreen = self.desk_fullscreen();
+            }
+        }
+        if fullscreen {
+            r.hide_chrome();
+        }
+        let pointer = self.desk.as_ref().and_then(|d| d.pointer);
+        if let Some((x, y)) = pointer {
+            let g = self.desk_reader_geom();
+            let cursor = self.desk_reader_cursor(&mut r, &g, x, y);
+            self.desk_set_cursor(cursor);
+        }
         self.paint_desk_reader(&mut r, RefreshMode::Full)?;
 
         let outcome = loop {
-            let event = if r.chrome && r.hover.is_none() {
-                let left = CHROME_HIDE.saturating_sub(r.chrome_at.elapsed());
-                match self.input.poll_event(left.max(Duration::from_millis(1))) {
-                    Ok(Some(event)) => Ok(event),
-                    Ok(None) => {
-                        if r.chrome_at.elapsed() >= CHROME_HIDE {
-                            r.chrome = false;
-                            self.paint_desk_reader(&mut r, RefreshMode::Partial)?;
-                        }
-                        continue;
+            // Full screen came or went (F, ⌃⌘F, the green button, Esc).
+            let now_full = self.desk_fullscreen();
+            if now_full != fullscreen {
+                fullscreen = now_full;
+                if fullscreen {
+                    if let Some(desk) = self.desk.as_mut() {
+                        desk.reader_owns_fullscreen = true;
                     }
-                    Err(e) => Err(e),
+                    if r.chrome {
+                        r.hide_chrome();
+                        self.paint_desk_reader(&mut r, RefreshMode::Partial)?;
+                    }
+                    r.moved_at = Instant::now();
+                } else {
+                    self.desk_set_cursor_visible(true);
                 }
-            } else {
-                wait_without_sleeper(&mut self.input, &mut self.lights)
+            }
+            // What comes due without input: the toolbars hiding, and full
+            // screen's pointer hiding.
+            let chrome_due = (r.chrome && !r.pinned).then(|| r.chrome_at + CHROME_HIDE);
+            let cursor_due =
+                (fullscreen && !self.desk_cursor_hidden() && !r.pinned && r.pan_from.is_none())
+                    .then(|| r.moved_at + CURSOR_HIDE);
+            let due = chrome_due.into_iter().chain(cursor_due).min();
+            let event = match due {
+                Some(due) => {
+                    let left = due.saturating_duration_since(Instant::now());
+                    match self.input.poll_event(left.max(Duration::from_millis(1))) {
+                        Ok(Some(event)) => Ok(event),
+                        Ok(None) => {
+                            let now = Instant::now();
+                            if chrome_due.is_some_and(|d| now >= d) {
+                                r.hide_chrome();
+                                self.paint_desk_reader(&mut r, RefreshMode::Partial)?;
+                            }
+                            if cursor_due.is_some_and(|d| now >= d) {
+                                self.desk_set_cursor_visible(false);
+                            }
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => wait_without_sleeper(&mut self.input, &mut self.lights),
             };
             let g = self.desk_reader_geom();
             let event = match event {
                 Err(_) => break ReaderOutcome::Quit,
                 Ok(event) => event,
             };
+            // The mouse moved or clicked: the pointer shows again (never
+            // the toolbars).
+            if matches!(
+                event,
+                UiEvent::Hover { .. }
+                    | UiEvent::Tap { .. }
+                    | UiEvent::Drag { .. }
+                    | UiEvent::Swipe { .. }
+                    | UiEvent::Scroll { .. }
+            ) {
+                r.moved_at = Instant::now();
+                self.desk_set_cursor_visible(true);
+            }
             let turn = |r: &mut DeskReader, forward: bool| -> Option<bool> {
                 // Some(moved); None: past the end.
                 if forward {
@@ -700,8 +921,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 Paint,
                 Nothing,
             }
+            // Where the pointer is now, to give it its shape afterwards.
+            let mut point = None;
             let act = match event {
                 UiEvent::Tap { x, y } => {
+                    point = Some((x, y));
                     let hit = if r.chrome {
                         self.desk_reader_tools(&r, &g)
                             .into_iter()
@@ -715,35 +939,49 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         Some((RTool::NextChapter, _)) => Act::Leave(ReaderOutcome::NextChapter),
                         Some((RTool::Single, _)) => {
                             r.single = true;
+                            r.zoom = None;
                             self.desk_save_page_layout("single");
                             Act::Paint
                         }
                         Some((RTool::Spread, _)) => {
                             r.single = false;
+                            r.zoom = None;
                             r.align(g.spread);
                             self.desk_save_page_layout("spread");
                             Act::Paint
                         }
                         Some((RTool::Rtl, _)) | Some((RTool::Ltr, _)) => {
                             r.rtl = matches!(hit, Some((RTool::Rtl, _)));
+                            r.zoom = None;
                             self.desk_save_direction(series, r.rtl);
                             Act::Paint
                         }
                         Some((RTool::Scrub, track)) => {
+                            r.zoom = None;
                             scrub_to(&mut r, track, x, g.spread);
                             Act::Paint
                         }
                         None if in_bars => Act::Nothing,
+                        // The edge band: the toolbars.
+                        None if !r.chrome && g.in_edge(y) => {
+                            r.show_chrome();
+                            Act::Paint
+                        }
+                        None if r.zoom.is_some() => {
+                            r.zoom = None;
+                            Act::Paint
+                        }
                         None => {
-                            let third = g.width / 3;
-                            if x < third {
+                            let bbox = r.place(&g).bbox();
+                            if bbox.contains(x, y) {
+                                r.zoom_at(&g, bbox, x, y);
+                                Act::Paint
+                            } else if x < bbox.x {
                                 Act::Turn(r.rtl)
-                            } else if x >= g.width - third {
+                            } else if x >= bbox.right() {
                                 Act::Turn(!r.rtl)
                             } else {
-                                r.chrome = !r.chrome;
-                                r.chrome_at = Instant::now();
-                                Act::Paint
+                                Act::Nothing
                             }
                         }
                     }
@@ -752,30 +990,72 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 UiEvent::Drag { x0, y0, x1, .. } | UiEvent::Swipe { x0, y0, x1, .. }
                     if r.chrome && g.bottom.contains(x0, y0) =>
                 {
+                    r.zoom = None;
                     scrub_to(&mut r, g.track(), x1, g.spread);
                     Act::Paint
                 }
+                // Dragging a zoomed page pans it.
+                UiEvent::Drag { x0, y0, x1, y1 } | UiEvent::Swipe { x0, y0, x1, y1 }
+                    if r.zoom.is_some() =>
+                {
+                    let from = match r.pan_from {
+                        Some((start, from)) if start == (x0, y0) => from,
+                        _ => r.zoom.unwrap_or_default(),
+                    };
+                    r.pan_from = matches!(event, UiEvent::Drag { .. }).then_some(((x0, y0), from));
+                    let to = (
+                        from.0 + (x1 as i32 - x0 as i32),
+                        from.1 + (y1 as i32 - y0 as i32),
+                    );
+                    let bbox = r.place(&g).bbox();
+                    r.pan_to(&g, bbox, to);
+                    point = Some((x1, y1));
+                    Act::Paint
+                }
                 UiEvent::Hover { x, y } => {
-                    let shown = r.show_chrome();
-                    let hot = self
-                        .desk_reader_tools(&r, &g)
-                        .into_iter()
-                        .find(|(_, rect)| rect.contains(x, y))
-                        .map(|(t, _)| t);
-                    // Over a toolbar the chrome stays; elsewhere it hides
-                    // again once the pointer rests.
-                    let over_bars = g.toolbar.contains(x, y) || g.bottom.contains(x, y);
-                    let changed = hot != r.hover;
-                    r.hover = hot;
-                    if over_bars {
-                        // Keep it up while the pointer is over a bar.
-                        r.chrome_at = Instant::now() + Duration::from_secs(3600);
+                    point = Some((x, y));
+                    if let Some(desk) = self.desk.as_mut() {
+                        desk.pointer = Some((x, y));
                     }
-                    if shown || changed {
+                    // Only the edges bring the toolbars, and only in a
+                    // window; over the toolbars they stay up.
+                    let over_bars =
+                        r.chrome && (g.toolbar.contains(x, y) || g.bottom.contains(x, y));
+                    let at_edge = !fullscreen && g.in_edge(y);
+                    let mut paint = false;
+                    if over_bars || at_edge {
+                        paint = r.show_chrome();
+                        r.pinned = true;
+                    } else if r.pinned {
+                        // Left them: they hide a while from now.
+                        r.pinned = false;
+                        r.chrome_at = Instant::now();
+                    }
+                    let hot = if r.chrome {
+                        self.desk_reader_tools(&r, &g)
+                            .into_iter()
+                            .find(|(_, rect)| rect.contains(x, y))
+                            .map(|(t, _)| t)
+                    } else {
+                        None
+                    };
+                    if hot != r.hover {
+                        r.hover = hot;
+                        paint = true;
+                    }
+                    if paint {
                         Act::Paint
                     } else {
                         Act::Nothing
                     }
+                }
+                UiEvent::Scroll { x, y, dy } if r.zoom.is_some() => {
+                    // Zoomed: the wheel pans down and up the page.
+                    point = Some((x, y));
+                    let (zx, zy) = r.zoom.unwrap_or_default();
+                    let bbox = r.place(&g).bbox();
+                    r.pan_to(&g, bbox, (zx, zy - dy));
+                    Act::Paint
                 }
                 UiEvent::Scroll { dy, .. } => {
                     let now = Instant::now();
@@ -814,7 +1094,35 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         }
                     } else {
                         match key {
+                            // Esc steps out one layer at a time: the zoom,
+                            // then (full screen) the toolbars, then full
+                            // screen; in a window it leaves the chapter.
+                            DeskKey::Escape if r.zoom.is_some() => {
+                                r.zoom = None;
+                                Act::Paint
+                            }
+                            DeskKey::Escape if fullscreen && r.chrome => {
+                                r.hide_chrome();
+                                Act::Paint
+                            }
+                            DeskKey::Escape if fullscreen => {
+                                self.desk_request_fullscreen(false);
+                                r.show_chrome();
+                                Act::Paint
+                            }
                             DeskKey::Escape => Act::Leave(ReaderOutcome::Back),
+                            DeskKey::Tab => {
+                                if r.chrome {
+                                    r.hide_chrome();
+                                } else {
+                                    r.show_chrome();
+                                }
+                                Act::Paint
+                            }
+                            DeskKey::Char('f') | DeskKey::Char('F') if !mods.ctrl && !mods.alt => {
+                                self.desk_request_fullscreen(!fullscreen);
+                                Act::Nothing
+                            }
                             DeskKey::Left => Act::Turn(r.rtl),
                             DeskKey::Right => Act::Turn(!r.rtl),
                             DeskKey::Up | DeskKey::PageUp => Act::Turn(false),
@@ -822,10 +1130,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             DeskKey::Down | DeskKey::PageDown | DeskKey::Enter => Act::Turn(true),
                             DeskKey::Home => {
                                 r.page = 0;
+                                r.zoom = None;
                                 Act::Paint
                             }
                             DeskKey::End => {
                                 r.page = r.count - 1;
+                                r.zoom = None;
                                 r.align(g.spread);
                                 Act::Paint
                             }
@@ -850,6 +1160,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     if self.display.resize(width, height) {
                         self.rebuild_layout();
                         r.scaled.clear();
+                        r.zoom = None;
+                        r.pan_from = None;
                         let spread = self.desk_reader_geom().spread;
                         r.align(spread);
                         self.paint_desk_reader(&mut r, RefreshMode::Full)?;
@@ -865,10 +1177,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             match act {
                 Act::Turn(forward) => match turn(&mut r, forward) {
                     Some(true) => {
-                        // Reading hides the toolbars.
-                        if r.hover.is_none() {
+                        // Reading hides the toolbars, and shows the new
+                        // page whole.
+                        if !r.pinned {
                             r.chrome = false;
                         }
+                        r.zoom = None;
                         r.save_place(&mut store, key, g.spread);
                         let _ = store.merge_save(&progress_file);
                         self.paint_desk_reader(&mut r, RefreshMode::Partial)?;
@@ -891,18 +1205,76 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             if wheel_turn {
                 r.wheel_quiet_until = Some(Instant::now() + WHEEL_SETTLE);
             }
+            if let Some((x, y)) = point {
+                let cursor = self.desk_reader_cursor(&mut r, &g, x, y);
+                self.desk_set_cursor(cursor);
+            }
         };
         let spread = self.desk_reader_geom().spread;
         r.save_place(&mut store, key, spread);
         store.merge_save(&progress_file)?;
         self.invalidate_progress_cache();
         self.trigger_sync();
+        // Full screen is remembered for the next chapter; going back to the
+        // Library leaves the full screen the reader made.
+        let full_now = self.desk_fullscreen();
+        let owned = self.desk.as_ref().is_some_and(|d| d.reader_owns_fullscreen);
+        if let Some(desk) = self.desk.as_mut() {
+            desk.reader_fullscreen = full_now;
+        }
+        if outcome != ReaderOutcome::NextChapter {
+            if full_now && owned {
+                self.desk_request_fullscreen(false);
+            }
+            if let Some(desk) = self.desk.as_mut() {
+                desk.reader_owns_fullscreen = false;
+            }
+            self.desk_set_cursor_visible(true);
+            self.desk_set_cursor(DeskCursor::Arrow);
+        }
         self.rebuild_layout();
         if outcome == ReaderOutcome::Back {
             self.render_current(RefreshMode::Full)?;
             self.input.discard_queued();
         }
         Ok(outcome)
+    }
+
+    /// The pointer over (x, y) in the reader: a hand over a toolbar control
+    /// (and over the edge band that brings the toolbars, where a click
+    /// does), the arrow elsewhere on the toolbars and the background, and a
+    /// magnifying glass over the page (or anywhere, once zoomed).
+    pub(in crate::ui) fn desk_reader_cursor(
+        &self,
+        r: &mut DeskReader,
+        g: &ReaderGeom,
+        x: u32,
+        y: u32,
+    ) -> DeskCursor {
+        if r.chrome {
+            if self
+                .desk_reader_tools(r, g)
+                .iter()
+                .any(|(_, rect)| rect.contains(x, y))
+            {
+                return DeskCursor::Pointer;
+            }
+            if g.toolbar.contains(x, y) || g.bottom.contains(x, y) {
+                return DeskCursor::Arrow;
+            }
+        } else if g.in_edge(y) {
+            // The edge band, where a click brings the toolbars (in a window
+            // the hover there has usually shown them already).
+            return DeskCursor::Pointer;
+        }
+        if r.zoom.is_some() {
+            return DeskCursor::ZoomOut;
+        }
+        if r.place(g).bbox().contains(x, y) {
+            DeskCursor::ZoomIn
+        } else {
+            DeskCursor::Arrow
+        }
     }
 
     /// The desktop's own preferences (`desktop.json` beside the settings).
@@ -950,8 +1322,37 @@ fn scrub_to(r: &mut DeskReader, track: Rect, x: u32, spread: bool) {
     r.align(spread);
 }
 
-/// The width of the page drawn first (leftmost) in a two-page view.
-fn ordered_first_width(pages: &[(usize, Option<RgbPage>)], rtl: bool) -> Option<u32> {
-    let first = if rtl { pages.last() } else { pages.first() };
-    first.and_then(|(_, p)| p.as_ref().map(|p| p.width))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_zoomed_view_stays_over_the_page() {
+        let g = ReaderGeom::new(880, 600, 1.0);
+        let page = Rect::new(146, 6, 588, 588);
+        // Twice the page (1176) is wider and taller than the window: it
+        // pans between its edges and no further.
+        assert_eq!(clamp_zoom((50, 50), page, &g), (0, 0));
+        assert_eq!(clamp_zoom((-100, -200), page, &g), (-100, -200));
+        assert_eq!(clamp_zoom((-900, -900), page, &g), (-296, -576));
+        // A page that zoomed still fits is centred.
+        let small = Rect::new(390, 250, 100, 100);
+        assert_eq!(clamp_zoom((-500, 7), small, &g), (340, 200));
+    }
+
+    #[test]
+    fn copies_clip_on_every_side() {
+        let mut dst = RgbPage::new_white(4, 4);
+        let src = RgbPage {
+            width: 3,
+            height: 3,
+            pixels: vec![0; 27],
+        };
+        copy_clipped(&mut dst, &src, -2, 3);
+        assert_eq!(dst.pixel(0, 3), [0, 0, 0]);
+        assert_eq!(dst.pixel(1, 3), [255, 255, 255]);
+        assert_eq!(dst.pixel(0, 2), [255, 255, 255]);
+        copy_clipped(&mut dst, &src, 10, 10);
+        copy_clipped(&mut dst, &src, -5, 0);
+    }
 }
