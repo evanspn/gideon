@@ -630,6 +630,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             CbzDocument::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
         let progress_file = progress_path(&self.library_dir);
         let mut store = ProgressStore::load(&progress_file).unwrap_or_default();
+        // Where this chapter stood before the session, so closing it can tell
+        // whether this read is the one that carried it past the MyAnimeList
+        // threshold.
+        let before = store.get(key);
         store.set_last_opened(series_key_of(key), key);
         let _ = store.merge_save(&progress_file);
 
@@ -895,6 +899,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let spread = self.desk_reader_geom().spread;
         r.save_place(&mut store, key, spread);
         store.merge_save(&progress_file)?;
+        crate::sync::note_chapter(&self.library_dir, key, before, false);
         self.invalidate_progress_cache();
         self.trigger_sync();
         self.rebuild_layout();

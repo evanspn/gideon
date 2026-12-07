@@ -165,8 +165,9 @@ fn search_manga(fetcher: &dyn Fetcher, query: &str) -> Result<Vec<u8>> {
 /// must only ever run this once per series, never per chapter.
 pub fn metadata_for_title(fetcher: &dyn Fetcher, title: &str) -> Result<Option<SeriesMeta>> {
     let query = series_query(title);
+    let author = author_hint(title);
     let body = search_manga(fetcher, &query)?;
-    if let Some(meta) = parse_metadata_match(&body, &query)? {
+    if let Some(meta) = parse_metadata_match_with(&body, &query, author.as_deref())? {
         return Ok(Some(meta));
     }
     // The first page of results was fetched with the user's spelling; the
@@ -174,7 +175,7 @@ pub fn metadata_for_title(fetcher: &dyn Fetcher, title: &str) -> Result<Option<S
     // retry can find an entry the first query ranked off the page.
     for variant in parse_title_variants(&body, &query)? {
         let body = search_manga(fetcher, &variant)?;
-        if let Some(meta) = parse_metadata_match(&body, &variant)? {
+        if let Some(meta) = parse_metadata_match_with(&body, &variant, author.as_deref())? {
             return Ok(Some(meta));
         }
     }
@@ -186,6 +187,10 @@ pub fn metadata_for_title(fetcher: &dyn Fetcher, title: &str) -> Result<Option<S
 /// ("Berserk (Deluxe Edition)", "Manga - Berserk"); dropping them is what
 /// lets an *exact* match rule still hit.
 fn series_query(title: &str) -> String {
+    // Folder names stand in underscores for characters a filesystem refused
+    // ("Ranma 1_2" for "Ranma ½", "_______BLEACH" for a Japanese prefix).
+    let title = title.replace('_', " ");
+    let title = title.as_str();
     let mut out = String::with_capacity(title.len());
     let mut depth = 0usize;
     for c in title.chars() {
@@ -218,6 +223,7 @@ fn series_query(title: &str) -> String {
 /// there collapse to the empty string and would make every Japanese title
 /// "equal" to every other.
 fn norm_title(title: &str) -> String {
+    let title = title.replace('½', " 1 2 ");
     let mut out = String::with_capacity(title.len());
     let mut pending_space = false;
     for c in title.chars() {
@@ -231,26 +237,94 @@ fn norm_title(title: &str) -> String {
             pending_space = true;
         }
     }
-    out
+    // A leading article carries no meaning across catalogues.
+    match out.strip_prefix("the ") {
+        Some(rest) if !rest.is_empty() => rest.to_string(),
+        _ => out,
+    }
+}
+
+/// [`norm_title`] with the spaces gone, so "BloodCovered" and "Blood
+/// Covered" meet.
+fn compact_title(title: &str) -> String {
+    norm_title(title).replace(' ', "")
+}
+
+/// A parenthetical in a folder name that reads like a person's name —
+/// "Judge (TONOGAI Yoshiki)", "Kasane (MATSUURA Daruma)" — which tells two
+/// same-named series apart. Editions ("(Color)", "(Deluxe Edition)") aren't
+/// names: those are two-plus words, letters only, none of them edition words.
+fn author_hint(title: &str) -> Option<String> {
+    let start = title.find('(')?;
+    let end = title[start..].find(')')? + start;
+    let inner = title[start + 1..end].trim();
+    let words: Vec<&str> = inner.split_whitespace().collect();
+    const NOT_NAMES: [&str; 8] = [
+        "color",
+        "colour",
+        "edition",
+        "deluxe",
+        "official",
+        "digital",
+        "complete",
+        "remastered",
+    ];
+    let looks_like_name = words.len() >= 2
+        && words
+            .iter()
+            .all(|w| w.chars().all(|c| c.is_alphabetic() || c == '-'))
+        && !words
+            .iter()
+            .any(|w| NOT_NAMES.contains(&w.to_lowercase().as_str()));
+    looks_like_name.then(|| inner.to_string())
+}
+
+/// [`parse_metadata_match_with`] without an author hint.
+#[cfg(test)]
+pub fn parse_metadata_match(body: &[u8], query: &str) -> Result<Option<SeriesMeta>> {
+    parse_metadata_match_with(body, query, None)
 }
 
 /// Pick the entry of a Jikan `/manga?q=` response whose title *is* `query`
-/// (normalised) and return its metadata, or `None` when nothing matches that
-/// strictly.
+/// (normalised) and return its metadata, or `None` when nothing matches
+/// that strictly. `author` is a hint from the folder name ([`author_hint`]).
 ///
-/// Novels are dropped the way the web sync drops them: MyAnimeList lists a
-/// manga and its light-novel original under near-identical titles, and the
-/// novel's chapter count and score describe a different work.
-pub fn parse_metadata_match(body: &[u8], query: &str) -> Result<Option<SeriesMeta>> {
+/// A candidate matches when ANY title MyAnimeList has for it — main,
+/// English, Japanese, synonyms, the `titles` list — equals the query once
+/// normalised, or equals it with spaces removed. Among matches the pick
+/// prefers: the hinted author, then comics over novels (MAL lists a manga and
+/// its light-novel original under near-identical titles), then an exact over
+/// a space-insensitive match, then search order. Every MAL type is allowed —
+/// a series only on MAL as a novel or a one-shot still gets an id.
+pub fn parse_metadata_match_with(
+    body: &[u8],
+    query: &str,
+    author: Option<&str>,
+) -> Result<Option<SeriesMeta>> {
     #[derive(Deserialize)]
     struct Response {
         data: Vec<Entry>,
     }
     #[derive(Deserialize)]
+    struct Named {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    }
+    #[derive(Deserialize)]
     struct Entry {
+        #[serde(default, deserialize_with = "lenient")]
+        mal_id: Option<u32>,
         title: Option<String>,
         title_english: Option<String>,
         title_japanese: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        title_synonyms: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "lenient")]
+        titles: Option<Vec<Named>>,
+        #[serde(default, deserialize_with = "lenient")]
+        authors: Option<Vec<Named>>,
         #[serde(default, deserialize_with = "lenient")]
         r#type: Option<String>,
         // Leniently parsed for the same reason the ranking is: MyAnimeList
@@ -279,23 +353,54 @@ pub fn parse_metadata_match(body: &[u8], query: &str) -> Result<Option<SeriesMet
         return Ok(None); // nothing to match on — never guess
     }
 
+    let compact = compact_title(query);
+    // Author names come "Last, First" from Jikan and "LAST First" from
+    // folders: compare as sets of lowercase words.
+    let words = |s: &str| -> std::collections::BTreeSet<String> {
+        norm_title(s).split(' ').map(str::to_string).collect()
+    };
+    let hint = author.map(words);
+
+    let mut best: Option<((bool, bool, bool), Entry)> = None;
     for entry in response.data {
-        if entry.r#type.as_deref().is_some_and(|t| {
-            t.eq_ignore_ascii_case("novel") || t.eq_ignore_ascii_case("Light Novel")
-        }) {
-            continue;
-        }
-        let matched = [
+        let mut titles: Vec<&str> = [
             entry.title.as_deref(),
             entry.title_english.as_deref(),
             entry.title_japanese.as_deref(),
         ]
         .into_iter()
         .flatten()
-        .any(|t| norm_title(t) == needle);
-        if !matched {
+        .collect();
+        titles.extend(entry.title_synonyms.iter().flatten().map(String::as_str));
+        titles.extend(
+            entry
+                .titles
+                .iter()
+                .flatten()
+                .filter_map(|t| t.title.as_deref()),
+        );
+        let exact = titles.iter().any(|t| norm_title(t) == needle);
+        if !exact && !titles.iter().any(|t| compact_title(t) == compact) {
             continue;
         }
+        let comic = !entry.r#type.as_deref().is_some_and(|t| {
+            t.eq_ignore_ascii_case("novel") || t.eq_ignore_ascii_case("Light Novel")
+        });
+        let by_author = hint.as_ref().is_some_and(|h| {
+            entry
+                .authors
+                .iter()
+                .flatten()
+                .filter_map(|a| a.name.as_deref())
+                .any(|n| words(n) == *h)
+        });
+        let rank = (by_author, comic, exact);
+        // Search order breaks ties: only a strictly better candidate replaces.
+        if best.as_ref().is_none_or(|(r, _)| rank > *r) {
+            best = Some((rank, entry));
+        }
+    }
+    if let Some((_, entry)) = best {
         let meta = SeriesMeta {
             score: entry.score.filter(|s| s.is_finite()),
             status: entry
@@ -317,6 +422,8 @@ pub fn parse_metadata_match(body: &[u8], query: &str) -> Result<Option<SeriesMet
             // Stamped by whoever stores it, not by the parse: this function
             // says what MyAnimeList knows, not when we asked.
             fetched_at: None,
+            // What progress sync keys the series by on MyAnimeList.
+            mal_id: entry.mal_id.filter(|id| *id > 0),
         };
         // An entry that matched but knows nothing is still no metadata.
         return Ok((!meta.is_empty()).then_some(meta));
@@ -455,6 +562,101 @@ pub fn parse_popular(body: &[u8]) -> Result<Vec<PopularManga>> {
 
 #[cfg(test)]
 mod tests {
+    /// Jikan `/manga?q=` body from (mal_id, title, english, synonyms, type, author).
+    type Row<'a> = (u32, &'a str, &'a str, &'a [&'a str], &'a str, &'a str);
+
+    fn jikan(rows: &[Row]) -> Vec<u8> {
+        let data: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(id, t, en, syn, ty, au)| {
+                serde_json::json!({
+                    "mal_id": id, "title": t, "title_english": en,
+                    "title_synonyms": syn, "type": ty, "score": 8.0,
+                    "authors": [{"name": au}],
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "data": data })).unwrap()
+    }
+
+    fn id_for(body: &[u8], folder: &str) -> Option<u32> {
+        let q = series_query(folder);
+        parse_metadata_match_with(body, &q, author_hint(folder).as_deref())
+            .unwrap()
+            .and_then(|m| m.mal_id)
+    }
+
+    #[test]
+    fn real_library_misses_now_match() {
+        // English folder names whose MAL main title is romaji.
+        let cases: [(&str, u32, &str, &str); 5] = [
+            ("Cage of Eden", 13675, "Eden no Ori", "Cage of Eden"),
+            (
+                "Goodnight Punpun",
+                4632,
+                "Oyasumi Punpun",
+                "Goodnight Punpun",
+            ),
+            ("Parasyte", 401, "Kiseijuu", "Parasyte"),
+            (
+                "Drifting Dragons",
+                104565,
+                "Kuutei Dragons",
+                "Drifting Dragons",
+            ),
+            ("PTSD Radio", 25459, "Kouishou Radio", "PTSD Radio"),
+        ];
+        for (folder, id, romaji, en) in cases {
+            let body = jikan(&[(id, romaji, en, &[], "Manga", "X, Y")]);
+            assert_eq!(id_for(&body, folder), Some(id), "{folder}");
+        }
+        // Joined word on MAL's side.
+        let body = jikan(&[(9999, "Corpse Party: BloodCovered", "", &[], "Manga", "")]);
+        assert_eq!(id_for(&body, "Corpse Party - Blood Covered"), Some(9999));
+        // ½ in MAL, underscore in the folder.
+        let body = jikan(&[(55, "Ranma ½", "Ranma 1/2", &[], "Manga", "")]);
+        assert_eq!(id_for(&body, "Ranma 1_2"), Some(55));
+        // A synonym only; the light novel listed first loses to the manga.
+        let body = jikan(&[
+            (
+                1,
+                "Higurashi no Naku Koro ni: Onikakushi-hen",
+                "",
+                &["Higurashi When They Cry - Abducted by Demons Arc"],
+                "Light Novel",
+                "",
+            ),
+            (
+                2,
+                "Higurashi no Naku Koro ni: Onikakushi-hen",
+                "",
+                &["Higurashi When They Cry - Abducted by Demons Arc"],
+                "Manga",
+                "",
+            ),
+        ]);
+        assert_eq!(
+            id_for(&body, "Higurashi When They Cry - Abducted by Demons Arc"),
+            Some(2)
+        );
+        // A series only on MAL as a novel still gets its id.
+        let body = jikan(&[(3, "Only A Novel", "", &[], "Light Novel", "")]);
+        assert_eq!(id_for(&body, "Only A Novel"), Some(3));
+    }
+
+    #[test]
+    fn an_author_in_the_folder_name_picks_between_namesakes() {
+        let body = jikan(&[
+            (10, "Judge", "", &[], "Manga", "Someone, Else"),
+            (11, "Judge", "", &[], "Manga", "Tonogai, Yoshiki"),
+        ]);
+        assert_eq!(id_for(&body, "Judge (TONOGAI Yoshiki)"), Some(11));
+        assert_eq!(id_for(&body, "Judge"), Some(10), "no hint: search order");
+        assert_eq!(author_hint("Bleach (Color)"), None);
+        assert_eq!(author_hint("Berserk (Deluxe Edition)"), None);
+        assert_eq!(id_for(&body, "Nothing Like It"), None);
+    }
+
     use super::*;
     use gideon_sources::fetch::FakeFetcher;
 
@@ -743,6 +945,8 @@ mod tests {
         assert_eq!(meta.rank, Some(1));
         // 0 chapters means "still running", not zero.
         assert_eq!(meta.total_chapters, None);
+        // The id is what MyAnimeList progress sync keys the series by.
+        assert_eq!(meta.mal_id, Some(2));
 
         // A near-miss title is not a match: no metadata beats wrong metadata.
         assert_eq!(

@@ -131,3 +131,100 @@ someone-else flow is caught, not just a direct account swap. A *first* sign-in
   key wired into the device, with the account/sign-in UI (email → password).
 - ✅ Web dashboard (`web/`): sign in with the same email + password, view the
   synced `reading_progress`. Deployed to Vercel.
+
+## MyAnimeList: the authority for chapters read
+
+MyAnimeList holds one number per manga (chapters read) plus a status, and it
+is **authoritative** for both across every gideon device. Page-within-chapter
+has no home on MAL, so it stays in `reading_progress` (furthest-page-wins,
+above). Code: `crates/gideon-sync/src/mal.rs` (rules, queue, transport),
+`Account::sync_mal` / `Account::note_chapter`, `api/mal-progress.js`.
+
+**Where the MAL connection lives.** Server-side, in `mal_links` (migration
+0008), one row per gideon user, sealed with a key derived from
+`MAL_CLIENT_SECRET`. Devices and the dashboard call the gideon-sync site with
+their Supabase JWT; the site verifies it with Supabase Auth and reads/writes
+the row *with that JWT*, so RLS limits every request to its own user's link.
+No MAL token, refresh token or client secret is ever on a device or in a
+browser. Token refresh is server-side and single-winner (`updated_at` compare-
+and-swap). Browsers that connected under the old browser-held scheme hand
+their tokens over once (`POST /api/mal-progress?action=link`) and forget them.
+
+**Mapping.** A series syncs with MAL when it has an id: the user's override
+(`SeriesRef.mal_override`, set with `gideon mal-link <library> <series>
+<id|none|auto>`; 0 opts out) else the Jikan title match (`SeriesMeta.mal_id`).
+Unmatched series sync through `reading_progress` only. Chapter files are
+numbered from their names (`gideon_core::chapter`), falling back to reading
+order for the whole series when any name lacks a number.
+
+**What counts as read (the 50% rule).** A chapter counts — and is queued for
+MAL — only when the furthest page reached covers at least half its pages
+(`MAL_READ_THRESHOLD`), finishing included. It's queued at the moment it
+crosses, so opening the wrong chapter and backing out never reaches MAL. A
+series' count is the highest chapter number that passed, so a mistaken jump
+to chapter 40 doesn't set MAL to 40. "completed" is only sent when the last
+chapter (MAL's final count) passes.
+
+**Queue.** `.gideon/mal_queue.json`, one pending `{mal_id, chapters_read,
+status, at, allow_decrease}` per series, latest wins; a pending explicit
+unread stays an unread through later progress. Mark-unread of a counted
+chapter queues `allow_decrease`.
+
+**Reconcile** (on library open/app start, chapter close, wake once the radio
+is back, pre-sleep, and "Sync now"; on the existing background sync thread,
+after the `reading_progress` merge):
+
+1. Push the queue. The server reads MAL's entry first and never lowers the
+   count unless `allow_decrease`. Applied/kept updates leave the queue;
+   failures stay. A 429 stops the batch.
+2. Pull the whole list (paginated) and apply it: chapters up to MAL's count
+   become read, *finished* chapters past it become unread (MAL wins even when
+   local was ahead), and "continue" moves to the next chapter, page 1. Series
+   with a still-pending update, and series MAL doesn't list, are left alone.
+   Page positions in unfinished chapters are never touched.
+3. Failures back off (1 min doubling to 6 h; a 429 enters at 8 min or
+   `Retry-After`); "Sync now" ignores the backoff. A site 401 refreshes the
+   Supabase session once and retries.
+
+The first reconcile after linking offers every mapped series' existing count
+to MAL (never lowering it), so linking can't mark old reading unread.
+
+The dashboard no longer pushes to MAL on its own (that would undo a device's
+explicit unread); it shows MAL's counts on the shelf, and keeps "Sync Kobo
+reading" as a manual, never-lowering catch-up.
+
+### Where you continue
+
+- **Page position always syncs**, with no threshold: every page turn goes to
+  Supabase as before (furthest page wins inside a chapter). Only MAL's
+  chapter count waits for the 50% rule.
+- **Latest wins for which chapter**: when a pulled row is newer than the
+  chapter this device last had open in that series, "continue" follows it.
+- **Never behind MAL**: after the MAL pull, a "continue" chapter MAL already
+  counts as read moves to the first chapter past MAL's count, page 1 (a
+  position already inside that chapter is kept). A series completed on MAL
+  is shown read and opens at its last chapter.
+
+### A series arriving on a device
+
+When a series lands on a device (source download, sideload, Send to Kobo) or
+gains its MAL id, it is brought level with the last pulled MAL list
+(`mal_list.json`, beside `progress.json`): chapters up to MAL's count are
+marked read and "continue" points past them. This is local, so it works
+offline and never blocks; the next online sync corrects it. It never writes
+to MAL. Chapters map by the source's own numbers in the file names
+("Chapter 10.5"), so a partial download maps correctly; only an unnumbered
+series falls back to reading order. If MAL's next chapter isn't downloaded,
+opening the series says "Continue at chapter N — not downloaded yet" over the
+chapter list it is downloaded from.
+
+### Matching series to MAL
+
+Matches are kept per account in `mal_matches` (migration 0008) and come with
+every pull. Precedence on a device: its own `gideon mal-link` override, then
+the user's pick on the web ("Match on MyAnimeList"), then the device's
+metadata match, then the web's automatic match. Matching compares every title
+MAL has (main, English, Japanese, synonyms), ignores case, punctuation,
+spacing ("BloodCovered"), a leading "The" and "½"/"1_2", uses an author in
+the folder name ("Judge (TONOGAI Yoshiki)") to pick between namesakes, and
+allows every MAL type with comics preferred over novels.

@@ -2730,6 +2730,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // - Offline (or no source link, or the fetch fails): show what's on
         //   disk. Crucially we do NOT try to bring Wi-Fi up here — viewing your
         //   downloads must never be blocked by the UI attempting to connect.
+        //
+        // When MyAnimeList says you're past every chapter on the device, say
+        // where to pick up while the list loads — that list is where the next
+        // chapter gets downloaded.
+        if let Some(hint) = crate::sync::mal_continue_hint(&self.library_dir, series_dir) {
+            self.show_status(&[&hint, "Opening the chapter list…"])?;
+        }
         if self.is_online() {
             let index = gideon_core::SeriesIndex::load(&self.library_dir);
             if let Some(origin) = index.get(series_dir) {
@@ -4994,7 +5001,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     fn tap_account_menu(&mut self, row: usize) -> Result<()> {
         match (self.account_email(), row) {
             (Some(_), 1) => {
-                self.trigger_sync();
+                // "Sync now" includes MyAnimeList, even mid-backoff.
+                crate::sync::sync_now(&self.library_dir, self.gateway.background_clone());
                 self.show_status(&["Syncing in the background…"])?;
                 self.render_current(RefreshMode::Full)?;
             }
@@ -6823,6 +6831,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             CbzDocument::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
         let progress_file = progress_path(&self.library_dir);
         let mut store = ProgressStore::load(&progress_file).unwrap_or_default();
+        // Where this chapter stood before the session, so closing it can tell
+        // whether this read is the one that carried it past the MyAnimeList
+        // threshold.
+        let before = store.get(key);
 
         // Record this chapter as the series' last-opened the moment it opens —
         // BEFORE the first page even paints — so "resume" always lands here,
@@ -7441,6 +7453,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             reader.save_progress(&mut store, key);
         }
         store.merge_save(&progress_file)?;
+        crate::sync::note_chapter(&self.library_dir, key, before, false);
         // The shelf's cached store is stale now — the session moved pages.
         self.invalidate_progress_cache();
         // Reading advanced this chapter's page: push it (and pull anything new)
@@ -8948,6 +8961,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     // background sync stops being invisible. Appended (not
                     // inserted) so the action rows keep their tap indices.
                     .chain(crate::sync::status_line().map(|line| (line, false)))
+                    // MyAnimeList: when it last synced, and how many series
+                    // are still waiting to reach it (the pending indicator).
+                    .chain(
+                        crate::sync::mal_status_line(&self.library_dir).map(|line| (line, false)),
+                    )
                     .collect(),
                     None => vec![
                         ("Sign in with email".to_string(), true),
@@ -10528,8 +10546,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let path = progress_path(&self.library_dir);
         // forget() does the load-remove-write under the store lock, so a
         // background sync's concurrent addition isn't dropped by a stale save.
+        let before = ProgressStore::load(&path).ok().and_then(|s| s.get(key));
         let removed = ProgressStore::forget(&path, key)?;
         if removed {
+            // An explicit unread is the one change allowed to lower MyAnimeList.
+            crate::sync::note_chapter(&self.library_dir, key, before, true);
             self.invalidate_progress_cache();
         }
         Ok(removed)
@@ -10547,10 +10568,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             .max(1);
         let path = progress_path(&self.library_dir);
         let mut store = ProgressStore::load(&path).unwrap_or_default();
+        let before = store.get(key);
         store.update(key, total - 1, total);
         // Mark-read advances to the last page; merge_save folds in (furthest
         // wins) so a concurrent sync write to another chapter survives.
         store.merge_save(&path)?;
+        crate::sync::note_chapter(&self.library_dir, key, before, false);
         self.invalidate_progress_cache();
         Ok(())
     }
@@ -12581,6 +12604,10 @@ fn record_chapter_in_index(
         eprintln!("gideon: couldn't save the series index: {e}");
     }
     drop(_g);
+    // Already matched to MyAnimeList (a later chapter of a known series):
+    // mark what MAL says is read and point "continue" past it. Local and
+    // cached — never blocks the download, never writes to MAL.
+    crate::sync::apply_cached_mal(library_dir, &dir);
     // Best-effort, and only queued: the lookup runs on the metadata thread,
     // never in front of the next chapter of a batch (a blackholed MyAnimeList
     // used to hold the batch here for ~90 s). It no-ops when offline, when the

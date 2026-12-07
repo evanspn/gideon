@@ -10,6 +10,8 @@
 // SDK, no CDN). The anon key is public by design — row-level security
 // (auth.uid()), not the key, is what scopes every row to its owner.
 
+import { matchSeries, parseSeries, pickBest, searchPath } from "./malmatch.js";
+
 const SUPABASE_URL = "https://sqlkceqkdtmejhdoycsr.supabase.co";
 const SUPABASE_ANON_KEY =
   "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InNxbGtjZXFrZHRtZWpoZG95Y3NyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODMyOTE5MDAsImV4cCI6MjA5ODg2NzkwMH0.K8kXfcIihjw0Mz5qm1hW7nXHcymhN-yMLrV6CaLU1eo";
@@ -482,10 +484,14 @@ async function malGet(path) {
   const res = await fetch(`api/mal?path=${encodeURIComponent(path)}`);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(
-      data.error === "proxy-unconfigured"
-        ? "MyAnimeList isn't configured for this site yet."
-        : data.message || data.error || `MyAnimeList error (${res.status})`
+    const unconfigured = data.error === "proxy-unconfigured";
+    throw Object.assign(
+      new Error(
+        unconfigured
+          ? "MyAnimeList isn't configured for this site yet."
+          : data.message || data.error || `MyAnimeList error (${res.status})`
+      ),
+      { status: res.status, unconfigured }
     );
   }
   return data;
@@ -495,9 +501,11 @@ async function malGet(path) {
 //
 // One tap connects the reader's own MAL account: the browser runs the PKCE
 // dance against MAL's authorize page, and /api/mal-oauth (which holds the
-// client secret) exchanges the code. Tokens live only in this browser,
-// scoped to the signed-in gideon account so a shared browser never leaks a
-// connection between users.
+// client secret) exchanges the code and keeps the tokens server-side against
+// the signed-in gideon account — the same connection the Kobo and the Mac
+// app sync reading progress through. The browser keeps only a marker
+// ({ linked, username }), scoped to the gideon account so a shared browser
+// never shows one user's connection to another.
 
 const MAL_PKCE_KEY = "gideon.mal.pkce";
 
@@ -610,29 +618,18 @@ async function finishMalConnect() {
     return true;
   }
   try {
+    const session = state.session || loadSession();
+    if (!session?.access_token) throw new Error("sign in to gideon first, then tap Connect");
     const res = await fetch("api/mal-oauth?action=token", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
       body: JSON.stringify({ code, verifier: pending.verifier }),
     });
-    const tok = await res.json().catch(() => ({}));
-    if (!res.ok || !tok.access_token) throw new Error(tok.error || "token exchange failed");
-    const conn = {
-      access_token: tok.access_token,
-      refresh_token: tok.refresh_token,
-      expires_at: Math.floor(Date.now() / 1000) + (tok.expires_in || 3600),
-      username: null,
-    };
-    // Learn who this is, for the UI and for recommendations (best-effort).
-    const me = await fetch(`api/mal?path=${encodeURIComponent("users/@me")}`, {
-      headers: { "X-MAL-USER-TOKEN": conn.access_token },
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null);
-    conn.username = me?.name || null;
-    // Store under the account that STARTED the dance — even if this browser
-    // is signed out right now, the tokens belong to that user and will be
-    // there the moment they sign back in. Never a shared anonymous slot.
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.linked) throw new Error(out.error || "token exchange failed");
+    const conn = { linked: true, username: out.username || null };
+    // Store under the account that STARTED the dance. Only a marker: the
+    // tokens stayed on the server.
     localStorage.setItem(malKeyFor(pending.email || state.session?.email || loadSession()?.email), JSON.stringify(conn));
     state.malToast = `MyAnimeList connected${conn.username ? ` as ${conn.username}` : ""} ✓`;
   } catch (e) {
@@ -644,53 +641,92 @@ async function finishMalConnect() {
   return true;
 }
 
-// A valid user access token, refreshing near expiry. Null = disconnected
-// (dead refresh token); the UI falls back to the Connect button.
-//
-// Hardened per review: single-flight (two tabs refreshing concurrently would
-// burn the rotated pair), persist-before-anything-else, and only a definitive
-// invalid_grant disconnects — a MAL 5xx keeps the old token and tries again
-// later rather than forcing everyone back through OAuth on a blip.
-let malRefreshInFlight = null;
-async function malUserToken() {
+// The signed-in gideon session's JWT, which the MAL endpoints accept in
+// place of a MAL token (the server holds that). Null when signed out.
+function gideonJwt() {
+  return (state.session || loadSession())?.access_token || null;
+}
+
+// A browser that connected before the server held connections still has
+// raw MAL tokens in localStorage. Hand them to the server once (so the Kobo
+// and Mac app can sync through the same connection), then forget them.
+// Best-effort: a failure leaves them for the next load.
+async function migrateLegacyMalConn() {
   const conn = malConn();
-  if (!conn?.access_token) return null;
-  if (conn.expires_at - 300 > Math.floor(Date.now() / 1000)) return conn.access_token;
-  if (!malRefreshInFlight) {
-    malRefreshInFlight = (async () => {
-      try {
-        const res = await fetch("api/mal-oauth?action=refresh", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ refresh_token: conn.refresh_token }),
-        });
-        const tok = await res.json().catch(() => ({}));
-        if (res.ok && tok.access_token) {
-          saveMalConn({
-            ...conn,
-            access_token: tok.access_token,
-            refresh_token: tok.refresh_token,
-            expires_at: Math.floor(Date.now() / 1000) + (tok.expires_in || 3600),
-          });
-          return tok.access_token;
-        }
-        if (res.status === 400 || res.status === 401) {
-          // Definitive rejection. Another tab may have rotated the pair
-          // under us — re-read before declaring the connection dead.
-          const latest = malConn();
-          if (latest && latest.refresh_token !== conn.refresh_token) return latest.access_token;
-          clearMalConn();
-          return null;
-        }
-        return conn.access_token; // transient upstream trouble: keep going
-      } catch {
-        return conn.access_token; // network blip: keep going
-      } finally {
-        malRefreshInFlight = null;
-      }
-    })();
+  const jwt = gideonJwt();
+  if (!conn?.access_token || !jwt) return;
+  const res = await fetch("api/mal-progress?action=link", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+    body: JSON.stringify({
+      access_token: conn.access_token,
+      refresh_token: conn.refresh_token,
+      expires_in: Math.max(0, (conn.expires_at || 0) - Math.floor(Date.now() / 1000)),
+      username: conn.username || null,
+    }),
+  }).catch(() => null);
+  if (res?.ok) saveMalConn({ linked: true, username: conn.username || null });
+}
+
+// A personal MAL call through the proxy, as the signed-in gideon user, with
+// one session refresh on 401. A 409 means the server has no (working)
+// connection for this account: drop the marker so the UI offers Connect.
+async function malPersonal(path, init = {}, retry = true) {
+  // A browser still holding legacy tokens hands them over first, or the
+  // server would answer "not linked" and the connection would be dropped.
+  if (retry) await migrateLegacyMalConn();
+  const jwt = gideonJwt();
+  if (!jwt) throw Object.assign(new Error("Sign in to gideon first."), { reconnect: true });
+  const res = await fetch(`api/mal?path=${encodeURIComponent(path)}`, {
+    ...init,
+    headers: { ...(init.headers || {}), Authorization: `Bearer ${jwt}` },
+  });
+  const session = state.session || loadSession();
+  if (res.status === 401 && retry && session?.refresh_token) {
+    const next = await refreshSession(session).catch(() => null);
+    if (next) return malPersonal(path, init, false);
   }
-  return malRefreshInFlight;
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 409) {
+    clearMalConn();
+    throw Object.assign(new Error("MyAnimeList needs a reconnect."), { reconnect: true });
+  }
+  if (!res.ok) {
+    throw Object.assign(new Error(data.error || `MyAnimeList error (${res.status})`), {
+      status: res.status,
+    });
+  }
+  return data;
+}
+
+// MyAnimeList's view of the user's reading — the same authoritative list
+// every gideon device reconciles against — keyed by normalized title for the
+// library shelf. Null when not connected or unreachable (decor, never
+// blocks the dashboard).
+async function fetchMalProgress() {
+  if (!malConn()) return null;
+  await migrateLegacyMalConn();
+  const jwt = gideonJwt();
+  if (!jwt) return null;
+  const res = await fetch("api/mal-progress", { headers: { Authorization: `Bearer ${jwt}` } }).catch(
+    () => null
+  );
+  if (!res) return null;
+  if (res.status === 409) {
+    clearMalConn();
+    return null;
+  }
+  if (!res.ok) return null;
+  const d = await res.json().catch(() => ({}));
+  const map = new Map();
+  for (const e of d.entries || []) {
+    if (e.title) map.set(normTitle(e.title), { chapters: e.chapters_read || 0, status: e.status || "" });
+  }
+  return map;
+}
+
+function seriesMalProgress(series) {
+  return state.malProgress?.get(normTitle(seriesQuery(displayTitle(series)))) ?? null;
 }
 
 const malCover = (n) => n?.main_picture?.large || n?.main_picture?.medium || null;
@@ -1187,47 +1223,25 @@ function seriesRating(series) {
 // --- authenticated MAL calls (through the proxy, user token forwarded) ------
 
 async function malUserGet(path) {
-  const token = await malUserToken();
-  if (!token) {
-    throw Object.assign(new Error("MyAnimeList needs a reconnect."), { reconnect: true });
-  }
-  const res = await fetch(`api/mal?path=${encodeURIComponent(path)}`, {
-    headers: { "X-MAL-USER-TOKEN": token },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || `MyAnimeList error (${res.status})`), {
-      status: res.status,
-    });
-  }
-  return data;
+  return malPersonal(path);
 }
 
 async function malUserPatch(path, fields) {
-  const token = await malUserToken();
-  if (!token) {
-    throw Object.assign(new Error("MyAnimeList needs a reconnect."), { reconnect: true });
-  }
-  const res = await fetch(`api/mal?path=${encodeURIComponent(path)}`, {
+  return malPersonal(path, {
     method: "PATCH",
-    headers: { "X-MAL-USER-TOKEN": token, "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(fields),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || `MyAnimeList error (${res.status})`), {
-      status: res.status,
-    });
-  }
-  return data;
 }
 
 // --- Sync the Kobo's reading history onto the connected MAL list ------------
 //
-// Safety rules from review: only write entries whose normalized title matches
-// the MAL search result EXACTLY (a fuzzy write could scribble on a stranger
-// series in the user's real list — the one failure recovery can't undo);
-// never move MAL progress backwards (furthest-wins, gideon's cardinal rule,
+// Safety rules from review: a write goes to the entry web/malmatch.js matched
+// with confidence (≥ 90%: the folder name equals one of MAL's titles, main,
+// English, Japanese or synonym, after normalising) or to the reader's own
+// pick; a best guess (75–90%) is written but flagged in the report with a
+// "Match" button so a wrong one is fixed in one tap; anything weaker is never
+// written. Never move MAL progress backwards (furthest-wins, gideon's cardinal rule,
 // applied to the MAL side too); duplicates of one MAL entry across library
 // folders merge to the furthest chapter. Idempotent, so re-running resumes.
 
@@ -1240,19 +1254,15 @@ const seriesQuery = (title) =>
 const finishedChapters = (g) =>
   g.chapters.filter((c) => c.total_pages > 0 && c.current_page + 1 >= c.total_pages).length;
 
-// --- Auto-sync -------------------------------------------------------------
+// --- Manual catch-up sync ----------------------------------------------------
 //
-// Connecting an account is the user saying "keep my list up to date"; a button
-// they have to remember to press is not that. So the sync runs itself on every
-// dashboard load — which also covers the moment right after the OAuth return,
-// since boot() awaits finishMalConnect() before showDashboard().
-//
-// It is gated, not unconditional: a full run is one MAL request per series and
-// MAL rate-limits hard, so a run only happens when the finished-chapter picture
-// has actually changed since the last successful one. The watermark lives in
-// localStorage next to the tokens (browser-only, like everything MAL here —
-// there is no server-side copy of the token, so there is nothing to sync from
-// while the dashboard is closed).
+// Devices own MyAnimeList progress now: they queue chapter counts offline and
+// reconcile with MAL (the authority) through api/mal-progress. This dashboard
+// no longer pushes on its own — an automatic furthest-wins push from here
+// would put back a chapter someone deliberately marked unread on a device.
+// The "Sync Kobo reading" button remains as an explicit one-off catch-up
+// (it never lowers MAL), with a watermark and backoff so repeated taps
+// don't hammer MAL.
 
 const malSyncKeyFor = (email) => `gideon.malsync.${email || "anon"}`;
 const malSyncKey = () => malSyncKeyFor(state.session?.email || loadSession()?.email);
@@ -1302,18 +1312,6 @@ function malSyncSignature(groups) {
     .join("|");
 }
 
-function maybeAutoSyncMal(email, rows) {
-  if (!malConn() || state.malSync?.phase === "running") return;
-  const groups = groupBySeries(rows);
-  // Nothing finished yet — a run would read the MAL list and write nothing.
-  if (!groups.some((g) => finishedChapters(g) > 0)) return;
-  const mark = malSyncMark();
-  if (mark?.ok && mark.sig === malSyncSignature(groups)) return;
-  if (mark && !mark.ok && Date.now() - (mark.at || 0) < malSyncBackoffMs(mark.fails || 1)) return;
-  // Nothing awaits this, so it must swallow its own rejection: an unhandled
-  // one here would surface as a console error on an ordinary dashboard load.
-  syncKoboToMal(email, rows).catch(() => {});
-}
 
 // Records the watermark around a run, so the next load knows whether there is
 // anything new to send. A manual tap on "Sync Kobo reading" comes through here
@@ -1335,6 +1333,80 @@ async function syncKoboToMal(email, rows) {
   setMalSyncMark({ at: Date.now(), sig, ok: done, fails });
 }
 
+// --- series → MAL entry matches (mal_matches, migration 0008) ---------------
+//
+// Shared with every device: a match is made once (by the matcher, or by the
+// reader in the picker) and reused. A 'user' row always wins; an 'auto' row
+// is reused without searching again. Read/written straight through PostgREST
+// with the session, so RLS scopes it to this account.
+
+async function loadMalMatches() {
+  const res = await authedFetch("mal_matches?select=series_key,mal_id,title,confidence,source").catch(
+    () => null
+  );
+  if (!res?.ok) return null;
+  const rows = await res.json().catch(() => null);
+  if (!Array.isArray(rows)) return null;
+  return new Map(rows.filter((r) => r?.series_key).map((r) => [r.series_key, r]));
+}
+
+// An 'auto' save only fills a gap (ignore-duplicates), so it can never
+// replace a reader's own pick; a 'user' save replaces whatever was there.
+async function saveMalMatch(series, { mal_id, title, confidence, source }) {
+  const row = {
+    series_key: series,
+    mal_id: mal_id || null,
+    title: title || null,
+    confidence: confidence ?? null,
+    source,
+    updated_at: new Date().toISOString(),
+  };
+  const res = await authedFetch("mal_matches?on_conflict=user_id,series_key", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Prefer: `resolution=${source === "user" ? "merge-duplicates" : "ignore-duplicates"},return=minimal`,
+    },
+    body: JSON.stringify(row),
+  });
+  if (!res.ok) throw new Error(`Couldn't save the match (${res.status}).`);
+  if (!state.malMatches) state.malMatches = new Map();
+  if (source === "user" || !state.malMatches.has(series)) state.malMatches.set(series, row);
+}
+
+// MAL search with backoff: a 429 or 5xx (or no answer at all) waits 2s, 4s,
+// 8s and tries again rather than skipping the series. Still failing, the
+// error goes up marked transient so the series is reported "retry later".
+const MAL_SEARCH_BACKOFF_MS = [2000, 4000, 8000];
+
+async function malSearchWithBackoff(q) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await sleep(250);
+      const d = await malGet(searchPath(q));
+      return (d.data || []).map((x) => x.node).filter(Boolean);
+    } catch (e) {
+      const transient = !e.unconfigured && (e.status == null || e.status === 429 || e.status >= 500);
+      if (!transient || attempt >= MAL_SEARCH_BACKOFF_MS.length) {
+        throw Object.assign(e, { transient: transient || e.unconfigured });
+      }
+      const wait = MAL_SEARCH_BACKOFF_MS[attempt];
+      if (state.malSync?.phase === "running") {
+        state.malSync.note = `MyAnimeList is busy — trying again in ${wait / 1000}s…`;
+        patchMalSync();
+      }
+      await sleep(wait);
+    }
+  }
+}
+
+const searchDownReason = (e) =>
+  e.unconfigured
+    ? "MyAnimeList isn't configured for this site yet"
+    : e.status === 429
+      ? "MyAnimeList search is rate-limiting — sync again later"
+      : "MyAnimeList search didn't answer — sync again later";
+
 async function runKoboToMalSync(email, rows) {
   const groups = groupBySeries(rows);
   state.malSync = { phase: "running", note: "Reading your MAL list…", report: [] };
@@ -1342,8 +1414,12 @@ async function runKoboToMalSync(email, rows) {
 
   let existing;
   try {
-    const d = await malUserGet("users/@me/mangalist?limit=1000&fields=list_status&nsfw=true");
-    existing = new Map((d.data || []).filter((e) => e.node?.id).map((e) => [e.node.id, e.list_status || {}]));
+    const d = await malUserGet("users/@me/mangalist?limit=1000&fields=list_status,num_chapters&nsfw=true");
+    existing = new Map(
+      (d.data || [])
+        .filter((e) => e.node?.id)
+        .map((e) => [e.node.id, { ...(e.list_status || {}), total: e.node.num_chapters || 0 }])
+    );
   } catch (e) {
     state.malSync = {
       phase: "error",
@@ -1354,55 +1430,107 @@ async function runKoboToMalSync(email, rows) {
     return;
   }
 
-  // Phase 1: match every series (exact title only), merging duplicate folders.
-  const targets = new Map(); // mal_id -> { titles, finished, num_chapters }
+  // Remembered matches; unreadable means "search everything", never "stop".
+  state.malMatches = (await loadMalMatches()) || state.malMatches || new Map();
+
+  // Phase 1: match every series, merging duplicate folders of one MAL entry.
+  // Every series ends with a row in the report — nothing is skipped silently.
+  const targets = new Map(); // mal_id -> { malTitle, finished, num_chapters, series: [...] }
   const report = [];
   state.malSync.report = report;
-  let i = 0;
-  // Set when a series was skipped for a reason a later run could do better on
-  // (MAL search unreachable), as opposed to a settled "no confident match".
   let retryable = false;
+  let rateLimited = false;
+  // Once MAL search has stayed down through the whole backoff, the rest of
+  // the run doesn't hammer it again: those series are "retry later" too.
+  let searchDown = null;
+  let i = 0;
   for (const g of groups) {
     i++;
     state.malSync.note = `Matching ${i}/${groups.length}…`;
     patchMalSync();
     const title = displayTitle(g.series);
-    const finished = finishedChapters(g);
-    const q = seriesQuery(title);
-    let match = null;
-    try {
-      await sleep(250);
-      const d = await malGet(
-        `manga?q=${encodeURIComponent(q.slice(0, 64))}&limit=3&fields=num_chapters,media_type`
-      );
-      match = (d.data || [])
-        .map((x) => x.node)
-        .filter((n) => !["light_novel", "novel"].includes(n.media_type))
-        .find((n) => normTitle(n.title) === normTitle(q));
-    } catch {
+    const base = { series: g.series, title };
+    const cached = state.malMatches.get(g.series);
+    let m;
+    if (cached?.source === "user" && !cached.mal_id) {
+      report.push({ ...base, outcome: "unmatched", note: "you marked it as not on MyAnimeList", pick: true });
+      continue;
+    }
+    if (cached?.mal_id) {
+      m = {
+        mal_id: cached.mal_id,
+        title: cached.title || title,
+        num_chapters: 0,
+        status: "confident",
+        reason: cached.source === "user" ? "your pick" : "remembered match",
+      };
+    } else if (searchDown) {
       retryable = true;
-      report.push({ title, outcome: "skipped", note: "search unavailable — run sync again later" });
+      report.push({ ...base, outcome: "retry-later", note: searchDown });
       continue;
+    } else {
+      try {
+        m = await matchSeries(g.series, malSearchWithBackoff);
+      } catch (e) {
+        if (e.transient) {
+          retryable = true;
+          rateLimited ||= e.status === 429;
+          searchDown = searchDownReason(e);
+          report.push({ ...base, outcome: "retry-later", note: searchDown });
+        } else {
+          report.push({
+            ...base,
+            outcome: "unmatched",
+            note: `MyAnimeList refused the search (${e.status || "error"})`,
+            pick: true,
+          });
+        }
+        continue;
+      }
+      if (m.status === "unmatched") {
+        report.push({ ...base, outcome: "unmatched", note: m.reason, pick: true });
+        continue;
+      }
+      if (m.status === "confident") {
+        saveMalMatch(g.series, { mal_id: m.mal_id, title: m.title, confidence: m.confidence, source: "auto" }).catch(
+          () => {}
+        );
+      }
     }
-    if (!match) {
-      report.push({ title, outcome: "skipped", note: "no confident match — add it on MAL by hand" });
-      continue;
-    }
-    const t = targets.get(match.id) || {
-      titles: [],
-      malTitle: match.title,
+    const t = targets.get(m.mal_id) || {
+      malTitle: m.title,
       finished: 0,
-      num_chapters: match.num_chapters || 0,
+      num_chapters: m.num_chapters || 0,
+      series: [],
     };
-    t.titles.push(title);
-    t.finished = Math.max(t.finished, finished);
-    targets.set(match.id, t);
+    t.series.push({ ...base, flagged: m.status === "flagged", reason: m.reason });
+    t.finished = Math.max(t.finished, finishedChapters(g));
+    targets.set(m.mal_id, t);
   }
+
+  // One report row per series of a target; a flagged (best-guess) match
+  // says what was done AND asks for a check.
+  const reportTarget = (t, outcome, note) => {
+    for (const s of t.series) {
+      if (s.flagged) {
+        report.push({
+          series: s.series,
+          title: s.title,
+          outcome: "flagged",
+          note: `${note} on “${t.malTitle}” — ${s.reason}`,
+          pick: true,
+        });
+      } else {
+        report.push({ series: s.series, title: s.title, outcome, note, malTitle: t.malTitle });
+      }
+    }
+  };
 
   // Phase 2: furthest-wins writes.
   let updated = 0;
   let j = 0;
-  for (const [id, t] of targets) {
+  const pending = [...targets];
+  for (const [id, t] of pending) {
     j++;
     state.malSync.note = `Updating ${j}/${targets.size}…`;
     patchMalSync();
@@ -1410,18 +1538,20 @@ async function runKoboToMalSync(email, rows) {
     const current = ls?.num_chapters_read || 0;
     const target = Math.max(t.finished, current);
     if (ls && target <= current) {
-      report.push({ title: t.malTitle, outcome: "kept", note: `MAL already at ${current} ch` });
+      reportTarget(t, "kept", `MAL already at ${current} ch`);
       continue;
     }
+    const total = t.num_chapters || ls?.total || 0;
     const status =
-      (t.num_chapters > 0 && target >= t.num_chapters) || ls?.status === "completed"
-        ? "completed"
-        : "reading";
-    try {
+      (total > 0 && target >= total) || ls?.status === "completed" ? "completed" : "reading";
+    const write = async () => {
       await sleep(250);
       await malUserPatch(`manga/${id}/my_list_status`, { status, num_chapters_read: target });
       updated++;
-      report.push({ title: t.malTitle, outcome: "updated", note: `${status}, ${target} ch` });
+      reportTarget(t, "updated", `${status}, ${target} ch`);
+    };
+    try {
+      await write();
     } catch (e) {
       if (e.status === 429 || e.status >= 500) {
         // A 5xx is MAL briefly unwell, so one paused retry is worth it. A 429
@@ -1431,14 +1561,18 @@ async function runKoboToMalSync(email, rows) {
         if (e.status !== 429) {
           await sleep(2000);
           try {
-            await malUserPatch(`manga/${id}/my_list_status`, { status, num_chapters_read: target });
-            updated++;
-            report.push({ title: t.malTitle, outcome: "updated", note: `${status}, ${target} ch` });
+            await write();
             continue;
           } catch {}
         }
         // The run is idempotent, so both the backoff and a manual "Sync again"
-        // resume exactly where this left off.
+        // resume exactly where this left off. What's left is reported, not
+        // dropped.
+        for (const [, rest] of pending.slice(j - 1)) {
+          for (const s of rest.series) {
+            report.push({ series: s.series, title: s.title, outcome: "retry-later", note: "MyAnimeList paused the sync" });
+          }
+        }
         state.malSync = {
           phase: "error",
           error:
@@ -1451,11 +1585,11 @@ async function runKoboToMalSync(email, rows) {
         patchMalSync();
         return;
       }
-      report.push({ title: t.malTitle, outcome: "skipped", note: "MAL rejected the update" });
+      reportTarget(t, "failed", "MAL rejected the update");
     }
   }
 
-  state.malSync = { phase: "done", updated, report, retryable };
+  state.malSync = { phase: "done", updated, report, retryable, rateLimited };
   patchMalSync();
 }
 
@@ -2478,23 +2612,172 @@ function malSyncBodyHtml() {
   if (s.phase === "error") {
     return `<div class="note err" data-testid="mal-sync-error">${esc(s.error)}</div>${malSyncReportHtml(s.report)}`;
   }
-  return `<div class="note" data-testid="mal-sync-done">Done: ${s.updated} update${s.updated === 1 ? "" : "s"} written to your MyAnimeList list.</div>${malSyncReportHtml(s.report)}`;
+  const count = (o) => (s.report || []).filter((r) => r.outcome === o).length;
+  const extra = [
+    count("flagged") && `${count("flagged")} to check`,
+    count("unmatched") && `${count("unmatched")} not matched`,
+    count("retry-later") && `${count("retry-later")} to retry later`,
+  ].filter(Boolean);
+  return `<div class="note" data-testid="mal-sync-done">Done: ${s.updated} update${s.updated === 1 ? "" : "s"} written to your MyAnimeList list.${
+    extra.length ? ` ${esc(extra.join(" · "))}.` : ""
+  }</div>${malSyncReportHtml(s.report)}`;
 }
 
-const SYNC_CHIP = { updated: "", added: "", skipped: "gn", same: "line", failed: "bad", error: "bad" };
+const SYNC_OUTCOME_LABEL = {
+  updated: "updated",
+  kept: "kept",
+  flagged: "check",
+  unmatched: "unmatched",
+  "retry-later": "retry later",
+  failed: "failed",
+  matched: "matched",
+};
+// Chip tone per outcome: plain for writes, outlined for no-ops, genre tint
+// for "look at this", danger for misses and failures.
+const SYNC_CHIP = {
+  updated: "",
+  matched: "",
+  kept: "line",
+  flagged: "gn",
+  "retry-later": "gn",
+  unmatched: "bad",
+  failed: "bad",
+};
+
 function malSyncReportHtml(report) {
   if (!report?.length) return "";
   const rows = report
     .map(
-      (r) => `<div class="srow sync-row sync-${esc(r.outcome)}" data-testid="mal-sync-row">
-        <span class="chip ${SYNC_CHIP[r.outcome] ?? "line"}">${esc(r.outcome)}</span>
-        <b class="ell">${esc(r.title)}</b>
-        <span class="r">${esc(r.note || "")}</span>
+      (r) => `<div class="sync-item" data-testid="mal-sync-item" data-outcome="${esc(r.outcome)}">
+        <div class="srow sync-row sync-${esc(r.outcome)}" data-testid="mal-sync-row">
+          <span class="chip ${SYNC_CHIP[r.outcome] ?? "line"}">${esc(SYNC_OUTCOME_LABEL[r.outcome] || r.outcome)}</span>
+          <b class="ell">${esc(r.title)}</b>
+          <span class="r ell" title="${esc(r.note || "")}">${esc(r.note || "")}</span>${
+            r.pick && r.series
+              ? `<button class="btn sm" data-testid="mal-match-open" data-series="${esc(r.series)}">Match</button>`
+              : ""
+          }
+        </div>
       </div>`
     )
     .join("");
   return `<div class="list" style="margin-top:8px" data-testid="mal-sync-report">${rows}</div>`;
 }
+
+// --- "Match on MyAnimeList" picker ---------------------------------------------
+//
+// For a series the matcher couldn't place (or only guessed): a small inline
+// search, prefilled with the series title, listing MAL's candidates; the
+// reader picks one or says it isn't on MAL. Saved as a 'user' match, which
+// every device then uses and no automatic match ever replaces. Works the same
+// inside the sync report and in a library series' sheet (one delegated
+// handler below), so it survives the report being re-rendered.
+
+function malPickerHtml(series) {
+  const q = parseSeries(series).core;
+  return `<div class="mal-picker" data-testid="mal-picker" data-series="${esc(series)}">
+    <form class="inline" data-testid="mal-picker-form" role="search">
+      <input class="input" type="search" name="q" value="${esc(q)}" data-testid="mal-picker-q" aria-label="Search MyAnimeList" autocomplete="off" />
+      <button class="btn" type="submit">Search</button>
+    </form>
+    <div class="mal-picker-results" data-testid="mal-picker-results"></div>
+    <div class="inline">
+      <button class="btn link sm" type="button" data-testid="mal-match-none">Not on MyAnimeList</button>
+      <span class="muted" data-testid="mal-picker-note"></span>
+    </div>
+  </div>`;
+}
+
+function malPickerResultsHtml(cands) {
+  if (!cands.length) return `<p class="hint">No results — try another spelling.</p>`;
+  return `<div class="list">${cands
+    .map(
+      (c) => `<button class="srow mal-pick" type="button" data-testid="mal-match-pick" data-id="${c.id}" data-title="${esc(c.title)}">
+        ${coverHtml(c.picture, c.title)}
+        <span class="t">
+          <b class="ell">${esc(c.title)}</b>
+          ${c.en && c.en !== c.title ? `<small class="ell muted">${esc(c.en)}</small>` : ""}
+          <small class="ell muted">${esc((c.media_type || "manga").replace(/_/g, " "))}${
+            c.num_chapters ? ` · ${c.num_chapters} ch` : ""
+          }</small>
+        </span>
+      </button>`
+    )
+    .join("")}</div>`;
+}
+
+async function runMalPickerSearch(picker) {
+  const q = picker.querySelector('[data-testid="mal-picker-q"]').value.trim();
+  const out = picker.querySelector('[data-testid="mal-picker-results"]');
+  if (q.length < 3) {
+    out.innerHTML = `<p class="hint">Type at least 3 letters.</p>`;
+    return;
+  }
+  out.innerHTML = loadingHtml("mal-picker-loading", "Searching…");
+  try {
+    const nodes = await malSearchWithBackoff(q);
+    // Best first, by the same scoring the sync uses.
+    out.innerHTML = malPickerResultsHtml(pickBest(parseSeries(q), nodes).candidates);
+  } catch (e) {
+    out.innerHTML = `<div class="note err">${esc(e.message || "Search failed — try again.")}</div>`;
+  }
+}
+
+async function saveMalPick(picker, pick) {
+  const series = picker.getAttribute("data-series");
+  const note = picker.querySelector('[data-testid="mal-picker-note"]');
+  picker.querySelectorAll("button").forEach((b) => (b.disabled = true));
+  try {
+    await saveMalMatch(series, { ...pick, confidence: pick.mal_id ? 1 : null, source: "user" });
+  } catch (e) {
+    picker.querySelectorAll("button").forEach((b) => (b.disabled = false));
+    note.textContent = e.message || "Couldn't save — try again.";
+    return;
+  }
+  const msg = pick.mal_id
+    ? `matched to “${pick.title}” — sync again to update MAL`
+    : "marked as not on MyAnimeList";
+  const row = state.malSync?.report?.find((r) => r.series === series);
+  if (row) Object.assign(row, { outcome: "matched", note: `you ${msg}`, pick: false });
+  if (picker.closest("#sheet-backdrop")) {
+    picker.outerHTML = `<div class="note mal-saved" data-testid="mal-picker-saved">Saved: ${esc(msg)}.</div>`;
+  } else {
+    patchMalSync();
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const open = e.target.closest?.('[data-testid="mal-match-open"]');
+  if (open) {
+    const item = open.closest('[data-testid="mal-sync-item"]');
+    const existing = item?.querySelector('[data-testid="mal-picker"]');
+    if (existing) {
+      existing.remove();
+      return;
+    }
+    item?.insertAdjacentHTML("beforeend", malPickerHtml(open.getAttribute("data-series")));
+    const picker = item?.querySelector('[data-testid="mal-picker"]');
+    if (picker) runMalPickerSearch(picker);
+    return;
+  }
+  const pick = e.target.closest?.('[data-testid="mal-match-pick"]');
+  if (pick) {
+    saveMalPick(pick.closest('[data-testid="mal-picker"]'), {
+      mal_id: Number(pick.getAttribute("data-id")),
+      title: pick.getAttribute("data-title"),
+    });
+    return;
+  }
+  const none = e.target.closest?.('[data-testid="mal-match-none"]');
+  if (none) saveMalPick(none.closest('[data-testid="mal-picker"]'), { mal_id: null, title: null });
+});
+
+document.addEventListener("submit", (e) => {
+  const form = e.target.closest?.('[data-testid="mal-picker-form"]');
+  if (!form) return;
+  e.preventDefault();
+  runMalPickerSearch(form.closest('[data-testid="mal-picker"]'));
+});
 
 function patchMalSync() {
   const el = document.getElementById("mal-sync-body");
@@ -2562,7 +2845,7 @@ function libraryCardHtml(g, covers, hidden) {
         ${coverHtml(covers.get(g.series), title)}
         <span class="lm">
           <span class="l1"><b>${esc(title)}</b><span class="r muted">${esc(timeAgo(g.current.updated_at))}</span></span>
-          <span class="l2">${scoreHtml(seriesRating(g.series), "rating")}${status}${
+          <span class="l2">${scoreHtml(seriesRating(g.series), "rating")}${status}${malChipHtml(g.series)}${
             ins.complete && ins.span ? `<span class="gen hide-sm muted">finished in ${esc(ins.span)}</span>` : ""
           }<span class="r">${chapter ? `${esc(displayTitle(chapter))} · ` : ""}<span class="num">${ins.finished} / ${ins.tracked}</span> ch</span></span>
           <span class="l3"><span class="bar${ins.complete ? " done" : ""}"><i style="width:${meta.pct}%"></i></span><span class="pg num">p. ${esc(meta.label)}</span>${
@@ -2590,7 +2873,29 @@ function tileHtml(g, covers) {
       <span class="t">${esc(title)}</span>
       <span class="m">${scoreHtml(seriesRating(g.series))}<span class="muted ell">${esc(displayTitle(chapter || ""))}</span></span>
       <span class="bar${ins.complete ? " done" : ""}"><i style="width:${m.pct}%"></i></span>
+      ${malTileHtml(g.series)}
     </button>`;
+}
+
+// MyAnimeList's chapter count for a series, when the account is connected
+// and MAL lists it: a chip on a list row, a line under a shelf cell. Empty
+// otherwise.
+function malProgressText(series) {
+  const mal = seriesMalProgress(series);
+  if (!mal) return "";
+  return mal.status === "completed" ? "MAL · completed" : `MAL · ch ${mal.chapters}`;
+}
+function malChipHtml(series) {
+  const text = malProgressText(series);
+  return text
+    ? `<span class="chip line" data-testid="mal-progress" title="Chapters read on MyAnimeList">${esc(text)}</span>`
+    : "";
+}
+function malTileHtml(series) {
+  const text = malProgressText(series);
+  return text
+    ? `<span class="tile-mal muted ell" data-testid="mal-progress" title="Chapters read on MyAnimeList">${esc(text)}</span>`
+    : "";
 }
 
 // The inspector (desktop app, ≥1200px): the selected series in full.
@@ -2770,7 +3075,11 @@ function openBookSheet(g, email, rows) {
         chapter ? `${displayTitle(chapter)}, p. ${m.label}` : `p. ${m.label}`
       )}</small></button>
       <button class="s-row" data-act="stats" data-testid="sheet-stats">View stats<small>›</small></button>
-      <button class="s-row" data-act="digest" data-testid="sheet-digest">Title details<small>MyAnimeList ›</small></button>
+      <button class="s-row" data-act="digest" data-testid="sheet-digest">Title details<small>MyAnimeList ›</small></button>${
+        malConn()
+          ? `<button class="s-row" data-act="malmatch" data-testid="sheet-mal-match">Match on MyAnimeList<small>›</small></button>`
+          : ""
+      }
       <button class="s-row dis" data-act="hide" data-testid="sheet-hide">${hidden ? "Unhide title" : "Hide from library"}</button>
       <button class="s-row danger" data-act="remove" data-testid="sheet-remove">Remove from library…</button>`,
   });
@@ -2787,6 +3096,8 @@ function openBookSheet(g, email, rows) {
         sheetReturnFocus = null;
         closeSheet();
         openDigest({ id: null, title });
+      } else if (act === "malmatch") {
+        openMalMatchSheet(g);
       } else if (act === "hide") {
         toggleHidden(email, g.series);
         sheetReturnFocus = null;
@@ -2797,6 +3108,24 @@ function openBookSheet(g, email, rows) {
       }
     })
   );
+}
+
+// The picker for one library series, in a sheet of its own.
+function openMalMatchSheet(g) {
+  const current = state.malMatches?.get(g.series);
+  const backdrop = openSheet({
+    title: esc(displayTitle(g.series)),
+    label: `${displayTitle(g.series)}: match on MyAnimeList`,
+    sub: current?.mal_id
+      ? `Matched to “${esc(current.title || `#${current.mal_id}`)}”${current.source === "user" ? " (your pick)" : ""}`
+      : current
+        ? "Marked as not on MyAnimeList"
+        : "Pick its MyAnimeList entry",
+    body: malPickerHtml(g.series),
+  });
+  runMalPickerSearch(backdrop.querySelector('[data-testid="mal-picker"]'));
+  // Show what's remembered, if this page hasn't loaded it yet.
+  if (!state.malMatches) loadMalMatches().then((m) => m && (state.malMatches = m));
 }
 
 function toggleHidden(email, series) {
@@ -3332,6 +3661,14 @@ function renderDashboard(email, rows) {
     });
   }
   document.getElementById("mal-disconnect")?.addEventListener("click", () => {
+    // Forget the server-side connection too, or every device keeps syncing.
+    const jwt = gideonJwt();
+    if (jwt) {
+      fetch("api/mal-progress", { method: "DELETE", headers: { Authorization: `Bearer ${jwt}` } }).catch(
+        () => {}
+      );
+    }
+    state.malProgress = null;
     clearMalConn();
     try {
       localStorage.removeItem(malSyncKey());
@@ -3721,10 +4058,17 @@ async function showDashboard(session) {
     // Covers for the library shelf (best-effort decor).
     state.covers = coverBySeries(await fetchAllChapterPages().catch(() => []));
     renderDashboard(email, rows);
-    // Push what they've read onto their MAL list without waiting to be asked.
-    // Fire-and-forget: it patches its own panel as it goes and must never hold
-    // up the dashboard.
-    maybeAutoSyncMal(email, rows);
+    // MyAnimeList's chapter counts for the shelf. Pushing reading to MAL is
+    // the devices' job now (they queue offline and reconcile, MAL being the
+    // authority) — an automatic furthest-wins push from here would undo a
+    // chapter someone deliberately marked unread on their Kobo. The manual
+    // "Sync Kobo reading" button stays for a one-off catch-up.
+    fetchMalProgress()
+      .then((map) => {
+        state.malProgress = map;
+        if (map && state.session && state.tab === "library") renderDashboard(email, state.rows || rows);
+      })
+      .catch(() => {});
     // Community ratings for the shelf (decor): resolved in the background,
     // then the library re-renders if it's on screen. Never blocks sign-in.
     const seriesTitles = [...new Set(rows.map((r) => displayTitle(parseKey(r.chapter_key).series)))];

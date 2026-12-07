@@ -20,9 +20,12 @@ const ALLOWED_PATHS = [
   /^users\/[A-Za-z0-9_-]{2,16}\/animelist$/,
   /^users\/[A-Za-z0-9_-]{2,16}\/mangalist$/,
 ];
-// Requests that may be made with a user's own OAuth token (X-MAL-USER-TOKEN,
-// forwarded as the Bearer) instead of the app client id. Explicit
-// method+path pairs — personal reads plus the single list-status write.
+// Requests made with the caller's own MyAnimeList connection instead of the
+// app client id. The caller proves who they are with their gideon session
+// (Authorization: Bearer <Supabase JWT>); the MAL token is the one stored
+// server-side for that account (api/_lib/mallink.js) and never reaches the
+// browser. Explicit method+path pairs — personal reads plus the single
+// list-status write.
 const USER_TOKEN_RULES = [
   { method: "GET", re: /^users\/@me$/ },
   { method: "GET", re: /^users\/@me\/animelist$/ },
@@ -35,6 +38,8 @@ const ALLOWED_PARAMS = new Set([
   "q", "limit", "offset", "fields", "status", "ranking_type", "nsfw", "sort",
 ]);
 
+import { authUser, bearer, malFetch, sendError } from "./_lib/mallink.js";
+
 export default async function handler(req, res) {
   res.setHeader("Content-Type", "application/json");
   const clientId = process.env.MAL_CLIENT_ID;
@@ -45,8 +50,8 @@ export default async function handler(req, res) {
 
   const raw = String(req.query.path || "");
   const [pathname, query = ""] = raw.split("?");
-  const userToken = req.headers["x-mal-user-token"];
-  if (userToken) {
+  const personal = Boolean(bearer(req));
+  if (personal) {
     // Personal responses must never enter the shared edge cache (the cache
     // key is the URL — headers don't partition it). Set before any branching
     // so no code path can forget it.
@@ -60,46 +65,52 @@ export default async function handler(req, res) {
   if (!publicOk && !userRule) {
     return res.status(req.method === "GET" ? 400 : 405).json({ error: "not allowed" });
   }
-  if (userRule && !publicOk && !userToken) {
-    return res.status(401).json({ error: "user token required" });
+  if (userRule && !publicOk && !personal) {
+    return res.status(401).json({ error: "sign in required" });
   }
   const params = new URLSearchParams();
   for (const [k, v] of new URLSearchParams(query)) {
     if (ALLOWED_PARAMS.has(k)) params.set(k, v);
   }
 
+  const init = { method: req.method };
   // The one write: list-status updates, with a field allowlist so nothing
   // beyond status/num_chapters_read can ever be smuggled through.
-  const init = {
-    method: req.method,
-    headers: userToken
-      ? { Authorization: `Bearer ${userToken}` }
-      : { "X-MAL-CLIENT-ID": clientId },
-    signal: AbortSignal.timeout(10_000),
-  };
   if (req.method === "PATCH") {
-    if (!userToken) return res.status(401).json({ error: "user token required" });
     const body = new URLSearchParams();
     for (const [k, v] of Object.entries(req.body || {})) {
       if (WRITE_FIELDS.has(k)) body.set(k, String(v));
     }
     if (![...body.keys()].length) return res.status(400).json({ error: "no writable fields" });
-    init.headers["Content-Type"] = "application/x-www-form-urlencoded";
+    init.headers = { "Content-Type": "application/x-www-form-urlencoded" };
     init.body = body;
   }
 
   let upstream;
-  try {
-    upstream = await fetch(`https://api.myanimelist.net/v2/${pathname}?${params}`, init);
-  } catch {
-    return res.status(502).json({ error: "MyAnimeList didn't answer" });
+  if (personal) {
+    try {
+      const user = await authUser(req);
+      upstream = await malFetch(user, {}, `${pathname}?${params}`, init);
+    } catch (e) {
+      return sendError(res, e);
+    }
+  } else {
+    try {
+      upstream = await fetch(`https://api.myanimelist.net/v2/${pathname}?${params}`, {
+        ...init,
+        headers: { "X-MAL-CLIENT-ID": clientId },
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      return res.status(502).json({ error: "MyAnimeList didn't answer" });
+    }
   }
 
   const body = await upstream.text();
   // Public catalog data (search/ranking/details) is safe to cache at the
-  // edge; anything fetched with a user token was already pinned no-store
+  // edge; anything fetched for a signed-in user was already pinned no-store
   // above and must stay that way.
-  if (!userToken) {
+  if (!personal) {
     const cacheable = pathname === "manga" || pathname === "manga/ranking" || /^\w+\/\d+$/.test(pathname);
     res.setHeader(
       "Cache-Control",

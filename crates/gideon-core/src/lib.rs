@@ -6,6 +6,7 @@
 
 pub mod books;
 pub mod cbz;
+pub mod chapter;
 pub mod comicinfo;
 pub mod dict;
 pub mod epub;

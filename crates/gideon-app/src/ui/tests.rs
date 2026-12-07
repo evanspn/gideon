@@ -8104,6 +8104,7 @@ fn dump_library_list_png() {
                     rank: None,
                     total_chapters: Some(*total),
                     fetched_at: None,
+                    mal_id: None,
                 }),
                 ..Default::default()
             },
@@ -8366,6 +8367,7 @@ fn dump_demo() {
                     rank: None,
                     total_chapters: Some(*total),
                     fetched_at: None,
+                    mal_id: None,
                 }),
                 ..Default::default()
             },

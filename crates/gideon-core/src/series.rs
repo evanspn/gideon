@@ -45,6 +45,28 @@ pub struct SeriesRef {
     #[serde(default, deserialize_with = "lenient_meta")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<SeriesMeta>,
+
+    /// The user's own answer to "which MyAnimeList entry is this?", set when
+    /// the automatic title match picked the wrong series (or none).
+    /// `Some(0)` means "not on MyAnimeList — never sync this series there";
+    /// `Some(id)` pins the entry; `None` defers to `meta.mal_id`. Survives
+    /// metadata refreshes and re-recording, so a correction sticks.
+    #[serde(default, deserialize_with = "lenient_override")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mal_override: Option<u32>,
+}
+
+impl SeriesRef {
+    /// The MyAnimeList entry this series syncs reading progress with: the
+    /// user's override when there is one, else the metadata match. `None`
+    /// means the series syncs through gideon's own sync only.
+    pub fn mal_id(&self) -> Option<u32> {
+        match self.mal_override {
+            Some(0) => None,
+            Some(id) => Some(id),
+            None => self.meta.as_ref().and_then(|m| m.mal_id),
+        }
+    }
 }
 
 /// MyAnimeList metadata about a series, cached on the device.
@@ -107,6 +129,14 @@ pub struct SeriesMeta {
     #[serde(default, deserialize_with = "lenient_timestamp")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<u64>,
+
+    /// The MyAnimeList id of the matched entry — what reading-progress sync
+    /// keys the series by. Metadata cached before this field existed has
+    /// none, and [`SeriesMeta::is_fresh`] treats that as due for a refresh,
+    /// so every matched series picks its id up once. Parsed leniently.
+    #[serde(default, deserialize_with = "lenient_count")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mal_id: Option<u32>,
 }
 
 impl SeriesMeta {
@@ -134,6 +164,14 @@ impl SeriesMeta {
             Some(at) => now.saturating_sub(at) >= max_age,
             None => true,
         }
+    }
+
+    /// Whether this metadata is complete and recent enough that a lookup
+    /// would be wasted: something is known, it is not stale, and it carries
+    /// the MyAnimeList id progress sync needs. Metadata cached before the id
+    /// was recorded therefore refreshes once.
+    pub fn is_fresh(&self, now: u64, max_age: u64) -> bool {
+        !self.is_empty() && !self.is_stale(now, max_age) && self.mal_id.is_some()
     }
 }
 
@@ -217,6 +255,17 @@ fn lenient_count<'de, D: serde::Deserializer<'de>>(
         .map(|n| n as u32))
 }
 
+/// An override is any whole number, 0 included (0 means "opted out").
+fn lenient_override<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u32>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .filter(|n| *n <= u32::MAX as u64)
+        .map(|n| n as u32))
+}
+
 /// Map from series directory name (under the library root) to its origin.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SeriesIndex {
@@ -248,9 +297,11 @@ impl SeriesIndex {
             Some(existing) => {
                 let downloaded = std::mem::take(&mut existing.downloaded);
                 let meta = origin.meta.clone().or_else(|| existing.meta.take());
+                let mal_override = origin.mal_override.or(existing.mal_override);
                 *existing = SeriesRef {
                     downloaded,
                     meta,
+                    mal_override,
                     ..origin
                 };
             }
@@ -274,6 +325,23 @@ impl SeriesIndex {
         if let Some(series) = self.series.get_mut(series_dir) {
             series.downloaded.retain(|_, f| f != file_name);
         }
+    }
+
+    /// Pin (or with `None`, clear) the MyAnimeList entry a series syncs
+    /// with — the fix for a wrong automatic match. `Some(0)` opts the series
+    /// out of MyAnimeList sync. A directory with no entry gets a minimal one
+    /// (a sideloaded series), titled after the directory. Returns the
+    /// effective id afterwards.
+    pub fn set_mal_override(&mut self, series_dir: &str, id: Option<u32>) -> Option<u32> {
+        let entry = self
+            .series
+            .entry(series_dir.to_string())
+            .or_insert_with(|| SeriesRef {
+                manga_title: series_dir.to_string(),
+                ..SeriesRef::default()
+            });
+        entry.mal_override = id;
+        entry.mal_id()
     }
 
     /// Drop a series entirely (e.g. after deleting its directory).
@@ -315,6 +383,79 @@ impl SeriesIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mal_id_prefers_the_override_and_zero_opts_out() {
+        let mut r = SeriesRef {
+            meta: Some(SeriesMeta {
+                score: Some(8.0),
+                mal_id: Some(2),
+                ..SeriesMeta::default()
+            }),
+            ..SeriesRef::default()
+        };
+        assert_eq!(r.mal_id(), Some(2), "falls back to the metadata match");
+        r.mal_override = Some(13);
+        assert_eq!(r.mal_id(), Some(13), "a pinned entry beats the match");
+        r.mal_override = Some(0);
+        assert_eq!(r.mal_id(), None, "0 opts the series out entirely");
+        r.mal_override = None;
+        r.meta = None;
+        assert_eq!(r.mal_id(), None, "unmatched series have no id");
+    }
+
+    #[test]
+    fn override_survives_re_recording_and_metadata_refresh() {
+        let mut index = SeriesIndex::default();
+        assert_eq!(index.set_mal_override("Sideloaded", Some(42)), Some(42));
+        index.record(
+            "Sideloaded",
+            SeriesRef {
+                manga_title: "Sideloaded".into(),
+                meta: Some(SeriesMeta {
+                    score: Some(7.0),
+                    mal_id: Some(99),
+                    ..SeriesMeta::default()
+                }),
+                ..SeriesRef::default()
+            },
+        );
+        assert_eq!(index.get("Sideloaded").unwrap().mal_id(), Some(42));
+        let dir = tempfile::tempdir().unwrap();
+        index.save(dir.path()).unwrap();
+        let back = SeriesIndex::load(dir.path());
+        assert_eq!(back.get("Sideloaded").unwrap().mal_override, Some(42));
+        assert_eq!(back.get("Sideloaded").unwrap().mal_id(), Some(42));
+    }
+
+    #[test]
+    fn metadata_without_a_mal_id_is_due_once() {
+        let mut meta = SeriesMeta {
+            score: Some(8.0),
+            fetched_at: Some(1_000),
+            ..SeriesMeta::default()
+        };
+        assert!(!meta.is_fresh(1_001, 100), "no id yet: refresh to learn it");
+        meta.mal_id = Some(5);
+        assert!(meta.is_fresh(1_001, 100));
+        assert!(!meta.is_fresh(2_000, 100), "and stale is still stale");
+    }
+
+    #[test]
+    fn mal_id_round_trips_and_old_files_still_load() {
+        let raw = r#"{"series":{"A":{"source_id":"s","source_name":"S","manga_id":"m","manga_title":"A","meta":{"score":8.5,"mal_id":2}}}}"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".gideon")).unwrap();
+        std::fs::write(dir.path().join(".gideon/series.json"), raw).unwrap();
+        let index = SeriesIndex::load(dir.path());
+        assert_eq!(index.get("A").unwrap().mal_id(), Some(2));
+        let old = r#"{"series":{"A":{"source_id":"s","source_name":"S","manga_id":"m","manga_title":"A","meta":{"score":8.5}}}}"#;
+        std::fs::write(dir.path().join(".gideon/series.json"), old).unwrap();
+        assert_eq!(
+            SeriesIndex::load(dir.path()).get("A").unwrap().mal_id(),
+            None
+        );
+    }
 
     fn origin() -> SeriesRef {
         SeriesRef {
@@ -372,6 +513,7 @@ mod tests {
             rank: Some(42),
             total_chapters: Some(120),
             fetched_at: Some(1_700_000_000),
+            mal_id: Some(2),
         }
     }
 

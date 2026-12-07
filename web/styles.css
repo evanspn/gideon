@@ -508,3 +508,16 @@ span.cv { display: grid; place-items: center; font-weight: 700; font-size: 18px;
 form.search { max-width: 560px; }
 form.search .btn span { display: inline; }
 @media (max-width: 639px) { form.search .btn span { display: none; } }
+
+/* ---------------------------------------------------------------- MyAnimeList sync */
+/* A report row's Match button keeps its size; its picker opens under the row. */
+.sync-row .btn { flex: none; }
+/* The "Match on MyAnimeList" picker: under a report row, or a series' sheet. */
+.mal-picker { display: grid; gap: 8px; padding: 8px 12px 10px; border-bottom: var(--hair) solid var(--row-rule); }
+.sheet .mal-picker { padding: 4px 14px 14px; border-bottom: 0; }
+.mal-picker-results { max-height: 260px; overflow-y: auto; }
+.mal-picker-results:empty { display: none; }
+.mal-pick { width: 100%; text-align: left; }
+.mal-pick .t > * { display: block; }
+/* MyAnimeList's chapter count under a shelf cell. */
+.gcell .tile-mal { display: block; font-size: var(--fs-meta); margin-top: 3px; }

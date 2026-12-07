@@ -204,6 +204,21 @@ impl ProgressStore {
         Ok(removed)
     }
 
+    /// Load, change and save under the store lock, authoritatively — the one
+    /// way for a background writer to *lower* progress (MyAnimeList sync
+    /// applying a lower chapter count) without dropping a concurrent write:
+    /// `f` sees the file as it is right now. Saves only when `f` says it
+    /// changed something, and returns what `f` returned.
+    pub fn modify<R>(path: &Path, f: impl FnOnce(&mut Self) -> (bool, R)) -> Result<R> {
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut disk = Self::load(path).unwrap_or_default();
+        let (changed, out) = f(&mut disk);
+        if changed {
+            disk.write_atomic(path)?;
+        }
+        Ok(out)
+    }
+
     /// Atomic write (temp file + rename) with a *unique* temp name, so two
     /// concurrent writers can't corrupt a shared temp file. Callers hold
     /// `SAVE_LOCK`; this does not lock (it would deadlock).
@@ -254,6 +269,12 @@ impl ProgressStore {
     /// The chapter most recently opened in `series_key`, if recorded.
     pub fn last_opened(&self, series_key: &str) -> Option<&str> {
         self.last_opened.get(series_key).map(|s| s.as_str())
+    }
+
+    /// A copy of every chapter's progress, keyed by chapter — for comparing
+    /// a store before and after a merge.
+    pub fn clone_progress(&self) -> std::collections::BTreeMap<String, ReadingProgress> {
+        self.progress.iter().map(|(k, v)| (k.clone(), *v)).collect()
     }
 
     pub fn len(&self) -> usize {

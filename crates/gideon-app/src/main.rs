@@ -84,6 +84,18 @@ enum Command {
     /// Scan a library directory for CBZ files and show progress.
     Library { dir: PathBuf },
 
+    /// Show or fix which MyAnimeList entry a library series syncs its
+    /// reading progress with. `id` is a MAL manga id to pin, `none` to keep
+    /// the series off MyAnimeList, or `auto` to go back to the automatic
+    /// title match. Without `id`, prints every series' current link.
+    MalLink {
+        /// The profile's library directory (e.g. /mnt/onboard/gideon).
+        library: PathBuf,
+        /// The series directory name under the library.
+        series: Option<String>,
+        id: Option<String>,
+    },
+
     /// List the books (EPUB/PDF) on the shelf the Library's Books tab shows.
     Books {
         /// The Books folder (/mnt/onboard/Books on a Kobo).
@@ -255,6 +267,11 @@ fn main() -> Result<()> {
             no_dither,
         } => cmd_render(path, page, out, width, height, !no_dither),
         Command::Library { dir } => cmd_library(dir),
+        Command::MalLink {
+            library,
+            series,
+            id,
+        } => cmd_mal_link(library, series, id),
         Command::Sources {
             add_lists,
             no_defaults,
@@ -993,6 +1010,46 @@ fn sanitize_exe_path(path: PathBuf) -> PathBuf {
         Some(stripped) => PathBuf::from(stripped),
         None => path,
     }
+}
+
+/// `gideon mal-link`: list or fix the MyAnimeList entry each series syncs
+/// with (`SeriesRef::mal_override`). A wrong automatic match would write
+/// another manga's progress, so this is the way out.
+fn cmd_mal_link(library: PathBuf, series: Option<String>, id: Option<String>) -> Result<()> {
+    let mut index = gideon_core::SeriesIndex::load(&library);
+    let Some(series) = series else {
+        for (dir, r) in index.iter() {
+            let how = match (r.mal_override, r.mal_id()) {
+                (Some(0), _) => "off (opted out)".to_string(),
+                (Some(_), Some(id)) => format!("{id} (pinned)"),
+                (None, Some(id)) => format!("{id} (title match)"),
+                _ => "unmatched — gideon sync only".to_string(),
+            };
+            println!("{dir}\t{how}");
+        }
+        return Ok(());
+    };
+    let override_id = match id.as_deref() {
+        None => bail!("give a MyAnimeList id, `none` or `auto`"),
+        Some("auto") => None,
+        Some("none") => Some(0),
+        Some(n) => Some(
+            n.parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .with_context(|| format!("{n:?} isn't a MyAnimeList id"))?,
+        ),
+    };
+    if !library.join(&series).is_dir() {
+        bail!("no series directory {series:?} in {}", library.display());
+    }
+    let effective = index.set_mal_override(&series, override_id);
+    index.save(&library)?;
+    match effective {
+        Some(id) => println!("{series}: syncs with MyAnimeList entry {id}"),
+        None => println!("{series}: not synced with MyAnimeList"),
+    }
+    Ok(())
 }
 
 #[cfg(feature = "kobo")]

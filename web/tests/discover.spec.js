@@ -154,6 +154,11 @@ test.beforeEach(async ({ page }) => {
   // data re-route with mockMalProxy/mockMalApi (later registrations win).
   await page.route(/\/api\/mal\?path=/, (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: '{"data":[]}' })
+  );  // Remembered series → MAL matches (mal_matches): none, by default.
+  await page.route("**/rest/v1/mal_matches**", (route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
+      : route.fulfill({ status: 201, body: "" })
   );
 });
 
@@ -368,8 +373,13 @@ function mockOauth(page, { configStatus = 200, breakState = false } = {}) {
       return json({ client_id: "test-cid", redirect_uri: "http://127.0.0.1:3210/" });
     }
     if (action === "token") {
-      exchanges.push(JSON.parse(route.request().postData() || "{}"));
-      return json({ access_token: "mal-at", refresh_token: "mal-rt", expires_in: 3600 });
+      exchanges.push({
+        ...JSON.parse(route.request().postData() || "{}"),
+        auth: route.request().headers()["authorization"] || null,
+      });
+      // The server keeps the tokens; the browser only hears who connected.
+      if (!exchanges.at(-1).auth) return json({ error: "sign in to gideon first" }, 401);
+      return json({ linked: true, username: "TestUser" });
     }
     return json({ error: "unknown" }, 400);
   });
@@ -389,9 +399,6 @@ function mockOauth(page, { configStatus = 200, breakState = false } = {}) {
 test("Connect MyAnimeList completes the OAuth dance and lands connected", async ({ page }) => {
   await mockSends(page);
   const exchanges = mockOauth(page);
-  await page.route("**/api/mal?path=users%2F%40me**", (route) =>
-    route.fulfill({ status: 200, contentType: "application/json", body: '{"id":1,"name":"TestUser"}' })
-  );
   await signInAnd(page, "tab-discover");
 
   await page.getByTestId("mal-connect").click();
@@ -400,16 +407,17 @@ test("Connect MyAnimeList completes the OAuth dance and lands connected", async 
   await expect(page.getByTestId("mal-connected")).toContainText("TestUser");
   await expect(page.getByTestId("mal-toast")).toContainText("connected");
 
-  // The exchange carried a real S256-grade verifier, and tokens are scoped
-  // to the signed-in gideon account.
+  // The exchange carried a real S256-grade verifier and the gideon session,
+  // so the server stores the connection against this account — and the
+  // browser keeps only a marker, never a MAL token.
   expect(exchanges).toHaveLength(1);
   expect(exchanges[0].code).toBe("CODE123");
   expect(exchanges[0].verifier.length).toBeGreaterThanOrEqual(43);
+  expect(exchanges[0].auth).toMatch(/^Bearer /);
   const stored = await page.evaluate(() =>
     JSON.parse(localStorage.getItem("gideon.mal.reader@example.com") || "null")
   );
-  expect(stored.access_token).toBe("mal-at");
-  expect(stored.username).toBe("TestUser");
+  expect(stored).toEqual({ linked: true, username: "TestUser" });
   // No OAuth residue in the address bar.
   expect(new URL(page.url()).search).toBe("");
 });
@@ -527,13 +535,24 @@ test("a connected account runs its recommendations automatically", async ({ page
 
 // One dispatcher for /api/mal covering both client-id catalog calls and
 // user-token personal calls; records PATCH writes and every personal path hit.
-function mockMalApi(page, { patches = [], personal = [], patchStatus = 200 } = {}) {
+function mockMalApi(
+  page,
+  { patches = [], personal = [], patchStatus = 200, searches = [], searchStatus = () => 200, matches = [], saved = [] } = {}
+) {
+  // mal_matches through PostgREST: GET returns `matches`, POSTs are recorded.
+  page.route("**/rest/v1/mal_matches**", (route) => {
+    const req = route.request();
+    if (req.method() === "GET")
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(matches) });
+    saved.push({ url: req.url(), prefer: req.headers()["prefer"], body: JSON.parse(req.postData() || "{}") });
+    return route.fulfill({ status: 201, body: "" });
+  });
   page.route(/\/api\/mal\?path=/, (route) => {
     const req = route.request();
     const url = new URL(req.url());
     const [p, qs = ""] = (url.searchParams.get("path") || "").split("?");
     const q = new URLSearchParams(qs);
-    if (req.headers()["x-mal-user-token"]) personal.push(`${req.method()} ${p}`);
+    if (req.headers()["authorization"]) personal.push(`${req.method()} ${p}`);
     const json = (b, s = 200) =>
       route.fulfill({ status: s, contentType: "application/json", body: JSON.stringify(b) });
     if (req.method() === "PATCH") {
@@ -552,6 +571,25 @@ function mockMalApi(page, { patches = [], personal = [], patchStatus = 200 } = {
       });
     if (p === "manga") {
       const term = (q.get("q") || "").toLowerCase();
+      if (q.get("limit") === "10") {
+        searches.push(term);
+        const st = searchStatus(term, searches.filter((x) => x === term).length);
+        if (st !== 200) return json({ error: "busy" }, st);
+      }
+      if (term === "judge")
+        return json({
+          data: [
+            { node: { id: 17915, title: "Judge", media_type: "manga", num_chapters: 32 } },
+            { node: { id: 48247, title: "Judge", media_type: "manga", num_chapters: 10 } },
+          ],
+        });
+      if (term.includes("odd"))
+        return json({
+          data: [
+            { node: { id: 777, title: "Kimyou na Manga", alternative_titles: { en: "The Weird Manga" }, media_type: "manga", num_chapters: 40, main_picture: { medium: "https://img.test/weird.jpg" } } },
+            { node: { id: 999, title: "Something Else", media_type: "manga" } },
+          ],
+        });
       if (term.includes("berserk"))
         return json({ data: [{ node: { id: 2, title: "Berserk", media_type: "manga", num_chapters: 0 } }] });
       if (term.includes("one piece"))
@@ -562,18 +600,31 @@ function mockMalApi(page, { patches = [], personal = [], patchStatus = 200 } = {
     }
     return json({ data: [] });
   });
-  return { patches, personal };
+  // The devices' reconcile endpoint: the dashboard reads MAL's chapter counts
+  // from it for the shelf, and hands legacy browser tokens over through it.
+  const links = [];
+  page.route(/\/api\/mal-progress/, (route) => {
+    const req = route.request();
+    const json = (b, s = 200) =>
+      route.fulfill({ status: s, contentType: "application/json", body: JSON.stringify(b) });
+    if (req.method() === "POST") {
+      links.push(JSON.parse(req.postData() || "{}"));
+      return json({ linked: true });
+    }
+    if (req.method() === "DELETE") return json({ linked: false });
+    return json({
+      linked: true,
+      username: "evan_mal",
+      entries: [{ mal_id: 2, title: "Berserk", chapters_read: 7, status: "reading", score: 0 }],
+    });
+  });
+  return { patches, personal, links, searches, saved };
 }
 
 const CONNECTED = () =>
   localStorage.setItem(
     "gideon.mal.reader@example.com",
-    JSON.stringify({
-      access_token: "mal-at",
-      refresh_token: "mal-rt",
-      expires_at: Math.floor(Date.now() / 1000) + 3600,
-      username: "evan_mal",
-    })
+    JSON.stringify({ linked: true, username: "evan_mal" })
   );
 
 async function signInWithRows(page, rows) {
@@ -590,7 +641,7 @@ async function signInWithRows(page, rows) {
   await page.getByTestId("tab-discover").click();
 }
 
-test("Sync Kobo→MAL runs itself on load: exact matches written furthest-wins, the rest reported", async ({ page }) => {
+test("Sync Kobo reading writes exact matches furthest-wins and reports the rest", async ({ page }) => {
   await mockSends(page);
   const { patches } = mockMalApi(page);
   await page.addInitScript(CONNECTED);
@@ -603,7 +654,7 @@ test("Sync Kobo→MAL runs itself on load: exact matches written furthest-wins, 
     { chapter_key: "Weird Unknown Manga/c1.cbz", current_page: 9, total_pages: 10, updated_at: new Date().toISOString() },
   ]);
 
-  // No tap on "Sync Kobo reading" — a connected account syncs on its own.
+  await page.getByTestId("mal-sync").click();
   await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
   await expect(page.getByTestId("mal-sync-done")).toContainText("1 update");
 
@@ -614,67 +665,182 @@ test("Sync Kobo→MAL runs itself on load: exact matches written furthest-wins, 
 
   const rows = page.getByTestId("mal-sync-row");
   await expect(rows.filter({ hasText: "kept" })).toContainText("already at 5");
-  await expect(rows.filter({ hasText: "skipped" })).toContainText("no confident match");
+  await expect(rows.filter({ hasText: "unmatched" })).toContainText("no confident match");
   await expect(rows.filter({ hasText: "updated" })).toContainText("Berserk");
 });
 
-test("auto-sync doesn't repeat itself when nothing new was finished", async ({ page }) => {
-  await mockSends(page);
-  const { patches } = mockMalApi(page);
-  await page.addInitScript(CONNECTED);
-  const ROWS_ONE = [
-    { chapter_key: "Berserk/ch1.cbz", current_page: 19, total_pages: 20, updated_at: new Date().toISOString() },
-  ];
-  await signInWithRows(page, ROWS_ONE);
-  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
-  expect(patches).toHaveLength(1);
-
-  // Same finished-chapter picture on the next load → no second run, so a MAL
-  // request per series isn't spent every time the dashboard is opened.
-  await page.reload();
-  await page.getByTestId("tab-discover").click();
-  await expect(page.getByTestId("mal-connected")).toBeVisible();
-  await page.waitForTimeout(1500);
-  expect(patches).toHaveLength(1);
-  await expect(page.getByTestId("mal-sync-running")).toHaveCount(0);
-
-  // The button is still there for an explicit re-run, and is never gated.
-  await page.getByTestId("mal-sync").click();
-  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
-  expect(patches.length).toBeGreaterThan(1);
+const finishedRow = (key) => ({
+  chapter_key: `${key}/ch1.cbz`,
+  current_page: 19,
+  total_pages: 20,
+  updated_at: new Date().toISOString(),
 });
 
-test("auto-sync runs again once another chapter is finished", async ({ page }) => {
+test("the sync report says what happened to every series, and remembers matches", async ({ page }) => {
+  await mockSends(page);
+  const { patches, searches, saved } = mockMalApi(page, {
+    matches: [
+      // Remembered automatically before: reused, never searched again.
+      { series_key: "Parasyte", mal_id: 401, title: "Kiseijuu", confidence: 1, source: "auto" },
+      // The reader said it isn't on MAL.
+      { series_key: "My Doujin", mal_id: null, title: null, confidence: null, source: "user" },
+    ],
+  });
+  await page.addInitScript(CONNECTED);
+  await signInWithRows(page, [
+    finishedRow("Berserk"),
+    finishedRow("Judge"),
+    finishedRow("Odd Thing"),
+    finishedRow("Parasyte"),
+    finishedRow("My Doujin"),
+  ]);
+
+  await page.getByTestId("mal-sync").click();
+  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
+
+  const item = (title) => page.getByTestId("mal-sync-item").filter({ hasText: title });
+  await expect(item("Berserk")).toHaveAttribute("data-outcome", "updated");
+  await expect(item("Parasyte")).toHaveAttribute("data-outcome", "updated");
+  // Two MAL entries called "Judge": written as a best guess, flagged to check.
+  await expect(item("Judge")).toHaveAttribute("data-outcome", "flagged");
+  await expect(item("Judge")).toContainText("check this match");
+  await expect(item("Judge").getByTestId("mal-match-open")).toBeVisible();
+  await expect(item("Odd Thing")).toHaveAttribute("data-outcome", "unmatched");
+  await expect(item("Odd Thing")).toContainText("closest was");
+  await expect(item("My Doujin")).toHaveAttribute("data-outcome", "unmatched");
+  await expect(item("My Doujin")).toContainText("not on MyAnimeList");
+  await expect(page.getByTestId("mal-sync-done")).toContainText("1 to check");
+
+  // The remembered rows cost no search.
+  expect(searches).not.toContain("parasyte");
+  expect(searches).not.toContain("my doujin");
+  expect(patches.map((p) => p.path).sort()).toEqual(
+    ["manga/17915/my_list_status", "manga/2/my_list_status", "manga/401/my_list_status"].sort()
+  );
+  // Only the confident new match is remembered, and only as a gap-filler
+  // that can never replace a reader's own pick.
+  await expect.poll(() => saved.length).toBe(1);
+  expect(saved[0].body).toMatchObject({ series_key: "Berserk", mal_id: 2, source: "auto" });
+  expect(saved[0].prefer).toContain("ignore-duplicates");
+});
+
+test("the Match picker saves the reader's pick as a user match", async ({ page }) => {
+  await mockSends(page);
+  const { saved } = mockMalApi(page);
+  await page.addInitScript(CONNECTED);
+  await signInWithRows(page, [finishedRow("Odd Thing")]);
+
+  await page.getByTestId("mal-sync").click();
+  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
+  await page.getByTestId("mal-match-open").click();
+  await expect(page.getByTestId("mal-picker-q")).toHaveValue("Odd Thing");
+  const pick = page.getByTestId("mal-match-pick").filter({ hasText: "Kimyou na Manga" });
+  await expect(pick).toContainText("The Weird Manga");
+  await expect(pick).toContainText("40 ch");
+  await pick.click();
+
+  await expect
+    .poll(() => page.getByTestId("mal-sync-item").first().getAttribute("data-outcome"))
+    .toBe("matched");
+  await expect(page.getByTestId("mal-sync-item").first()).toContainText("Kimyou na Manga");
+  expect(saved).toHaveLength(1);
+  expect(saved[0].body).toMatchObject({ series_key: "Odd Thing", mal_id: 777, source: "user" });
+  expect(saved[0].prefer).toContain("merge-duplicates");
+});
+
+test("Not on MyAnimeList from a library series' sheet saves a user match with no id", async ({ page }) => {
+  await mockSends(page);
+  const { saved } = mockMalApi(page);
+  await page.addInitScript(CONNECTED);
+  await signInWithRows(page, [finishedRow("Odd Thing")]);
+  await page.getByTestId("tab-library").click();
+  await page.getByTestId("tile").first().click({ button: "right" });
+  await page.getByTestId("sheet-mal-match").click();
+  await expect(page.getByTestId("mal-match-pick").first()).toBeVisible();
+  await page.getByTestId("mal-match-none").click();
+  await expect(page.getByTestId("mal-picker-saved")).toContainText("not on MyAnimeList");
+  expect(saved[0].body).toMatchObject({ series_key: "Odd Thing", mal_id: null, source: "user" });
+});
+
+test("a 429 from search backs off and retries instead of skipping the series", async ({ page }) => {
+  await mockSends(page);
+  const { patches, searches } = mockMalApi(page, {
+    // The first Berserk search is rate-limited; the retry answers.
+    searchStatus: (term, n) => (term === "berserk" && n === 1 ? 429 : 200),
+  });
+  await page.addInitScript(CONNECTED);
+  await signInWithRows(page, [finishedRow("Berserk")]);
+  await page.getByTestId("mal-sync").click();
+  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
+  expect(searches.filter((t) => t === "berserk")).toHaveLength(2);
+  await expect(page.getByTestId("mal-sync-item").first()).toHaveAttribute("data-outcome", "updated");
+  expect(patches).toHaveLength(1);
+});
+
+test("search that stays rate-limited is reported retry-later, not skipped", async ({ page }) => {
+  test.setTimeout(60000);
+  await mockSends(page);
+  const { patches, searches } = mockMalApi(page, { searchStatus: () => 429 });
+  await page.addInitScript(CONNECTED);
+  await signInWithRows(page, [finishedRow("Berserk"), finishedRow("One Piece")]);
+  await page.getByTestId("mal-sync").click();
+  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 40000 });
+  const items = page.getByTestId("mal-sync-item");
+  await expect(items).toHaveCount(2);
+  for (const title of ["Berserk", "One Piece"]) {
+    await expect(items.filter({ hasText: title })).toHaveAttribute("data-outcome", "retry-later");
+  }
+  await expect(items.first()).toContainText("rate-limiting");
+  // 1 try + 3 backoff retries for the first; the second isn't hammered.
+  expect(searches).toHaveLength(4);
+  expect(patches).toHaveLength(0);
+  const mark = await page.evaluate((k) => JSON.parse(localStorage.getItem(k)), "gideon.malsync.reader@example.com");
+  expect(mark.ok).toBe(false);
+});
+
+test("the dashboard never pushes to MAL on its own — devices own that now", async ({ page }) => {
   await mockSends(page);
   const { patches } = mockMalApi(page);
   await page.addInitScript(CONNECTED);
   await signInWithRows(page, [
     { chapter_key: "Berserk/ch1.cbz", current_page: 19, total_pages: 20, updated_at: new Date().toISOString() },
   ]);
-  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
-  expect(patches).toEqual([
-    { path: "manga/2/my_list_status", body: { status: "reading", num_chapters_read: 1 } },
-  ]);
+  await expect(page.getByTestId("mal-connected")).toBeVisible();
+  await page.waitForTimeout(1500);
+  // An automatic furthest-wins push would undo a chapter someone marked
+  // unread on their Kobo; MAL is the authority, devices reconcile with it.
+  expect(patches).toHaveLength(0);
+  await expect(page.getByTestId("mal-sync-running")).toHaveCount(0);
+});
 
-  // A second finished chapter changes what MAL should hold → a run, unprompted.
-  await page.route("**/rest/v1/reading_progress**", (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify([
-        { chapter_key: "Berserk/ch1.cbz", current_page: 19, total_pages: 20, updated_at: new Date().toISOString() },
-        { chapter_key: "Berserk/ch2.cbz", current_page: 19, total_pages: 20, updated_at: new Date().toISOString() },
-      ]),
-    })
-  );
-  await page.reload();
-  await page.getByTestId("tab-discover").click();
-  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
-  expect(patches).toHaveLength(2);
-  expect(patches[1]).toEqual({
-    path: "manga/2/my_list_status",
-    body: { status: "reading", num_chapters_read: 2 },
+test("the shelf shows each series' chapter count from MyAnimeList", async ({ page }) => {
+  await mockSends(page);
+  mockMalApi(page);
+  await page.addInitScript(CONNECTED);
+  await signInWithRows(page, [
+    { chapter_key: "Berserk/ch1.cbz", current_page: 19, total_pages: 20, updated_at: new Date().toISOString() },
+  ]);
+  await page.getByTestId("tab-library").click();
+  await expect(page.getByTestId("mal-progress").first()).toContainText("MAL · ch 7", { timeout: 10000 });
+});
+
+test("a browser holding legacy MAL tokens hands them to the server once and forgets them", async ({ page }) => {
+  await mockSends(page);
+  const { links } = mockMalApi(page);
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem("seeded")) return;
+    sessionStorage.setItem("seeded", "1");
+    localStorage.setItem(
+      "gideon.mal.reader@example.com",
+      JSON.stringify({ access_token: "mal-at", refresh_token: "mal-rt", expires_at: Math.floor(Date.now() / 1000) + 3600, username: "evan_mal" })
+    );
   });
+  await signInWithRows(page, ROWS);
+  await expect.poll(() => links.length, { timeout: 10000 }).toBeGreaterThan(0);
+  expect(links[0]).toMatchObject({ access_token: "mal-at", refresh_token: "mal-rt", username: "evan_mal" });
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("gideon.mal.reader@example.com")))
+    .toBe(JSON.stringify({ linked: true, username: "evan_mal" }));
 });
 
 // The watermark the auto-sync gate reads. Seeding it is how these tests put
@@ -695,6 +861,7 @@ test("a rate-limited sync is never retried on the spot, and backs off hard", asy
   const { patches } = mockMalApi(page, { patchStatus: 429 });
   await page.addInitScript(CONNECTED);
   await signInWithRows(page, ONE_FINISHED);
+  await page.getByTestId("mal-sync").click();
 
   await expect(page.getByTestId("mal-sync-error")).toBeVisible({ timeout: 20000 });
   await expect(page.getByTestId("mal-sync-error")).toContainText("rate-limiting");
@@ -713,21 +880,6 @@ test("a rate-limited sync is never retried on the spot, and backs off hard", asy
   await expect(page.getByTestId("mal-connected")).toBeVisible();
   await page.waitForTimeout(1500);
   expect(patches).toHaveLength(1);
-});
-
-test("a failed sync retries once its backoff has expired", async ({ page }) => {
-  await mockSends(page);
-  const { patches } = mockMalApi(page);
-  await page.addInitScript(CONNECTED);
-  // One past failure → a 15-minute backoff, which expired an hour ago.
-  await seedSyncMark({ at: Date.now() - 60 * 60_000, sig: "stale", ok: false, fails: 1 })(page);
-  await signInWithRows(page, ONE_FINISHED);
-
-  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
-  expect(patches).toHaveLength(1);
-  // A success clears the ladder, so the next real failure starts at the bottom.
-  const mark = await page.evaluate((k) => JSON.parse(localStorage.getItem(k)), SYNC_MARK_KEY);
-  expect(mark).toMatchObject({ ok: true, fails: 0 });
 });
 
 test("a long-failing sync waits out the doubled backoff, not the first one", async ({ page }) => {
@@ -894,17 +1046,12 @@ test("a cross-browser OAuth return while signed out surfaces on the sign-in scre
   await expect(page.getByTestId("signin")).toBeVisible();
 });
 
-test("a return finishing while signed out lands under the account that started it", async ({ page }) => {
+test("a return finishing while signed out asks to sign in first, and stores nothing", async ({ page }) => {
   await mockSends(page);
-  await page.route("**/auth/v1/**", (route) =>
-    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(SESSION) })
-  );
-  mockOauth(page); // token exchange endpoint
-  await page.route(/\/api\/mal\?path=users%2F%40me/, (route) =>
-    route.fulfill({ status: 200, contentType: "application/json", body: '{"id":1,"name":"evan_mal"}' })
-  );
-  // The dance was started by reader@example.com (recorded in the PKCE
-  // record), but the session is gone when MAL redirects back.
+  const exchanges = mockOauth(page); // token exchange endpoint
+  // The dance was started by reader@example.com, but the gideon session is
+  // gone when MAL redirects back — and the server stores a connection only
+  // against a signed-in account.
   await page.addInitScript(() => {
     localStorage.setItem(
       "gideon.mal.pkce",
@@ -913,26 +1060,9 @@ test("a return finishing while signed out lands under the account that started i
   });
   await page.goto("/?code=CODE1&state=STATE1");
   await expect(page.getByTestId("signin")).toBeVisible(); // still signed out
-
-  // Tokens went straight to that account's key — no shared anonymous slot a
-  // different user could inherit.
-  const stored = await page.evaluate(() =>
-    JSON.parse(localStorage.getItem("gideon.mal.reader@example.com") || "null")
-  );
-  expect(stored?.access_token).toBe("mal-at");
+  expect(exchanges).toHaveLength(0); // no code spent without an account to bind it to
+  expect(await page.evaluate(() => localStorage.getItem("gideon.mal.reader@example.com"))).toBeNull();
   expect(await page.evaluate(() => localStorage.getItem("gideon.mal.anon"))).toBeNull();
-
-  // Signing in as that user finds the connection waiting.
-  await page.route("**/rest/v1/reading_progress**", (route) =>
-    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(ROWS) })
-  );
-  mockMalApi(page);
-  await page.locator("input[type=email]").fill("reader@example.com");
-  await page.locator("input[type=password]").fill("password123");
-  await page.getByTestId("signin").click();
-  await page.getByTestId("tab-discover").click();
-  await expect(page.getByTestId("mal-connected")).toBeVisible();
-  await expect(page.getByTestId("mal-badge")).toContainText("MyAnimeList");
 });
 
 test("an already-connected browser replaying a code stays quiet", async ({ page }) => {

@@ -19,6 +19,7 @@ use gideon_core::{BookPlace, BookPlaces, ProgressStore};
 use serde::{Deserialize, Serialize};
 
 pub mod account;
+pub mod mal;
 pub mod supabase;
 
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +154,22 @@ pub fn merge_remote(
             local.update(&r.chapter_key, merged_page, r.total_pages);
             changed += 1;
         }
+        // Latest wins for WHERE you are: if this row was saved after the
+        // chapter this device last had open in the series, the other device
+        // is where reading continued — so "continue" follows it (the page
+        // inside the chapter is furthest-page-wins, above). MAL sync runs
+        // after this and keeps it from sitting behind MAL's chapter count.
+        if let Some(remote_at) = rfc3339_to_unix(&r.updated_at) {
+            let series = r.chapter_key.split('/').next().unwrap_or(&r.chapter_key);
+            let local_at = local
+                .last_opened(series)
+                .and_then(|k| local.get(k))
+                .map_or(0, |p| p.last_read_at);
+            if remote_at > local_at && local.last_opened(series) != Some(r.chapter_key.as_str()) {
+                local.set_last_opened(series, &r.chapter_key);
+                changed += 1;
+            }
+        }
         // The server is known to have at least the remote page for this key.
         let known = state.server_pages.entry(r.chapter_key.clone()).or_insert(0);
         *known = (*known).max(r.current_page);
@@ -166,6 +183,48 @@ pub fn merge_remote(
         }
     }
     changed
+}
+
+/// Unix seconds for an RFC 3339 timestamp as PostgREST writes them
+/// (`2026-12-06T10:15:30.123456+00:00`, or `Z`); `None` if it doesn't parse.
+pub fn rfc3339_to_unix(ts: &str) -> Option<u64> {
+    let b = ts.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| ts.get(r)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    // Offset: after optional fractional seconds.
+    let rest = &ts[19..];
+    let rest = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match rest.as_bytes().first() {
+        None | Some(b'Z') | Some(b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let hh = rest.get(1..3)?.parse::<i64>().ok()?;
+            let mm = rest
+                .get(4..6)
+                .and_then(|m| m.parse::<i64>().ok())
+                .unwrap_or(0);
+            let secs = hh * 3600 + mm * 60;
+            if *sign == b'+' {
+                secs
+            } else {
+                -secs
+            }
+        }
+        _ => return None,
+    };
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let t = days * 86_400 + h * 3600 + mi * 60 + s - offset;
+    u64::try_from(t).ok()
 }
 
 /// The local chapters the device is ahead on (page beyond what the server is
@@ -344,6 +403,51 @@ impl<T: BookPlaceTransport> Syncer<T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rfc3339_timestamps_parse_with_fraction_and_offset() {
+        assert_eq!(rfc3339_to_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            rfc3339_to_unix("2026-12-06T10:15:30.123456+00:00"),
+            Some(1_796_552_130)
+        );
+        assert_eq!(
+            rfc3339_to_unix("2026-12-06T12:15:30+02:00"),
+            Some(1_796_552_130)
+        );
+        assert_eq!(rfc3339_to_unix("t1"), None);
+    }
+
+    #[test]
+    fn continue_follows_the_device_that_read_last() {
+        let mut local = ProgressStore::default();
+        local.update("A/Chapter 3.cbz", 5, 20); // stamped "now" on this device
+        local.set_last_opened("A", "A/Chapter 3.cbz");
+        let mut state = SyncState::default();
+        // Another device read chapter 4 later than that.
+        let later = RemoteProgress {
+            chapter_key: "A/Chapter 4.cbz".into(),
+            current_page: 7,
+            total_pages: 20,
+            updated_at: "2999-01-01T00:00:00+00:00".into(),
+        };
+        merge_remote(&mut local, &[later], &mut state);
+        assert_eq!(local.last_opened("A"), Some("A/Chapter 4.cbz"));
+        assert_eq!(
+            local.get("A/Chapter 4.cbz").unwrap().current_page,
+            7,
+            "same page"
+        );
+        // An older row elsewhere in the series doesn't steal it back.
+        let older = RemoteProgress {
+            chapter_key: "A/Chapter 2.cbz".into(),
+            current_page: 19,
+            total_pages: 20,
+            updated_at: "2001-01-01T00:00:00+00:00".into(),
+        };
+        merge_remote(&mut local, &[older], &mut state);
+        assert_eq!(local.last_opened("A"), Some("A/Chapter 4.cbz"));
+    }
+
     use super::*;
     use std::cell::RefCell;
 
