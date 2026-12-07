@@ -1608,6 +1608,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// Allow (the default) or refuse in-app updates. The desktop build turns
     /// them off: the release it would install is the Kobo ARM binary.
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
     pub fn with_updates(mut self, enabled: bool) -> Self {
         self.updates = enabled;
         self
@@ -1813,7 +1814,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     /// Whether this app may check for and install updates.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "desktop", target_os = "macos"))]
     pub(crate) fn updates_enabled(&self) -> bool {
         self.updates
     }

@@ -13980,10 +13980,14 @@ mod all_screens {
 }
 
 // --- desktop window input (gideon_device::desktop) ---
+//
+// `gideon_device::desktop` is compiled on macOS only (it never ships in the
+// Kobo library), so these run there: locally and in the desktop CI job.
 
 /// Click the mouse at a point of a half-size desktop window: through the
 /// window-to-panel mapping, the pointer channel and the shared gesture
 /// classifiers — the path the macOS window feeds the app.
+#[cfg(target_os = "macos")]
 fn desktop_click(sender: &gideon_device::desktop::PointerSender, panel_x: u32, panel_y: u32) {
     use gideon_device::desktop::{window_to_screen, PointerEvent};
     let window = (W / 2, H / 2);
@@ -13994,6 +13998,7 @@ fn desktop_click(sender: &gideon_device::desktop::PointerSender, panel_x: u32, p
 }
 
 /// Where the nav tab `zone` is, in panel coordinates (as `tap_nav`).
+#[cfg(target_os = "macos")]
 fn nav_point(zone: u32) -> (u32, u32) {
     match tap_nav(zone) {
         UiEvent::Tap { x, y } => (x, y),
@@ -14001,6 +14006,7 @@ fn nav_point(zone: u32) -> (u32, u32) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn desktop_app(
     library: &Path,
 ) -> (
@@ -14018,6 +14024,7 @@ fn desktop_app(
     (sender, app)
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn desktop_mouse_clicks_on_the_nav_bar_switch_tabs() {
     let dir = tempfile::tempdir().unwrap();

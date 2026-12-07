@@ -352,7 +352,8 @@ impl Display for DesktopDisplay {
     fn blit_rgb(&mut self, page: &RgbPage, offset_y: u32) -> Result<()> {
         let mut rgb = vec![0xFF; self.pixels.len() * 3];
         blit_rgb_into(&mut rgb, self.width, self.height, page, offset_y);
-        for (dst, px) in self.pixels.iter_mut().zip(rgb.chunks_exact(3)) {
+        let (rgb, _) = rgb.as_chunks::<3>();
+        for (dst, px) in self.pixels.iter_mut().zip(rgb) {
             *dst = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
         }
         Ok(())
