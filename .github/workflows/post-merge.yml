@@ -19,6 +19,26 @@ on:
       - 'docs/**'
       - '**/*.md'
       - 'LICENSE'
+      # Desktop-only code and tooling. The macOS build never runs on the
+      # Kobo, and these files are either cfg'd out of the armv7 binary or
+      # only reached when the desktop layout is on, so QEMU proves nothing
+      # new for them. CI's desktop job and Kobo frame-hash tests still run.
+      - 'crates/gideon-app/src/desktop.rs'
+      - 'crates/gideon-app/src/desktop_script.rs'
+      - 'crates/gideon-app/src/desktop/**'
+      - 'crates/gideon-app/src/ui/desk.rs'
+      - 'crates/gideon-app/src/ui/desk/**'
+      - 'crates/gideon-app/src/ui/tests/desk_*.rs'
+      - 'crates/gideon-device/src/desktop.rs'
+      - 'ci/desktop-e2e/**'
+      - 'ci/desktop-smoke.sh'
+      - 'ci/png_colors.py'
+      - 'scripts/desktop.sh'
+      - 'scripts/install-macos.sh'
+      - 'scripts/make-dmg.sh'
+      - 'scripts/make-icon.py'
+      - 'scripts/notarize-macos.sh'
+      - 'scripts/package-macos.sh'
   workflow_dispatch:
 
 env:
