@@ -2241,6 +2241,104 @@ mod tests {
         assert_ne!(mono.pixels, color.pixels, "the themes are not different");
     }
 
+    /// The box of every pixel that differs between two renders: what the
+    /// title alone put on the canvas.
+    fn diff_bbox(a: &RgbPage, b: &RgbPage) -> Option<(u32, u32, u32, u32)> {
+        let mut bb: Option<(u32, u32, u32, u32)> = None;
+        for y in 0..a.height {
+            for x in 0..a.width {
+                if a.pixel(x, y) != b.pixel(x, y) {
+                    bb = Some(match bb {
+                        None => (x, y, x, y),
+                        Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                    });
+                }
+            }
+        }
+        bb
+    }
+
+    /// Check a sheet title sits clear of its accent bar, the way a section
+    /// header's label does: it starts at the bar's right edge plus the
+    /// section header's gap, and no accent pixel lies inside its glyphs.
+    fn assert_title_clears_the_bar(
+        name: &str,
+        draw: impl Fn(&mut RgbPage, &str),
+        title: &str,
+        text_px: f32,
+        t: &Theme,
+    ) {
+        let (w, h) = (1264u32, 400u32);
+        let mut with = RgbPage::new_white(w, h);
+        draw(&mut with, title);
+        let mut bare = RgbPage::new_white(w, h);
+        draw(&mut bare, "");
+        let (x0, y0, x1, y1) = diff_bbox(&with, &bare).expect("the title drew nothing");
+        // Where the bar ends, read off the bare render rather than assumed:
+        // within the title's rows (below the heavy top rule, which MONO's
+        // black accent would match) and left of the ×.
+        let bar_end = (0..w / 2)
+            .filter(|&x| (y0.max(3)..=y1).any(|y| bare.pixel(x, y) == t.accent))
+            .max()
+            .expect("the sheet carries an accent bar")
+            + 1;
+        let gap = scaled(text_px, 0.35, 3);
+        assert!(
+            x0 >= bar_end + gap,
+            "{name}: title ink starts at x={x0}, inside the bar or its gap (bar ends {bar_end}, gap {gap})"
+        );
+        // The bar is read off the untitled render: in MONO the accent is the
+        // same black as the glyphs, so the titled one cannot tell them apart.
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                assert_ne!(
+                    bare.pixel(x, y),
+                    t.accent,
+                    "{name}: accent bar pixel at ({x}, {y}) inside the title glyphs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sheet_titles_start_clear_of_the_accent_bar() {
+        // On the device the bar covered the first letter of the title — the
+        // "S" of a series name on the long-press sheet, the "Q" of "Quick
+        // settings". Page section headers set their label after the bar plus
+        // a gap; sheets must too. Libra Colour metrics: 1264 wide, 38.5px.
+        let px = 38.5;
+        for (name, t) in THEMES {
+            let rows = [
+                SheetRow {
+                    label: "Open",
+                    value: "",
+                    dismiss: false,
+                },
+                SheetRow {
+                    label: "Cancel",
+                    value: "",
+                    dismiss: true,
+                },
+            ];
+            assert_title_clears_the_bar(
+                &format!("{name} sheet"),
+                |c, title| draw_sheet(c, 0, 0, 1264, 300, title, &rows, px, &t),
+                "Sample Manga",
+                px,
+                &t,
+            );
+            assert_title_clears_the_bar(
+                &format!("{name} panel"),
+                |c, title| {
+                    draw_panel(c, 0, 0, 1264, 300, title, px, &t);
+                },
+                "Quick settings",
+                px,
+                &t,
+            );
+        }
+    }
+
     #[test]
     fn the_settings_widgets_resolve_in_every_theme() {
         for (name, t) in THEMES {
@@ -2293,6 +2391,19 @@ pub fn panel_close_box(x: u32, y: u32, w: u32, text_px: f32) -> (u32, u32, u32, 
     ((x + w).saturating_sub(side), y, side, title_h)
 }
 
+/// The left edge of a sheet title, and the accent bar beside it as
+/// `(bar_x, bar_w)`.
+///
+/// Spaced exactly like [`draw_section_header`]: the label starts after the
+/// bar plus the same gap, so a sheet's title never runs under its own mark.
+fn sheet_title_geometry(x: u32, text_px: f32) -> (u32, u32, u32) {
+    let pad = (text_px * 0.5) as u32;
+    let bar_x = x + pad / 2;
+    let bar_w = scaled(text_px, 0.34, 7);
+    let gap = scaled(text_px, 0.35, 3);
+    (bar_x + bar_w + gap, bar_x, bar_w)
+}
+
 /// A bottom-sheet modal: a solid panel anchored to the bottom of the screen,
 /// carrying a title and a short list of choices.
 ///
@@ -2338,13 +2449,14 @@ pub fn draw_panel(
     // The dismiss target eats into the title's width, so a long title runs
     // out of room rather than under the ×.
     let (bx, _, bw, _) = panel_close_box(x, y, w, text_px);
+    let (title_x, bar_x, bar_w) = sheet_title_geometry(x, text_px);
     draw_text(
         &mut layer,
-        pad,
+        title_x - x,
         (title_h.saturating_sub(text_px as u32)) / 2,
         text_px * 0.95,
         title,
-        (bx.saturating_sub(x)).saturating_sub(pad * 2),
+        bx.saturating_sub(title_x).saturating_sub(pad),
         true,
     );
     // The way out, where every sheet on every platform puts it. Tapping
@@ -2364,9 +2476,9 @@ pub fn draw_panel(
     fill_rect(
         canvas,
         &clip,
-        x + pad / 2,
+        bar_x,
         y + pad,
-        scaled(text_px, 0.34, 7),
+        bar_w,
         title_h.saturating_sub(pad * 2),
         t.accent,
     );
@@ -2407,13 +2519,14 @@ pub fn draw_sheet(
     // The title names what the sheet acts on, so it leads the rows rather
     // than whispering above them: a modal whose subject is set smaller than
     // its choices reads as a caption on someone else's menu.
+    let (title_x, bar_x, bar_w) = sheet_title_geometry(x, text_px);
     draw_text(
         &mut layer,
-        pad,
+        title_x - x,
         (title_h.saturating_sub(text_px as u32)) / 2,
         text_px * 0.95,
         title,
-        w.saturating_sub(pad * 2),
+        (x + w).saturating_sub(title_x).saturating_sub(pad),
         true,
     );
 
@@ -2459,9 +2572,9 @@ pub fn draw_sheet(
     fill_rect(
         canvas,
         &clip,
-        x + pad / 2,
+        bar_x,
         y + pad,
-        scaled(text_px, 0.34, 7),
+        bar_w,
         title_h.saturating_sub(pad * 2),
         t.accent,
     );
