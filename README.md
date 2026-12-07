@@ -136,12 +136,25 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
 # or: scripts/desktop.sh [--library path/to/manga]   (no args = a sample library)
 ```
 
-- `--device libra-colour|clara`: panel to simulate (default Libra Colour,
-  1264x1680). `--scale 0.4`: window size (default 0.5, smaller if the screen
-  is too short).
+- By default the window is a normal resizable Mac window and the UI renders
+  at its real size in physical pixels (sharp on Retina, no scaling),
+  laying itself out again when the window settles at a new size. A window
+  wider than 3:4 shows the portrait layout at full height, centred, with
+  gray margins. The window's size and position are remembered
+  (`desktop-window` in the data dir). `gideon.app` opened from Finder
+  works the same way.
+- `--device libra-colour|clara`: emulate a Kobo panel at its fixed
+  resolution (1264x1680 / 1072x1448) in a fixed window, for pixel-exact
+  checks against the device. `--scale 0.4`: that window's size (default
+  0.5, smaller if the screen is too short); `--scale` alone means Libra
+  Colour.
+- `--size WxH`: a fixed framebuffer of that size instead (e.g. `--size
+  1600x2200 --screenshot out.png` to check a desktop layout headlessly).
 - `--eink`: flash black/white on every Full refresh, never on Partial.
 - `--screenshot out.png`: render the first frame headlessly and exit.
-  `GIDEON_DESKTOP_CAPTURE=out.png` saves what the live window shows.
+  `GIDEON_DESKTOP_CAPTURE=out.png` saves what the live window shows;
+  `GIDEON_DESKTOP_WINDOW=WxH[,WxH...]` (points) opens the window at the
+  first size and resizes it to each later one, 1.5 s apart.
 - Settings and sources live in `~/Library/Application Support/gideon`
   (override with `GIDEON_DATA_DIR`). That is not where the default
   (non-desktop) build keeps them (`~/.config/gideon`), so the two builds
@@ -157,7 +170,9 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
   `expect-flush full|partial` (the newest flush), `expect-flushes
   full|partial` (every flush since the last input),
   `expect-pixel X Y #rrggbb [tol]`,
-  `expect-changed`, `quit` (coordinates in panel pixels). The first failed
+  `expect-changed`, `quit` (coordinates in panel pixels: `--script`,
+  `--headless` and `--screenshot` use the Libra Colour panel unless
+  `--device` or `--size` says otherwise). The first failed
   expectation saves `fail.png`, prints `FAIL line N: ...` and exits
   non-zero. Works headless and in the live window, without OS-level mouse
   injection. `ci/desktop-e2e/run.sh` runs the flows in `ci/desktop-e2e/`

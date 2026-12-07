@@ -24,7 +24,8 @@
 //! quit
 //! ```
 //!
-//! Coordinates are panel pixels of the active `--device` profile. `key esc`
+//! Coordinates are panel pixels of the fixed panel a scripted run uses:
+//! Libra Colour (1264x1680), or the `--device` / `--size` given. `key esc`
 //! closes the app, as Esc does in the window (so it ends the script like
 //! `quit`). The first failed expectation writes `fail.png`, prints
 //! `FAIL line N: ...` and makes the process exit non-zero.

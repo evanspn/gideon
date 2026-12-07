@@ -1,5 +1,16 @@
-//! `gideon browse` in a macOS window (feature `desktop`): the real UI on a
-//! simulated panel, for fast UI iteration without a Kobo.
+//! `gideon browse` in a macOS window (feature `desktop`): the real UI as a
+//! Mac app.
+//!
+//! By default ("native") the window is an ordinary resizable Mac window and
+//! the framebuffer is its content area in physical pixels — sharp on Retina,
+//! no scaling. The UI lays out for that size and again whenever the window
+//! settles at a new one ([`UiEvent::Resize`](gideon_device::UiEvent)). A
+//! window wider than the portrait layout shows it centred at full height
+//! with neutral margins (see [`native_frame`]). `--device` / `--scale`
+//! instead emulate a Kobo panel at its fixed resolution, scaled into a
+//! fixed window, for pixel-exact checks against the device; `--script`,
+//! `--headless` and `--screenshot` use the Libra Colour panel unless
+//! `--size` says otherwise, so scripted coordinates stay deterministic.
 //!
 //! macOS insists the window event loop runs on the main thread, while
 //! [`ui::UiApp`] is a blocking loop that pulls events and pushes frames. So
@@ -9,7 +20,7 @@
 //! * `DesktopDisplay::flush` hands each frame to [`Shared`] and wakes the
 //!   event loop, which presents it (optionally with an e-ink flash on
 //!   `RefreshMode::Full`, see `--eink`);
-//! * mouse down/drag/up become touch down/move/up in panel coordinates and go
+//! * mouse down/drag/up become touch down/move/up in frame coordinates and go
 //!   through the same gesture classifiers as the Kobo touch panel; arrow and
 //!   page keys go through the Bluetooth-remote key table;
 //! * Esc / Cmd-W / closing the window drops the input channel, which ends
@@ -42,29 +53,38 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use gideon_device::desktop::{
-    input_channel, window_to_screen, DesktopDisplay, DesktopInput, DeviceProfile, Frame, FrameSink,
-    PointerEvent, PointerSender,
+    frame_offset, input_channel, window_to_frame, window_to_frame_clamped, window_to_screen,
+    DesktopDisplay, DesktopInput, DeviceProfile, Frame, FrameSink, PointerEvent, PointerSender,
 };
 use gideon_device::{gesture, LightControl, RefreshMode};
 use gideon_render::FitMode;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId};
 
 use crate::{data_dir, desktop_script, ui};
 
 /// Desktop-only `browse` options.
-#[derive(clap::Args, Debug, Clone)]
+#[derive(clap::Args, Debug, Clone, Default)]
 pub struct DesktopArgs {
-    /// Device to simulate: libra-colour (1264x1680) or clara (1072x1448).
-    #[arg(long, default_value = "libra-colour")]
-    pub device: String,
-    /// Window size as a fraction of the panel's pixels (in points, so 0.5
-    /// is pixel-exact on a Retina screen). Default: 0.5, smaller if the
-    /// screen is too short.
+    /// Emulate a Kobo panel at its fixed resolution, scaled into a fixed
+    /// window: libra-colour (1264x1680) or clara (1072x1448). Default: a
+    /// native, resizable window at the Mac's own resolution (or
+    /// libra-colour with --script, --headless or --screenshot).
+    #[arg(long)]
+    pub device: Option<String>,
+    /// Render a fixed WxH framebuffer (e.g. 1600x2200), like a --device
+    /// of that size: for headless renders of desktop layouts.
+    #[arg(long, value_name = "WxH", conflicts_with = "device")]
+    pub size: Option<String>,
+    /// Kobo emulation: window size as a fraction of the panel's pixels (in
+    /// points, so 0.5 is pixel-exact on a Retina screen). Default: 0.5,
+    /// smaller if the screen is too short. Implies --device libra-colour
+    /// when no --device or --size is given.
     #[arg(long)]
     pub scale: Option<f64>,
     /// Simulate e-ink refresh: a brief black/white flash on every Full
@@ -84,29 +104,51 @@ pub struct DesktopArgs {
     pub headless: bool,
 }
 
-impl Default for DesktopArgs {
-    fn default() -> Self {
-        DesktopArgs {
-            device: "libra-colour".into(),
-            scale: None,
-            eink: false,
-            script: None,
-            script_out: None,
-            headless: false,
+impl DesktopArgs {
+    /// The fixed panel to render, or `None` for a native window that the
+    /// framebuffer follows. `scripted`: a `--script`, `--headless` or
+    /// `--screenshot` run, whose coordinates and shots need a fixed,
+    /// deterministic size (Libra Colour unless `--size`/`--device` says).
+    fn panel(&self, scripted: bool) -> Result<Option<DeviceProfile>> {
+        if let Some(size) = &self.size {
+            let (width, height) = parse_size(size)?;
+            return Ok(Some(DeviceProfile {
+                name: "custom",
+                width,
+                height,
+            }));
         }
+        if let Some(device) = &self.device {
+            return DeviceProfile::by_name(device).map(Some).ok_or_else(|| {
+                let known: Vec<&str> = DeviceProfile::ALL.iter().map(|p| p.name).collect();
+                anyhow!(
+                    "unknown --device {device:?}: expected one of {}",
+                    known.join(", ")
+                )
+            });
+        }
+        Ok((scripted || self.scale.is_some()).then_some(DeviceProfile::LIBRA_COLOUR))
     }
 }
 
-impl DesktopArgs {
-    fn profile(&self) -> Result<DeviceProfile> {
-        DeviceProfile::by_name(&self.device).ok_or_else(|| {
-            let known: Vec<&str> = DeviceProfile::ALL.iter().map(|p| p.name).collect();
-            anyhow!(
-                "unknown --device {:?}: expected one of {}",
-                self.device,
-                known.join(", ")
-            )
-        })
+/// Smallest `--size` side: below this the layouts stop making sense.
+const MIN_SIZE_PX: u32 = 200;
+/// Largest `--size` side (a 6K display is 6016 wide).
+const MAX_SIZE_PX: u32 = 8192;
+
+/// Parse a `WxH` size (`1600x2200`).
+fn parse_size(text: &str) -> Result<(u32, u32)> {
+    let parsed = text
+        .trim()
+        .split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
+    match parsed {
+        Some((w, h)) if [w, h].iter().all(|v| (MIN_SIZE_PX..=MAX_SIZE_PX).contains(v)) => {
+            Ok((w, h))
+        }
+        _ => Err(anyhow!(
+            "bad size {text:?}: expected WxH, each side {MIN_SIZE_PX}..={MAX_SIZE_PX} (e.g. 1600x2200)"
+        )),
     }
 }
 
@@ -123,7 +165,8 @@ pub fn browse(
     screen: Option<&str>,
     args: DesktopArgs,
 ) -> Result<()> {
-    let profile = args.profile()?;
+    let scripted = args.script.is_some() || args.headless || screenshot.is_some();
+    let panel = args.panel(scripted)?;
     let start = screen.map(crate::parse_start_screen).transpose()?;
     let script = args
         .script
@@ -143,12 +186,14 @@ pub fn browse(
             })
         })
         .transpose()?;
+    // Scripted runs always have a fixed panel (see `DesktopArgs::panel`).
+    let fixed = || panel.context("a scripted run needs a fixed panel size");
     match (script, screenshot) {
         (Some(job), screenshot) if args.headless || screenshot.is_some() => {
-            run_script_headless(library, profile, start, job, screenshot.as_deref())
+            run_script_headless(library, fixed()?, start, job, screenshot.as_deref())
         }
-        (None, Some(out)) => screenshot_first_frame(library, profile, start, &out),
-        (script, _) => run_window(library, profile, start, args, script),
+        (None, Some(out)) => screenshot_first_frame(library, fixed()?, start, &out),
+        (script, _) => run_window(library, panel, start, args, script),
     }
 }
 
@@ -363,7 +408,13 @@ fn run_script_headless(
                     first.lock().unwrap().get_or_insert_with(|| frame.clone());
                     watch.record(frame);
                 });
-                run_app(&library, profile, start, sink, input)
+                run_app(
+                    &library,
+                    (profile.width, profile.height),
+                    start,
+                    sink,
+                    input,
+                )
             },
             || {},
         )?
@@ -440,13 +491,13 @@ impl LightControl for DesktopLights {
 /// created where it runs.
 fn run_app(
     library: &Path,
-    profile: DeviceProfile,
+    (width, height): (u32, u32),
     start: Option<ui::StartScreen>,
     sink: FrameSink,
     input: DesktopInput,
 ) -> Result<()> {
     let data_dir = data_dir();
-    let display = DesktopDisplay::new(profile.width, profile.height, sink);
+    let display = DesktopDisplay::new(width, height, sink);
     run_until_closed(display, input, |display, input| {
         build_app(display, input, library, start, &data_dir)
     })
@@ -570,7 +621,13 @@ fn screenshot_first_frame(
             let sink: FrameSink = Box::new(move |frame| {
                 let _ = frame_tx.send(frame);
             });
-            run_app(&library, profile, start, sink, input)
+            run_app(
+                &library,
+                (profile.width, profile.height),
+                start,
+                sink,
+                input,
+            )
         },
         || {},
     )?;
@@ -598,28 +655,9 @@ fn screenshot_first_frame(
     Ok(())
 }
 
-/// What the app thread tells the window.
-#[derive(Debug)]
-enum UserEvent {
-    /// A new frame is waiting in [`Shared`].
-    Frame,
-    /// The app loop ended (closed from the UI, or after the window closed).
-    AppExited,
-    /// The `--script` finished: close the window.
-    ScriptDone,
-}
-
-/// The newest frame not yet presented. Frames replace each other (only the
-/// latest matters), but a Full refresh is never downgraded by a Partial that
-/// lands before the window caught up, so `--eink` still flashes.
-#[derive(Default)]
-struct Shared {
-    pending: Option<Frame>,
-}
-
 fn run_window(
     library: PathBuf,
-    profile: DeviceProfile,
+    panel: Option<DeviceProfile>,
     start: Option<ui::StartScreen>,
     args: DesktopArgs,
     script: Option<ScriptJob>,
@@ -637,6 +675,13 @@ fn run_window(
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (sender, input) = input_channel();
     let watch = Arc::new(desktop_script::FrameWatch::default());
+    // The app's first framebuffer size: a fixed panel's right away, a
+    // native window's once the window exists and has a size. Dropping the
+    // sender first (no window after all) ends the app without a frame.
+    let (size_tx, size_rx) = mpsc::channel::<(u32, u32)>();
+    if let Some(p) = panel {
+        let _ = size_tx.send((p.width, p.height));
+    }
 
     let worker = {
         let shared = shared.clone();
@@ -645,6 +690,9 @@ fn run_window(
         let exit_proxy = proxy.clone();
         spawn_app_thread(
             move || {
+                let Ok(size) = size_rx.recv() else {
+                    return Ok(());
+                };
                 let sink: FrameSink = Box::new(move |frame: Frame| {
                     watch.record(frame.clone());
                     {
@@ -659,7 +707,7 @@ fn run_window(
                     }
                     let _ = frame_proxy.send_event(UserEvent::Frame);
                 });
-                run_app(&library, profile, start, sink, input)
+                run_app(&library, size, start, sink, input)
             },
             move || {
                 let _ = exit_proxy.send_event(UserEvent::AppExited);
@@ -669,8 +717,8 @@ fn run_window(
 
     // The script drives the app through its own clone of the window's
     // sender, then asks the window to close.
-    let script_thread = match &script {
-        Some(job) => {
+    let script_thread = match (&script, panel) {
+        (Some(job), Some(profile)) => {
             let sender = sender.clone();
             let watch = watch.clone();
             let lines = job.lines.clone();
@@ -688,15 +736,21 @@ fn run_window(
                     })?,
             )
         }
-        None => None,
+        _ => None,
     };
 
+    let test_sizes = std::env::var("GIDEON_DESKTOP_WINDOW")
+        .ok()
+        .map(|v| parse_window_sizes(&v))
+        .transpose()?
+        .unwrap_or_default();
     let mut window_app = WindowApp {
-        profile,
+        panel,
         scale: args.scale,
         eink: args.eink,
         shared,
         sender: Some(sender),
+        size_tx: Some(size_tx),
         window: None,
         surface: None,
         shown: None,
@@ -709,6 +763,11 @@ fn run_window(
         grace_expired: false,
         exit_requested: false,
         capture: std::env::var_os("GIDEON_DESKTOP_CAPTURE").map(PathBuf::from),
+        resize: ResizeDebounce::default(),
+        sent_size: None,
+        geometry_dir: (panel.is_none() && script.is_none()).then(data_dir),
+        test_sizes: test_sizes.into(),
+        next_test_size: None,
         _proxy: proxy,
     };
     event_loop.run_app(&mut window_app)?;
@@ -728,13 +787,241 @@ fn run_window(
     }
 }
 
+/// Widest frame a native window shows, as width / height. gideon's
+/// screens are laid out for a portrait e-reader; given a wider window
+/// they would stretch rows and shelves across it, so the frame stops at
+/// this aspect and is centred at full height with neutral margins — real
+/// pixels, never scaled. Narrower windows use their full width.
+const NATIVE_MAX_ASPECT: f64 = 3.0 / 4.0;
+/// The margins around a centred native frame: a neutral light gray, so
+/// the page's white edge reads as an edge.
+const MARGIN_PX: u32 = 0x00D9_D9D9;
+/// Smallest native window, in points: below this the layouts crowd (row
+/// labels truncate, the nav bar's tabs collide).
+const MIN_WINDOW: (f64, f64) = (420.0, 560.0);
+/// A new window is this fraction of the screen's height, at the
+/// [`NATIVE_MAX_ASPECT`] (a portrait reading size).
+const DEFAULT_WINDOW_HEIGHT: f64 = 0.85;
+/// Room the menu bar takes at the top of a screen (a notched MacBook's is
+/// the tallest), in points.
+const MENU_BAR_PT: f64 = 38.0;
+/// A window's title bar, in points.
+const TITLE_BAR_PT: f64 = 28.0;
+/// A live resize is laid out once the window has stopped changing for
+/// this long…
+const RESIZE_SETTLE: Duration = Duration::from_millis(80);
+/// …or, during a long continuous drag, at least this often.
+const RESIZE_MAX_WAIT: Duration = Duration::from_millis(250);
+/// `GIDEON_DESKTOP_WINDOW`'s later sizes are applied this far apart.
+const TEST_SIZE_INTERVAL: Duration = Duration::from_millis(1500);
+/// File in the data dir with the native window's last frame: `x y w h`,
+/// the outer position in physical pixels and the inner size in points.
+const WINDOW_GEOMETRY_FILE: &str = "desktop-window";
+
+/// The framebuffer for a native window whose content area is `window`
+/// physical pixels: all of it, except that a window wider than
+/// [`NATIVE_MAX_ASPECT`] gets a frame of that aspect at full height.
+fn native_frame((width, height): (u32, u32)) -> (u32, u32) {
+    let widest = (f64::from(height) * NATIVE_MAX_ASPECT).round() as u32;
+    (width.min(widest).max(1), height.max(1))
+}
+
+/// Physical pixels for a size in points at a display's scale factor.
+fn to_physical((width, height): (f64, f64), scale: f64) -> (u32, u32) {
+    let px = |v: f64| (v * scale).round().max(1.0) as u32;
+    (px(width), px(height))
+}
+
+/// `GIDEON_DESKTOP_WINDOW=WxH[,WxH…]` (points): the native window opens at
+/// the first size and takes each later one in turn, [`TEST_SIZE_INTERVAL`]
+/// apart — a hook for checking resizes without touching the window.
+fn parse_window_sizes(text: &str) -> Result<Vec<(f64, f64)>> {
+    text.split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            parse_size(s)
+                .map(|(w, h)| (f64::from(w), f64::from(h)))
+                .context("GIDEON_DESKTOP_WINDOW")
+        })
+        .collect()
+}
+
+/// Where and how big the native window was when it last closed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowGeometry {
+    /// Outer top-left corner, physical pixels (global desktop space).
+    x: i32,
+    y: i32,
+    /// Content size, points.
+    width: f64,
+    height: f64,
+}
+
+fn read_window_geometry(dir: &Path) -> Option<WindowGeometry> {
+    let text = std::fs::read_to_string(dir.join(WINDOW_GEOMETRY_FILE)).ok()?;
+    let mut it = text.split_whitespace();
+    let geometry = WindowGeometry {
+        x: it.next()?.parse().ok()?,
+        y: it.next()?.parse().ok()?,
+        width: it.next()?.parse().ok()?,
+        height: it.next()?.parse().ok()?,
+    };
+    (geometry.width.is_finite() && geometry.height.is_finite()).then_some(geometry)
+}
+
+fn store_window_geometry(dir: &Path, g: WindowGeometry) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        dir.join(WINDOW_GEOMETRY_FILE),
+        format!("{} {} {:.0} {:.0}\n", g.x, g.y, g.width, g.height),
+    )?;
+    Ok(())
+}
+
+/// A screen, as winit reports it: physical pixels and the scale factor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScreenRect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+impl ScreenRect {
+    fn of(m: &MonitorHandle) -> Self {
+        let (p, s) = (m.position(), m.size());
+        Self {
+            x: p.x,
+            y: p.y,
+            width: s.width,
+            height: s.height,
+            scale: m.scale_factor(),
+        }
+    }
+
+    fn contains(&self, x: i32, y: i32) -> bool {
+        let (x, y) = (i64::from(x), i64::from(y));
+        let (left, top) = (i64::from(self.x), i64::from(self.y));
+        (left..left + i64::from(self.width)).contains(&x)
+            && (top..top + i64::from(self.height)).contains(&y)
+    }
+
+    /// The screen in points.
+    fn logical(&self) -> (f64, f64) {
+        (
+            f64::from(self.width) / self.scale,
+            f64::from(self.height) / self.scale,
+        )
+    }
+}
+
+/// The native window's opening size (points) and outer position (physical
+/// pixels; `None` leaves it to macOS): `requested` (the test hook) or the
+/// `stored` size, else [`DEFAULT_WINDOW_HEIGHT`] of the screen at
+/// [`NATIVE_MAX_ASPECT`]; never smaller than [`MIN_WINDOW`] and always on
+/// the visible part of a screen — the stored one's if it still exists
+/// (a monitor may have been unplugged since), else the main one.
+fn place_window(
+    stored: Option<WindowGeometry>,
+    requested: Option<(f64, f64)>,
+    screens: &[ScreenRect],
+    main: Option<ScreenRect>,
+) -> ((f64, f64), Option<(i32, i32)>) {
+    let on_screen = stored.and_then(|g| screens.iter().copied().find(|s| s.contains(g.x, g.y)));
+    let Some(screen) = on_screen.or(main).or_else(|| screens.first().copied()) else {
+        let size = requested.unwrap_or((600.0, 800.0));
+        return ((size.0.max(MIN_WINDOW.0), size.1.max(MIN_WINDOW.1)), None);
+    };
+    let (screen_w, screen_h) = screen.logical();
+    // The visible area below the menu bar, less the title bar.
+    let (max_w, max_h) = (screen_w, (screen_h - MENU_BAR_PT - TITLE_BAR_PT).max(1.0));
+    let (w, h) = requested
+        .or(stored.map(|g| (g.width, g.height)))
+        .unwrap_or_else(|| {
+            let h = screen_h * DEFAULT_WINDOW_HEIGHT;
+            (h * NATIVE_MAX_ASPECT, h)
+        });
+    let w = w.min(max_w).max(MIN_WINDOW.0.min(max_w));
+    let h = h.min(max_h).max(MIN_WINDOW.1.min(max_h));
+
+    // Physical extent of the whole window, and the visible area for it.
+    let (outer_w, outer_h) = to_physical((w, h + TITLE_BAR_PT), screen.scale);
+    let top = screen.y + (MENU_BAR_PT * screen.scale).round() as i32;
+    let left = screen.x;
+    let right = screen.x + screen.width as i32 - outer_w as i32;
+    let bottom = screen.y + screen.height as i32 - outer_h as i32;
+    let (x, y) = match (stored, on_screen) {
+        (Some(g), Some(_)) => (g.x, g.y),
+        _ => (
+            screen.x + (screen.width as i32 - outer_w as i32) / 2,
+            top + (bottom - top) / 2,
+        ),
+    };
+    let x = x.min(right).max(left);
+    let y = y.min(bottom).max(top);
+    ((w, h), Some((x, y)))
+}
+
+/// Coalesces a live resize: the window reports every step of a drag, the
+/// app lays out once the size settles ([`RESIZE_SETTLE`]), or every
+/// [`RESIZE_MAX_WAIT`] while the drag goes on.
+#[derive(Debug, Default)]
+struct ResizeDebounce {
+    /// The newest size, when the burst began, and when it last changed.
+    pending: Option<((u32, u32), Instant, Instant)>,
+}
+
+impl ResizeDebounce {
+    fn note(&mut self, size: (u32, u32), now: Instant) {
+        let first = self.pending.map_or(now, |(_, first, _)| first);
+        self.pending = Some((size, first, now));
+    }
+
+    fn due_at(&self) -> Option<Instant> {
+        self.pending
+            .map(|(_, first, last)| (last + RESIZE_SETTLE).min(first + RESIZE_MAX_WAIT))
+    }
+
+    /// The size to lay out now, if one is due.
+    fn take_due(&mut self, now: Instant) -> Option<(u32, u32)> {
+        if self.due_at().is_some_and(|due| due <= now) {
+            self.pending.take().map(|(size, _, _)| size)
+        } else {
+            None
+        }
+    }
+}
+
+/// What the app thread tells the window.
+#[derive(Debug)]
+enum UserEvent {
+    /// A new frame is waiting in [`Shared`].
+    Frame,
+    /// The app loop ended (closed from the UI, or after the window closed).
+    AppExited,
+    /// The `--script` finished: close the window.
+    ScriptDone,
+}
+
+/// The newest frame not yet presented. Frames replace each other (only the
+/// latest matters), but a Full refresh is never downgraded by a Partial that
+/// lands before the window caught up, so `--eink` still flashes.
+#[derive(Default)]
+struct Shared {
+    pending: Option<Frame>,
+}
+
 struct WindowApp {
-    profile: DeviceProfile,
+    /// The emulated Kobo panel, or `None` for a native window.
+    panel: Option<DeviceProfile>,
     scale: Option<f64>,
     eink: bool,
     shared: Arc<Mutex<Shared>>,
     /// Input to the app; `None` once the window asked to close.
     sender: Option<PointerSender>,
+    /// Hands a native window's first framebuffer size to the app thread.
+    size_tx: Option<mpsc::Sender<(u32, u32)>>,
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     /// The frame on screen.
@@ -756,6 +1043,15 @@ struct WindowApp {
     exit_requested: bool,
     /// `GIDEON_DESKTOP_CAPTURE=out.png`: save every presented window buffer.
     capture: Option<PathBuf>,
+    /// Native: window size changes not yet handed to the app.
+    resize: ResizeDebounce,
+    /// Native: the framebuffer size the app was last given.
+    sent_size: Option<(u32, u32)>,
+    /// Native, unscripted: where the window's frame is remembered.
+    geometry_dir: Option<PathBuf>,
+    /// `GIDEON_DESKTOP_WINDOW` sizes still to apply (points).
+    test_sizes: std::collections::VecDeque<(f64, f64)>,
+    next_test_size: Option<Instant>,
     _proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -773,6 +1069,39 @@ fn flash_phase(started: Option<Instant>, now: Instant) -> Paint {
         Some(t) if t < FLASH_PHASE => Paint::Black,
         Some(t) if t < FLASH_PHASE * 2 => Paint::White,
         _ => Paint::Frame,
+    }
+}
+
+/// Native: copy `frame` 1:1 into a `window`-sized buffer, centred (see
+/// [`frame_offset`]) on [`MARGIN_PX`]. A frame larger than the window —
+/// the last one, while a shrink is still being laid out — is cropped
+/// from its top-left corner, matching [`window_to_frame`].
+fn paint_native(buffer: &mut [u32], (bw, bh): (u32, u32), frame: &Frame) {
+    let (fw, fh) = (frame.width, frame.height);
+    if (fw, fh) != (bw, bh) {
+        buffer.fill(MARGIN_PX);
+    }
+    let (ox, oy) = frame_offset((bw, bh), (fw, fh));
+    let (copy_w, copy_h) = (fw.min(bw) as usize, fh.min(bh) as usize);
+    for row in 0..copy_h {
+        let src = &frame.pixels[row * fw as usize..][..copy_w];
+        let dst_start = (oy as usize + row) * bw as usize + ox as usize;
+        buffer[dst_start..dst_start + copy_w].copy_from_slice(src);
+    }
+}
+
+/// Kobo emulation: nearest-neighbour scale of the panel into the window
+/// (pixel-exact at --scale 0.5 on a 2x Retina screen).
+fn paint_scaled(buffer: &mut [u32], (bw, bh): (u32, u32), frame: &Frame) {
+    let (bw, bh) = (bw as usize, bh as usize);
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let xs: Vec<usize> = (0..bw).map(|x| x * fw / bw).collect();
+    for y in 0..bh {
+        let src = &frame.pixels[(y * fh / bh) * fw..][..fw];
+        let dst = &mut buffer[y * bw..][..bw];
+        for (d, &sx) in dst.iter_mut().zip(&xs) {
+            *d = src[sx];
+        }
     }
 }
 
@@ -841,6 +1170,7 @@ impl WindowApp {
     }
 
     fn exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.save_geometry();
         self.exit_requested = true;
         event_loop.exit();
     }
@@ -851,25 +1181,43 @@ impl WindowApp {
         }
     }
 
-    /// The cursor in panel coordinates.
-    fn panel_point(&self) -> (u32, u32) {
+    fn window_size(&self) -> (u32, u32) {
         let size = self
             .window
             .as_ref()
             .map(|w| w.inner_size())
             .unwrap_or_default();
-        window_to_screen(
-            self.cursor,
-            (size.width, size.height),
-            (self.profile.width, self.profile.height),
-        )
+        (size.width, size.height)
+    }
+
+    /// The cursor in app (frame) coordinates. Native: 1:1 with the frame
+    /// on screen; `None` on a margin, or before the first frame, unless
+    /// `clamp` (a drag already on the frame keeps reporting its edge).
+    /// Kobo emulation: scaled to the panel, always on it.
+    fn frame_point(&self, clamp: bool) -> Option<(u32, u32)> {
+        let window = self.window_size();
+        if let Some(panel) = self.panel {
+            return Some(window_to_screen(
+                self.cursor,
+                window,
+                (panel.width, panel.height),
+            ));
+        }
+        let frame = self.shown.as_ref().map(|f| (f.width, f.height))?;
+        if clamp {
+            Some(window_to_frame_clamped(self.cursor, window, frame))
+        } else {
+            window_to_frame(self.cursor, window, frame)
+        }
     }
 
     /// Ask the app to close: closing its input ends `UiApp::run` with
     /// `Exit::Close`. The loop exits when the app reports back (or after
     /// a grace period, if it is stuck in something slow).
     fn close(&mut self, event_loop: &ActiveEventLoop) {
+        self.save_geometry();
         self.sender = None;
+        self.size_tx = None;
         if let Some(w) = &self.window {
             w.set_visible(false);
         }
@@ -879,16 +1227,72 @@ impl WindowApp {
         }
     }
 
-    fn default_scale(&self, event_loop: &ActiveEventLoop) -> f64 {
+    /// Remember a native window's frame for the next launch (once, while
+    /// it is still on screen).
+    fn save_geometry(&mut self) {
+        let (Some(dir), Some(window)) = (self.geometry_dir.take(), self.window.as_ref()) else {
+            return;
+        };
+        let Ok(position) = window.outer_position() else {
+            return;
+        };
+        let size: LogicalSize<f64> = window.inner_size().to_logical(window.scale_factor());
+        let geometry = WindowGeometry {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        };
+        if let Err(e) = store_window_geometry(&dir, geometry) {
+            eprintln!("gideon: couldn't save the window size: {e:#}");
+        }
+    }
+
+    fn default_scale(&self, event_loop: &ActiveEventLoop, panel: DeviceProfile) -> f64 {
         let fit = event_loop
             .primary_monitor()
             .map(|m| {
                 let logical_h = m.size().height as f64 / m.scale_factor();
                 // Leave room for the menu bar and the title bar.
-                (logical_h - 120.0) / f64::from(self.profile.height)
+                (logical_h - 120.0) / f64::from(panel.height)
             })
             .unwrap_or(0.5);
         fit.clamp(0.2, 0.5)
+    }
+
+    /// Native: the window changed size (a drag, the green button, a move
+    /// to a screen with another scale factor). Repaint the frame we have
+    /// now, centred, and lay the app out for the new size once it settles.
+    fn window_resized(&mut self, event_loop: &ActiveEventLoop) {
+        if self.panel.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        self.resize.note(native_frame(self.window_size()), now);
+        self.flush_resize(now);
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+        self.schedule(event_loop);
+    }
+
+    /// Hand a settled window size to the app (unless it already has it).
+    fn flush_resize(&mut self, now: Instant) {
+        let Some((width, height)) = self.resize.take_due(now) else {
+            return;
+        };
+        if self.sent_size == Some((width, height)) {
+            return;
+        }
+        if let Some(tx) = &self.size_tx {
+            // Not started yet: this is its first size.
+            if tx.send((width, height)).is_ok() {
+                self.size_tx = None;
+            }
+        } else {
+            self.send(PointerEvent::Resize { width, height });
+        }
+        self.sent_size = Some((width, height));
     }
 
     fn redraw(&mut self) {
@@ -905,23 +1309,16 @@ impl WindowApp {
         let Ok(mut buffer) = surface.buffer_mut() else {
             return;
         };
-        let (bw, bh) = (size.width as usize, size.height as usize);
+        let window_px = (size.width, size.height);
         match (flash_phase(self.flash_started, Instant::now()), &self.shown) {
             (Paint::Black, _) => buffer.fill(0x0000_0000),
-            (Paint::White, _) | (Paint::Frame, None) => buffer.fill(0x00FF_FFFF),
-            (Paint::Frame, Some(frame)) => {
-                // Nearest-neighbour scale of the panel into the window
-                // (pixel-exact at --scale 0.5 on a 2x Retina screen).
-                let (fw, fh) = (frame.width as usize, frame.height as usize);
-                let xs: Vec<usize> = (0..bw).map(|x| x * fw / bw).collect();
-                for y in 0..bh {
-                    let src = &frame.pixels[(y * fh / bh) * fw..][..fw];
-                    let dst = &mut buffer[y * bw..][..bw];
-                    for (d, &sx) in dst.iter_mut().zip(&xs) {
-                        *d = src[sx];
-                    }
-                }
+            (Paint::White, _) => buffer.fill(0x00FF_FFFF),
+            (Paint::Frame, None) if self.panel.is_none() => buffer.fill(MARGIN_PX),
+            (Paint::Frame, None) => buffer.fill(0x00FF_FFFF),
+            (Paint::Frame, Some(frame)) if self.panel.is_none() => {
+                paint_native(&mut buffer, window_px, frame)
             }
+            (Paint::Frame, Some(frame)) => paint_scaled(&mut buffer, window_px, frame),
         }
         if let Some(path) = &self.capture {
             // Debug aid: what the window shows, without needing macOS
@@ -937,23 +1334,67 @@ impl WindowApp {
         let _ = buffer.present();
     }
 
-    /// Keep the event loop awake for the next flash phase change.
+    /// Keep the event loop awake for whatever comes due next: a flash
+    /// phase change, a settling resize, the next test size.
     fn schedule(&self, event_loop: &ActiveEventLoop) {
         if self.closing_since.is_some() {
             return;
         }
-        match self.flash_started {
-            Some(started) if flash_phase(Some(started), Instant::now()) != Paint::Frame => {
-                let elapsed = started.elapsed();
-                let next = if elapsed < FLASH_PHASE {
-                    started + FLASH_PHASE
-                } else {
-                    started + FLASH_PHASE * 2
-                };
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        let flash = self.flash_started.and_then(|started| {
+            match flash_phase(Some(started), Instant::now()) {
+                Paint::Black => Some(started + FLASH_PHASE),
+                Paint::White => Some(started + FLASH_PHASE * 2),
+                Paint::Frame => None,
             }
-            _ => event_loop.set_control_flow(ControlFlow::Wait),
+        });
+        let next = [flash, self.resize.due_at(), self.next_test_size]
+            .into_iter()
+            .flatten()
+            .min();
+        event_loop.set_control_flow(match next {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
+    }
+
+    /// `GIDEON_DESKTOP_WINDOW`: apply the next size once it is due.
+    fn apply_test_size(&mut self, now: Instant) {
+        if self.next_test_size.is_none_or(|at| at > now) {
+            return;
         }
+        self.next_test_size = None;
+        if let (Some((w, h)), Some(window)) = (self.test_sizes.pop_front(), &self.window) {
+            eprintln!("gideon: GIDEON_DESKTOP_WINDOW: resizing to {w}x{h} points");
+            let _ = window.request_inner_size(LogicalSize::new(w, h));
+            if !self.test_sizes.is_empty() {
+                self.next_test_size = Some(now + TEST_SIZE_INTERVAL);
+            }
+        }
+    }
+
+    /// The window for a native run: resizable, at the remembered (or a
+    /// portrait default) size on a visible screen.
+    fn native_attributes(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> winit::window::WindowAttributes {
+        let stored = self.geometry_dir.as_deref().and_then(read_window_geometry);
+        let requested = self.test_sizes.pop_front();
+        let screens: Vec<ScreenRect> = event_loop
+            .available_monitors()
+            .map(|m| ScreenRect::of(&m))
+            .collect();
+        let main = event_loop.primary_monitor().map(|m| ScreenRect::of(&m));
+        let ((w, h), position) = place_window(stored, requested, &screens, main);
+        let mut attrs = Window::default_attributes()
+            .with_title("gideon")
+            .with_inner_size(LogicalSize::new(w, h))
+            .with_min_inner_size(LogicalSize::new(MIN_WINDOW.0, MIN_WINDOW.1))
+            .with_resizable(true);
+        if let Some((x, y)) = position {
+            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+        }
+        attrs
     }
 }
 
@@ -962,19 +1403,25 @@ impl ApplicationHandler<UserEvent> for WindowApp {
         if self.window.is_some() {
             return;
         }
-        let scale = self.scale.unwrap_or_else(|| self.default_scale(event_loop));
-        let size = LogicalSize::new(
-            f64::from(self.profile.width) * scale,
-            f64::from(self.profile.height) * scale,
-        );
-        let attrs = Window::default_attributes()
-            .with_title(format!(
-                "gideon — {} ({}x{})",
-                self.profile.name, self.profile.width, self.profile.height
-            ))
-            .with_inner_size(size)
-            .with_resizable(false)
-            .with_active(false);
+        let attrs = match self.panel {
+            Some(panel) => {
+                let scale = self
+                    .scale
+                    .unwrap_or_else(|| self.default_scale(event_loop, panel));
+                Window::default_attributes()
+                    .with_title(format!(
+                        "gideon — {} ({}x{})",
+                        panel.name, panel.width, panel.height
+                    ))
+                    .with_inner_size(LogicalSize::new(
+                        f64::from(panel.width) * scale,
+                        f64::from(panel.height) * scale,
+                    ))
+                    .with_resizable(false)
+            }
+            None => self.native_attributes(event_loop),
+        }
+        .with_active(false);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -994,6 +1441,13 @@ impl ApplicationHandler<UserEvent> for WindowApp {
             }
         }
         self.window = Some(window.clone());
+        if self.panel.is_none() {
+            // The app's first size: the window's, at once.
+            let PhysicalSize { width, height } = window.inner_size();
+            let now = Instant::now();
+            self.resize.note(native_frame((width, height)), now);
+            self.flush_resize(now + RESIZE_MAX_WAIT);
+        }
         window.request_redraw();
     }
 
@@ -1004,6 +1458,9 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                 if let Some(frame) = frame {
                     if self.eink && frame.mode == RefreshMode::Full {
                         self.flash_started = Some(Instant::now());
+                    }
+                    if self.shown.is_none() && !self.test_sizes.is_empty() {
+                        self.next_test_size = Some(Instant::now() + TEST_SIZE_INTERVAL);
                     }
                     self.shown = Some(frame);
                     if let Some(w) = &self.window {
@@ -1026,6 +1483,9 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                 }
                 return;
             }
+            let now = Instant::now();
+            self.flush_resize(now);
+            self.apply_test_size(now);
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -1043,7 +1503,9 @@ impl ApplicationHandler<UserEvent> for WindowApp {
         if self.exit_requested {
             return;
         }
+        self.save_geometry();
         self.sender = None;
+        self.size_tx = None;
         if let Some(worker) = &self.worker {
             self.grace_expired = !wait_for_app(worker, CLOSE_GRACE);
         }
@@ -1061,13 +1523,19 @@ impl ApplicationHandler<UserEvent> for WindowApp {
         match event {
             WindowEvent::CloseRequested => self.close(event_loop),
             WindowEvent::RedrawRequested => self.redraw(),
+            // A move to a screen with another scale factor changes the
+            // physical size too (a Resized follows): re-render sharp.
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.window_resized(event_loop)
+            }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
                 if self.contact.is_some() {
-                    let (x, y) = self.panel_point();
-                    self.contact = Some((x, y));
-                    self.send(PointerEvent::Move { x, y });
+                    if let Some((x, y)) = self.frame_point(true) {
+                        self.contact = Some((x, y));
+                        self.send(PointerEvent::Move { x, y });
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -1075,9 +1543,13 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                let at = self.panel_point();
-                for event in left_button(&mut self.contact, state, at) {
-                    self.send(event);
+                // A press on a margin is no touch; a release ends the
+                // contact wherever it is.
+                let at = self.frame_point(state == ElementState::Released);
+                if let Some(at) = at {
+                    for event in left_button(&mut self.contact, state, at) {
+                        self.send(event);
+                    }
                 }
             }
             WindowEvent::KeyboardInput {
@@ -1411,20 +1883,281 @@ mod tests {
     }
 
     #[test]
-    fn device_profiles_parse() {
-        let args = |d: &str| DesktopArgs {
-            device: d.into(),
-            scale: None,
-            eink: false,
-            script: None,
-            script_out: None,
-            headless: false,
+    fn native_is_the_default_and_scripted_runs_get_a_fixed_panel() {
+        let args = DesktopArgs::default();
+        assert_eq!(args.panel(false).unwrap(), None, "a native window");
+        // --script, --headless, --screenshot: the Libra Colour panel the
+        // e2e scripts' coordinates are written for.
+        assert_eq!(args.panel(true).unwrap(), Some(DeviceProfile::LIBRA_COLOUR));
+        // --scale is Kobo emulation.
+        let scaled = DesktopArgs {
+            scale: Some(0.4),
+            ..DesktopArgs::default()
         };
         assert_eq!(
-            args("libra-colour").profile().unwrap(),
-            DeviceProfile::LIBRA_COLOUR
+            scaled.panel(false).unwrap(),
+            Some(DeviceProfile::LIBRA_COLOUR)
         );
-        assert_eq!(args("clara").profile().unwrap(), DeviceProfile::CLARA);
-        assert!(args("kindle").profile().is_err());
+        // --size wins, scripted or not.
+        let sized = DesktopArgs {
+            size: Some("2560x1600".into()),
+            ..DesktopArgs::default()
+        };
+        for scripted in [false, true] {
+            let p = sized.panel(scripted).unwrap().unwrap();
+            assert_eq!((p.width, p.height), (2560, 1600));
+        }
+    }
+
+    #[test]
+    fn sizes_parse() {
+        assert_eq!(parse_size("1600x2200").unwrap(), (1600, 2200));
+        assert_eq!(parse_size(" 1200 X 1600 ").unwrap(), (1200, 1600));
+        for bad in [
+            "1600",
+            "x",
+            "0x800",
+            "100x800",
+            "1600x99999",
+            "axb",
+            "-5x800",
+        ] {
+            assert!(parse_size(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse_window_sizes("600x800,1400x900").unwrap(),
+            vec![(600.0, 800.0), (1400.0, 900.0)]
+        );
+        assert!(parse_window_sizes("600x800,huge").is_err());
+    }
+
+    #[test]
+    fn the_native_frame_is_the_window_up_to_a_portrait_aspect() {
+        // Portrait and square-ish-but-narrow windows: all of it, 1:1.
+        assert_eq!(native_frame((1200, 1600)), (1200, 1600));
+        assert_eq!(native_frame((1000, 1600)), (1000, 1600));
+        assert_eq!(native_frame((840, 1120)), (840, 1120));
+        // Wider than 3:4: the portrait layout at full height, centred.
+        assert_eq!(native_frame((2560, 1600)), (1200, 1600));
+        assert_eq!(native_frame((1600, 1600)), (1200, 1600));
+        assert_eq!(native_frame((0, 0)), (1, 1));
+    }
+
+    #[test]
+    fn points_become_physical_pixels_at_the_scale_factor() {
+        assert_eq!(to_physical((600.0, 800.0), 2.0), (1200, 1600));
+        assert_eq!(to_physical((600.0, 800.0), 1.0), (600, 800));
+        assert_eq!(to_physical((601.5, 800.25), 1.5), (902, 1200));
+        // The same window moved to a 1x screen: half the pixels, laid out
+        // again rather than scaled.
+        assert_eq!(native_frame(to_physical((900.0, 1200.0), 1.0)), (900, 1200));
+        assert_eq!(
+            native_frame(to_physical((900.0, 1200.0), 2.0)),
+            (1800, 2400)
+        );
+    }
+
+    #[test]
+    fn a_frame_narrower_than_the_window_is_painted_centred_on_margins() {
+        let frame = Frame {
+            width: 2,
+            height: 2,
+            pixels: vec![1, 2, 3, 4],
+            mode: RefreshMode::Full,
+        };
+        let mut buffer = vec![0; 4 * 2];
+        paint_native(&mut buffer, (4, 2), &frame);
+        let m = MARGIN_PX;
+        assert_eq!(buffer, vec![m, 1, 2, m, m, 3, 4, m]);
+        // A frame bigger than the window: its top-left corner.
+        let mut small = vec![0; 1];
+        paint_native(&mut small, (1, 1), &frame);
+        assert_eq!(small, vec![1]);
+        // The exact size: a straight copy.
+        let mut exact = vec![0; 4];
+        paint_native(&mut exact, (2, 2), &frame);
+        assert_eq!(exact, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_live_resize_is_laid_out_once_it_settles_or_every_max_wait() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut d = ResizeDebounce::default();
+        assert_eq!(d.due_at(), None);
+        d.note((800, 1000), t0);
+        d.note((820, 1000), ms(20));
+        assert_eq!(d.take_due(ms(60)), None, "still moving");
+        assert_eq!(d.take_due(ms(100)), Some((820, 1000)), "settled");
+        assert_eq!(d.take_due(ms(500)), None, "nothing left");
+
+        // A drag that never pauses is still laid out every max wait.
+        let mut d = ResizeDebounce::default();
+        for step in 0..30u64 {
+            d.note((800 + step as u32, 1000), ms(step * 10));
+        }
+        assert_eq!(d.due_at(), Some(t0 + RESIZE_MAX_WAIT));
+        assert_eq!(d.take_due(ms(250)), Some((829, 1000)));
+    }
+
+    fn screen(x: i32, y: i32, w: u32, h: u32, scale: f64) -> ScreenRect {
+        ScreenRect {
+            x,
+            y,
+            width: w,
+            height: h,
+            scale,
+        }
+    }
+
+    #[test]
+    fn a_first_window_is_a_portrait_reading_size_centred_on_the_main_screen() {
+        // A 1512x982-point Retina MacBook screen.
+        let main = screen(0, 0, 3024, 1964, 2.0);
+        let ((w, h), pos) = place_window(None, None, &[main], Some(main));
+        assert!((h - 982.0 * DEFAULT_WINDOW_HEIGHT).abs() < 0.01, "{h}");
+        assert!((w - h * 0.75).abs() < 0.01, "{w}");
+        let (x, y) = pos.unwrap();
+        let outer_w = (w * 2.0).round() as i32;
+        assert!((x - (3024 - outer_w) / 2).abs() <= 1, "centred: {x}");
+        assert!(y >= (MENU_BAR_PT * 2.0) as i32, "below the menu bar: {y}");
+    }
+
+    #[test]
+    fn a_stored_window_is_restored_and_kept_on_a_visible_screen() {
+        let main = screen(0, 0, 3024, 1964, 2.0);
+        let external = screen(3024, -200, 2560, 1440, 1.0);
+        let screens = [main, external];
+        // On the external screen: restored as it was.
+        let stored = WindowGeometry {
+            x: 3200,
+            y: 0,
+            width: 700.0,
+            height: 900.0,
+        };
+        assert_eq!(
+            place_window(Some(stored), None, &screens, Some(main)),
+            ((700.0, 900.0), Some((3200, 0)))
+        );
+        // Hanging off the bottom right of it: pulled back on, and too tall
+        // for it: clamped to its visible height.
+        let off = WindowGeometry {
+            x: 5500,
+            y: 1200,
+            width: 900.0,
+            height: 2000.0,
+        };
+        let ((w, h), pos) = place_window(Some(off), None, &screens, Some(main));
+        assert_eq!(w, 900.0);
+        assert_eq!(h, 1440.0 - MENU_BAR_PT - TITLE_BAR_PT);
+        let (x, y) = pos.unwrap();
+        assert_eq!(x, 3024 + 2560 - 900);
+        assert_eq!(y, -200 + MENU_BAR_PT as i32);
+        // That monitor is gone: the main screen instead, centred.
+        let ((w, _), pos) = place_window(Some(stored), None, &[main], Some(main));
+        assert_eq!(w, 700.0);
+        assert!(main.contains(pos.unwrap().0, pos.unwrap().1));
+        // Never below the minimum.
+        let tiny = WindowGeometry {
+            width: 10.0,
+            height: 10.0,
+            ..stored
+        };
+        assert_eq!(
+            place_window(Some(tiny), None, &screens, Some(main)).0,
+            MIN_WINDOW
+        );
+        // The test hook's size beats the stored one.
+        assert_eq!(
+            place_window(Some(stored), Some((600.0, 800.0)), &screens, Some(main)).0,
+            (600.0, 800.0)
+        );
+    }
+
+    #[test]
+    fn window_geometry_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_window_geometry(dir.path()), None);
+        let g = WindowGeometry {
+            x: -1200,
+            y: 64,
+            width: 720.0,
+            height: 960.0,
+        };
+        store_window_geometry(dir.path(), g).unwrap();
+        assert_eq!(read_window_geometry(dir.path()), Some(g));
+        std::fs::write(dir.path().join(WINDOW_GEOMETRY_FILE), "garbage").unwrap();
+        assert_eq!(read_window_geometry(dir.path()), None);
+    }
+
+    #[test]
+    fn a_resize_lays_the_running_app_out_again_at_the_new_size() {
+        // The app starts at 600x800; the window then settles at 900x1200.
+        // The next frame must be the new size and match what an app built
+        // at that size draws: the layout was recomputed, not stretched.
+        use gideon_device::{FakeInput, UiEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("Manga");
+        std::fs::create_dir_all(&library).unwrap();
+        let first_frame = |(w, h): (u32, u32), events: Vec<UiEvent>| -> Vec<Frame> {
+            let (tx, rx) = mpsc::channel::<Frame>();
+            let sink: FrameSink = Box::new(move |f| {
+                let _ = tx.send(f);
+            });
+            let mut app = ui::UiApp::new(
+                DesktopDisplay::new(w, h, sink),
+                FakeInput::new(events),
+                ui::AidokuGateway::new(dir.path().join("data")),
+                library.clone(),
+            )
+            .with_books_dir(dir.path().join("Books"))
+            .with_settings_dir(dir.path().join("data"))
+            .with_clock(|| 1_700_000_000);
+            app.run().unwrap();
+            drop(app);
+            rx.try_iter().collect()
+        };
+        let resized = first_frame(
+            (600, 800),
+            vec![UiEvent::Resize {
+                width: 900,
+                height: 1200,
+            }],
+        );
+        assert_eq!(resized.len(), 2, "the first paint, then one for the resize");
+        assert_eq!((resized[0].width, resized[0].height), (600, 800));
+        let after = &resized[1];
+        assert_eq!((after.width, after.height), (900, 1200));
+        assert_eq!(after.mode, RefreshMode::Full, "every pixel moved");
+
+        // The nav bar spans the new width: its active (Today) underline
+        // sits in the second quarter of the 900 px row, at the bottom.
+        let px = |x: u32, y: u32| after.pixels[(y * after.width + x) as usize];
+        let rust = |p: u32| p != 0x00FF_FFFF && (p >> 16) & 0xFF > 0x90;
+        assert!(rust(px(900 * 3 / 8, 1199)), "{:06x}", px(337, 1199));
+        assert!(!rust(px(900 * 5 / 8, 1199)), "not under Discover");
+
+        let fresh = first_frame((900, 1200), vec![]);
+        assert_eq!(
+            after.pixels, fresh[0].pixels,
+            "identical to an app laid out at 900x1200 from the start"
+        );
+    }
+
+    #[test]
+    fn device_profiles_parse() {
+        let args = |d: &str| DesktopArgs {
+            device: Some(d.into()),
+            ..DesktopArgs::default()
+        };
+        assert_eq!(
+            args("libra-colour").panel(false).unwrap(),
+            Some(DeviceProfile::LIBRA_COLOUR)
+        );
+        assert_eq!(
+            args("clara").panel(false).unwrap(),
+            Some(DeviceProfile::CLARA)
+        );
+        assert!(args("kindle").panel(false).is_err());
     }
 }
