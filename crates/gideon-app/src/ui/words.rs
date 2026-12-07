@@ -173,7 +173,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // Title bar: the tabs, and the count on the right.
         let tabs = word_tabs(l);
         let ty = l.title_h.saturating_sub(l.text_px as u32 + 4) / 2;
-        let bar_h = (l.pad / 2).max(3);
+        // The desktop's tab mark is a thin rule clear of the label.
+        let bar_h = if l.desk { 2 } else { (l.pad / 2).max(3) };
         for (i, (label, on)) in [("All books", !this_book), ("This book", this_book)]
             .iter()
             .enumerate()

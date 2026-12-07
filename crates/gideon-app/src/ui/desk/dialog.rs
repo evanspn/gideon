@@ -1,6 +1,6 @@
 //! The typed screens as Mac sheets: naming a new profile, naming the
-//! default profile, signing in (email, then password) and a highlight's
-//! note.
+//! default profile, signing in (email, then password), a highlight's note
+//! and a manga search.
 //!
 //! On a Kobo each is a full screen with an on-screen keyboard. In the
 //! desktop window the screen is still pushed (so its Kobo handler runs the
@@ -33,6 +33,7 @@ pub(in crate::ui) fn is_dialog(screen: &Screen) -> bool {
             | Screen::AccountEmail { .. }
             | Screen::AccountPassword { .. }
             | Screen::HighlightNote { .. }
+            | Screen::Search { .. }
     )
 }
 
@@ -69,6 +70,19 @@ fn dialog_words(screen: &Screen) -> (String, String, &'static str) {
         Screen::AccountPassword { email, .. } => (
             "Sign in to sync".into(),
             format!("The password for {email}."),
+            action,
+        ),
+        Screen::Search {
+            source: Some(source),
+            ..
+        } => (
+            format!("Search {}", source.name),
+            "Titles in this source.".into(),
+            action,
+        ),
+        Screen::Search { source: None, .. } => (
+            "Search all sources".into(),
+            "Titles in every installed source.".into(),
             action,
         ),
         Screen::HighlightNote { .. } => ("Note".into(), "A note on this highlight.".into(), action),

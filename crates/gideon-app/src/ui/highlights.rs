@@ -27,6 +27,9 @@ use super::*;
 /// The light grey a highlight band is drawn in on the grey page. The colour
 /// pass recolours exactly these pixels, so text over the band keeps its ink.
 pub(super) const BAND_GREY: u8 = 0xD9;
+/// The desktop's selection wash (a highlight band's grey is not it, so
+/// the colour pass leaves the selection grey).
+pub(super) const SELECTION_WASH: u8 = 0xCC;
 
 /// Force a Full refresh this often while a selection is being dragged.
 pub(super) const SELECTION_FULL_EVERY: u32 = 8;
@@ -271,8 +274,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     /// Invert the selection over the drawn text: white words on black, the
-    /// way an e-reader shows what is selected.
-    pub(super) fn paint_selection(canvas: &mut GrayPage, marks: &[(Rect, Mark)]) {
+    /// way an e-reader shows what is selected. On the desktop it is a
+    /// selection wash under black words instead, as a Mac shows it.
+    pub(super) fn paint_selection(canvas: &mut GrayPage, marks: &[(Rect, Mark)], desk: bool) {
         for (r, m) in marks {
             if *m != Mark::Selected {
                 continue;
@@ -280,7 +284,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             for y in r.1..(r.1 + r.3).min(canvas.height) {
                 for x in r.0..(r.0 + r.2).min(canvas.width) {
                     let i = (y * canvas.width + x) as usize;
-                    canvas.pixels[i] = 255 - canvas.pixels[i];
+                    let p = canvas.pixels[i];
+                    canvas.pixels[i] = if desk {
+                        (u32::from(p) * u32::from(SELECTION_WASH) / 255) as u8
+                    } else {
+                        255 - p
+                    };
                 }
             }
         }
