@@ -46,7 +46,7 @@ semver = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 wasmi = "0.51.5"
-zip = { version = "6", default-features = false, features = ["deflate", "bzip2"] }
+zip = { version = "9", default-features = false, features = ["deflate", "bzip2"] }
 zune-core = "0.5"
 zune-jpeg = "0.5"
 zune-png = "0.5"
