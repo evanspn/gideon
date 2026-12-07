@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate a small CBZ fixture library for CI smoke tests.
 
-Usage: make_fixture.py <output-dir> [--rich]
+Usage: make_fixture.py <output-dir> [--rich [--long]]
 
 Creates <output-dir>/Sample Manga/vol1.cbz with three solid-gray PNG pages
 (named so natural sorting matters) and a ComicInfo.xml, plus a minimal EPUB
@@ -11,6 +11,12 @@ beside the library at <output-dir>/../Books/Kurt Vonnegut/book-0001.epub.
 series with coloured cover pages, several chapters each, reading progress,
 stored metadata (with `fetched_at` set, so nothing is fetched), and more
 books with covers. The default output is unchanged.
+
+--long (with --rich) adds "Long Road", a series of 60 unread chapters, so a
+chapter list is longer than any window and has to scroll.
+
+--sends (with --rich) queues two sends from the web (the bell's list):
+<output-dir>/.gideon/sends.json, as a sync would have cached it.
 """
 
 import json
@@ -211,12 +217,17 @@ def epub(path: str, title: str, author: str, cover: bytes = b"", paragraphs: lis
             z.writestr("OEBPS/Images/cover.png", cover)
 
 
-def rich(out_dir: str) -> None:
+LONG_SERIES = ("Long Road", 60, 0, "Publishing", 7.9, ["Adventure"],
+               ((70, 50, 30), (230, 210, 180), (40, 120, 160)))
+
+
+def rich(out_dir: str, long: bool = False) -> None:
     now = int(time.time())
+    series = RICH_SERIES + ([LONG_SERIES] if long else [])
     progress = {}
     last_opened = {}
     index = {}
-    for n, (name, chapters, read, status, score, genres, (top, bottom, band)) in enumerate(RICH_SERIES):
+    for n, (name, chapters, read, status, score, genres, (top, bottom, band)) in enumerate(series):
         series_dir = os.path.join(out_dir, name)
         os.makedirs(series_dir, exist_ok=True)
         cover = png_rgb(200, 300, top, bottom, band)
@@ -260,7 +271,7 @@ def rich(out_dir: str) -> None:
         json.dump({"progress": progress, "last_opened": last_opened}, f)
     with open(os.path.join(gideon, "series.json"), "w") as f:
         json.dump({"series": index}, f)
-    print(f"rich fixture: {len(RICH_SERIES)} series in {out_dir}")
+    print(f"rich fixture: {len(series)} series in {out_dir}")
 
     books_root = os.path.join(os.path.dirname(out_dir.rstrip("/")), "Books")
     places = {}
@@ -350,7 +361,15 @@ def main() -> None:
     print(f"fixture written to {epub_path}")
 
     if "--rich" in sys.argv[2:]:
-        rich(out_dir)
+        rich(out_dir, long="--long" in sys.argv[2:])
+    if "--sends" in sys.argv[2:]:
+        sends = [
+            {"id": "send-1", "title": "Moonlit Harbor", "kind": "title"},
+            {"id": "send-2", "title": "Field Notes.epub", "kind": "file"},
+        ]
+        os.makedirs(os.path.join(out_dir, ".gideon"), exist_ok=True)
+        with open(os.path.join(out_dir, ".gideon", "sends.json"), "w") as f:
+            json.dump(sends, f)
 
 
 if __name__ == "__main__":

@@ -216,7 +216,23 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             ),
         };
         if manga > 0 || books > 0 {
-            self.desk_goto(if manga > 0 { Dest::Manga } else { Dest::Books })?;
+            // Show what came: the shelf it is on, selected, in the inspector.
+            #[cfg(any(test, feature = "desktop"))]
+            let first = crate::import::take_last_import(&self.base_library);
+            #[cfg(not(any(test, feature = "desktop")))]
+            let first: Option<(bool, String)> = None;
+            let to_manga = first.as_ref().map_or(manga > 0, |(m, _)| *m);
+            self.desk_goto(if to_manga { Dest::Manga } else { Dest::Books })?;
+            if let Some((_, key)) = first {
+                if self.desk_entries().iter().any(|e| e.key() == key) {
+                    self.desk_set_selected(Some(key));
+                    self.desk_reveal_selection();
+                    if let Some(desk) = self.desk.as_mut() {
+                        desk.inspector = true;
+                        desk.overlay_open = true;
+                    }
+                }
+            }
         }
         self.desk_notice(notice);
         self.render_current(RefreshMode::Partial)?;

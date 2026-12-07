@@ -15,6 +15,7 @@ use super::*;
 
 mod desk_dark;
 mod desk_extras;
+mod desk_finish;
 mod desk_layout;
 mod desk_phase2;
 mod desk_text;

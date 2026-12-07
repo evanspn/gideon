@@ -4,6 +4,32 @@
 //! was, and a file whose name is already taken is skipped.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The first file the newest import into each library added, as the
+/// Library names it (its path under the manga library or the books folder)
+/// and whether it is manga. The window imports off the UI thread and its
+/// event carries only counts; the app takes this when the event arrives,
+/// to select what came.
+static LAST_IMPORT: Mutex<Vec<(PathBuf, bool, String)>> = Mutex::new(Vec::new());
+
+/// What the newest import into `library` added first, once.
+pub fn take_last_import(library: &Path) -> Option<(bool, String)> {
+    let mut last = LAST_IMPORT.lock().ok()?;
+    let i = last.iter().position(|(lib, ..)| lib == library)?;
+    let (_, manga, key) = last.remove(i);
+    Some((manga, key))
+}
+
+/// Record what an import into `library` added first (`None`: nothing).
+pub fn set_last_import(library: &Path, item: Option<(bool, String)>) {
+    if let Ok(mut last) = LAST_IMPORT.lock() {
+        last.retain(|(lib, ..)| lib != library);
+        if let Some((manga, key)) = item {
+            last.push((library.to_path_buf(), manga, key));
+        }
+    }
+}
 
 /// What an import did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -32,6 +58,7 @@ fn destination(file: &Path, library: &Path, books: &Path) -> Option<(PathBuf, bo
 /// Copy each of `files` to where it belongs.
 pub fn import_files(files: &[PathBuf], library: &Path, books: &Path) -> Imported {
     let mut out = Imported::default();
+    set_last_import(library, None);
     for file in files {
         let Some((target, manga)) = destination(file, library, books) else {
             out.skipped
@@ -50,6 +77,11 @@ pub fn import_files(files: &[PathBuf], library: &Path, books: &Path) -> Imported
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| copy_atomically(file, &target));
+        if copied.is_ok() && out.manga + out.books == 0 {
+            if let Some(name) = target.file_name() {
+                set_last_import(library, Some((manga, name.to_string_lossy().into_owned())));
+            }
+        }
         match copied {
             Ok(()) if manga => out.manga += 1,
             Ok(()) => out.books += 1,
