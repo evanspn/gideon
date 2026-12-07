@@ -125,6 +125,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     pub(in crate::ui) fn desk_mark_series_read(&mut self, card: &SeriesCard) -> Result<Flow> {
         let path = progress_path(&self.library_dir);
         let mut store = ProgressStore::load(&path).unwrap_or_default();
+        let before: Vec<_> = card
+            .chapters
+            .iter()
+            .map(|c| store.get(&c.relative_path))
+            .collect();
         for chapter in &card.chapters {
             let total = CbzDocument::open(self.library_dir.join(&chapter.relative_path))
                 .map(|d| d.page_count())
@@ -134,6 +139,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         // Furthest page wins, so a sync that wrote meanwhile is kept.
         store.merge_save(&path)?;
+        // Tell MyAnimeList: each chapter that crossed the read threshold
+        // queues (coalesced per series into one update).
+        for (chapter, before) in card.chapters.iter().zip(before) {
+            crate::sync::note_chapter(&self.library_dir, &chapter.relative_path, before, false);
+        }
         self.invalidate_progress_cache();
         self.refresh_library_in_place()?;
         self.desk_notice(format!("Marked {} as read", card.title()));
