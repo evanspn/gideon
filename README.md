@@ -148,9 +148,35 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
   fetches use the Mac's network. None of the Kobo device code (framebuffer,
   evdev, MTK radios, suspend) runs.
 
-CI uploads an unsigned arm64 build as the `gideon-desktop-macos-arm64`
-artifact. macOS quarantines downloaded binaries: run
-`xattr -d com.apple.quarantine gideon` (or right-click > Open) once.
+### gideon.app
+
+```sh
+scripts/package-macos.sh        # -> dist/gideon.app and dist/gideon-desktop-macos-arm64.zip
+```
+
+builds the release binary and wraps it in a double-clickable `gideon.app`
+(arm64, icon drawn at build time by `scripts/make-icon.py`). CI uploads the
+same zip as the `gideon-desktop-macos-arm64` artifact. To install, unzip it
+and drag `gideon.app` to `/Applications`.
+
+The app is ad-hoc signed but **not notarized**, so Gatekeeper blocks a
+downloaded copy the first time: right-click it > Open > Open, or run
+`xattr -dr com.apple.quarantine /Applications/gideon.app` once.
+
+Opened from Finder (no arguments) it browses a library folder, the first of:
+
+1. `GIDEON_LIBRARY`, if set;
+2. the folder chosen on an earlier launch, stored in
+   `~/Library/Application Support/gideon/desktop-library` (one path; delete
+   the file to choose again);
+3. `~/Documents/Manga`, if it exists;
+4. otherwise a folder picker (AppleScript `choose folder`), and the choice
+   is stored as in 2. Cancelling quits.
+
+Output goes to `~/Library/Logs/gideon/gideon.log` (rotated at 1 MB to
+`gideon.log.1`). With arguments the binary is the usual CLI, e.g.
+`open gideon.app --args browse --library ~/Manga --eink`, or run
+`gideon.app/Contents/MacOS/gideon` directly from a terminal.
 
 ## Workspace layout
 
