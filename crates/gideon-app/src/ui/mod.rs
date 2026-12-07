@@ -6370,7 +6370,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         )
     }
 
-    /// The series card whose shelf cell contains the tap, if any.
+    /// The series card under the tap, if any, in whichever view is on
+    /// screen: a full-width row of [`Self::compose_library_list`], or a cover
+    /// cell of the shelf. Hit-testing the shelf grid while the list is drawn
+    /// misses the right end of every row, opens a series from the blank space
+    /// under a short list, and pages by the wrong count.
     fn library_cell_at(
         &self,
         items: &[SeriesCard],
@@ -6378,6 +6382,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         x: u32,
         y: u32,
     ) -> Option<SeriesCard> {
+        if self.load_settings().library_view == "list" {
+            let local_y = y.checked_sub(self.layout.content_top())?;
+            let per_page = self.list_rows_per_page();
+            let row = (local_y / self.list_row_height()) as usize;
+            if row >= per_page || x >= self.layout.width {
+                return None;
+            }
+            return items.get(page * per_page + row).cloned();
+        }
         let shelf = self.shelf_layout();
         let capacity = shelf.capacity().max(1);
         let local_y = y.saturating_sub(self.layout.content_top());

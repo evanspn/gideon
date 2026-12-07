@@ -565,15 +565,24 @@ fn tap_sort() -> UiEvent {
     }
 }
 
-/// Tap the first cover cell on the library shelf.
+/// Tap the first library series in either view: a point inside both the
+/// shelf's first cover cell and the dense list's first row (two menu rows
+/// tall), so it opens series #0 whichever `library_view` is active.
 fn tap_shelf_cell0() -> UiEvent {
-    let l = layout();
+    let (x, y) = library_cell0_point(&layout());
+    UiEvent::Tap { x, y }
+}
+
+/// See [`tap_shelf_cell0`]: the overlap of shelf cell 0 and list row 0.
+fn library_cell0_point(l: &UiLayout) -> (u32, u32) {
     let shelf = ShelfLayout::new(l.width, l.content_height(), SHELF_COLUMNS);
     let (cx, cy) = shelf.cell_origin(0);
-    UiEvent::Tap {
-        x: cx + shelf.cell_width() / 2,
-        y: l.content_top() + cy + shelf.cell_height() / 2,
-    }
+    let bottom = (cy + shelf.cell_height()).min(l.row_h * 2);
+    assert!(cy < bottom, "shelf cell 0 and list row 0 must overlap");
+    (
+        cx + shelf.cell_width() / 2,
+        l.content_top() + (cy + bottom) / 2,
+    )
 }
 
 fn reader_tap_next() -> UiEvent {
@@ -609,7 +618,6 @@ fn panel_point_for(rx: u32, ry: u32, rot: u32) -> (u32, u32) {
     }
 }
 
-/// [`tap_row`] aimed at a menu rendered at rotation `rot`.
 /// [`tap_card`] at rotation `rot`: the card centre in reading orientation,
 /// mapped back into panel coordinates.
 fn tap_card_rot(i: usize, rot: u32) -> UiEvent {
@@ -639,22 +647,10 @@ fn tap_nav_rot(zone: u32, rot: u32) -> UiEvent {
     UiEvent::Tap { x, y }
 }
 
-fn tap_row_rot(i: usize, rot: u32) -> UiEvent {
-    let l = menu_layout(rot);
-    let (x, y) = panel_point_for(l.width / 2, l.row_top(i) + l.row_h / 2, rot);
-    UiEvent::Tap { x, y }
-}
-
 /// [`tap_shelf_cell0`] aimed at a library shelf rendered at rotation `rot`.
 fn tap_shelf_cell0_rot(rot: u32) -> UiEvent {
-    let l = menu_layout(rot);
-    let shelf = ShelfLayout::new(l.width, l.content_height(), SHELF_COLUMNS);
-    let (cx, cy) = shelf.cell_origin(0);
-    let (x, y) = panel_point_for(
-        cx + shelf.cell_width() / 2,
-        l.content_top() + cy + shelf.cell_height() / 2,
-        rot,
-    );
+    let (rx, ry) = library_cell0_point(&menu_layout(rot));
+    let (x, y) = panel_point_for(rx, ry, rot);
     UiEvent::Tap { x, y }
 }
 
@@ -882,7 +878,6 @@ fn rotated_reader_taps_follow_reading_orientation() {
     let tap_panel_middle = UiEvent::Tap { x: W / 2, y: H / 2 };
     let events = vec![
         tap_nav_rot(0, 90),
-        tap_row_rot(0, 90),
         tap_shelf_cell0_rot(90),
         tap_panel_bottom, // next -> page 1
         tap_panel_bottom, // next -> page 2
@@ -1359,7 +1354,6 @@ fn physical_buttons_swap_when_upside_down() {
 
     let events = vec![
         tap_nav_rot(0, 180),
-        tap_row_rot(0, 180),
         tap_shelf_cell0_rot(180),
         UiEvent::PageBack, // 180°: the back button goes forward -> page 3
         UiEvent::Tap { x: W / 2, y: H / 2 }, // center is Back at any rotation
@@ -1392,7 +1386,6 @@ fn bluetooth_remote_direction_is_absolute_upside_down() {
 
     let events = vec![
         tap_nav_rot(0, 180),
-        tap_row_rot(0, 180),
         tap_shelf_cell0_rot(180),
         UiEvent::RemoteNext, // 180°: still advances -> page 3 (no swap)
         UiEvent::Tap { x: W / 2, y: H / 2 }, // center is Back at any rotation
@@ -4629,7 +4622,6 @@ fn edge_slides_follow_reading_orientation_when_rotated() {
     };
     let events = vec![
         tap_nav_rot(0, 180),
-        tap_row_rot(0, 180),
         tap_shelf_cell0_rot(180),
         slide,
         UiEvent::Tap { x: W / 2, y: H / 2 }, // center is Back at any rotation
@@ -14304,4 +14296,212 @@ fn desktop_mouse_clicks_on_the_nav_bar_switch_tabs() {
         app.display().flushes,
         vec![RefreshMode::Full, RefreshMode::Full, RefreshMode::Full]
     );
+}
+
+// --- Library list view: taps hit-test the rows that are drawn ---
+//
+// The dense list is the default Manga Library view, but taps and long presses
+// were hit-tested against the cover shelf's 3-column grid: the right end of a
+// row did nothing, the blank space under a short list opened the first series,
+// and the middle of row 0 could open series #2. The shelf's first cell happens
+// to overlap list row 0, which is why every test aimed at `tap_shelf_cell0`
+// kept passing.
+
+/// Height of one dense library row: `list_row_height` (two menu rows).
+fn list_row_h() -> u32 {
+    layout().row_h * 2
+}
+
+/// Rows a list page holds: `list_rows_per_page`.
+fn list_rows_per_page() -> usize {
+    let l = layout();
+    (l.content_height() / list_row_h()).max(1) as usize
+}
+
+/// A tap (or long press) at the far right end of list row `i` on the
+/// current page — inside the row, outside the shelf's first cover column.
+fn list_row_right_end(i: usize) -> (u32, u32) {
+    let l = layout();
+    (
+        l.width - l.pad - 1,
+        l.content_top() + i as u32 * list_row_h() + l.row_h,
+    )
+}
+
+/// `n` single-chapter series, named so title order is their index order.
+fn make_series(lib: &Path, n: usize) {
+    for i in 0..n {
+        make_cbz(&lib.join(format!("Series {i:02}/vol1.cbz")), 2);
+    }
+}
+
+/// The Library's series in display order, as each card's first chapter key.
+fn library_order(lib: &Path) -> Vec<String> {
+    let mut app = app(lib, FakeGateway::default(), vec![tap_nav(0)]);
+    app.run().unwrap();
+    assert_eq!(
+        app.load_settings().library_view,
+        "list",
+        "these tests are about the default view"
+    );
+    let Screen::Library { items, .. } = app.screen() else {
+        panic!("expected the library");
+    };
+    items
+        .iter()
+        .map(|c| c.chapters[0].relative_path.clone())
+        .collect()
+}
+
+/// The chapters a run opened in the reader (it leaves progress behind).
+fn opened_chapters(lib: &Path) -> Vec<String> {
+    let Ok(store) = ProgressStore::load(&progress_path(lib)) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = (0..64)
+        .map(|i| format!("Series {i:02}/vol1.cbz"))
+        .filter(|k| store.get(k).is_some())
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn list_view_tap_at_the_right_end_of_a_row_opens_that_series() {
+    for row in [0usize, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Manga");
+        make_series(&lib, 3);
+        let order = library_order(&lib);
+
+        let (x, y) = list_row_right_end(row);
+        let events = vec![tap_nav(0), UiEvent::Tap { x, y }];
+        let mut app = app(&lib, FakeGateway::default(), events);
+        app.run().unwrap();
+
+        assert_eq!(
+            opened_chapters(&lib),
+            vec![order[row].clone()],
+            "a tap at the right end of list row {row} opens that row's series"
+        );
+    }
+}
+
+#[test]
+fn list_view_tap_below_the_last_row_does_nothing() {
+    // One series: its row is the only thing on the page, and the blank space
+    // under it (still inside the shelf's first cover cell) is not a target.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_series(&lib, 1);
+    let l = layout();
+    // Left of centre, so the point also lies inside the shelf's first cover
+    // cell — the series a shelf hit-test would wrongly open.
+    let (x, y) = (l.width / 6, l.content_top() + list_row_h() + l.row_h);
+    assert!(y < l.nav_top());
+
+    let mut baseline = app(&lib, FakeGateway::default(), vec![tap_nav(0)]);
+    baseline.run().unwrap();
+    let flushes_before = baseline.display().flushes.len();
+
+    let events = vec![tap_nav(0), UiEvent::Tap { x, y }];
+    let mut tapped = app(&lib, FakeGateway::default(), events);
+    tapped.run().unwrap();
+
+    assert!(opened_chapters(&lib).is_empty(), "no reader was opened");
+    assert!(matches!(tapped.screen(), Screen::Library { .. }));
+    // A tap on nothing repaints nothing.
+    assert_eq!(tapped.display().flushes.len(), flushes_before);
+
+    // Same below the last of three rows.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_series(&lib, 3);
+    let y = l.content_top() + 3 * list_row_h() + l.row_h;
+    assert!(y < l.nav_top());
+    let events = vec![tap_nav(0), UiEvent::Tap { x, y }];
+    let mut app = app(&lib, FakeGateway::default(), events);
+    app.run().unwrap();
+    assert!(opened_chapters(&lib).is_empty(), "no reader was opened");
+}
+
+#[test]
+fn list_view_long_press_targets_the_pressed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_series(&lib, 3);
+    let order = library_order(&lib);
+
+    // Row 1, left of centre: on the shelf grid that point is cover cell 0.
+    let l = layout();
+    let (x, y) = (l.width / 6, l.content_top() + list_row_h() + l.row_h);
+    let events = vec![tap_nav(0), UiEvent::LongPress { x, y }];
+    let mut app = app(&lib, FakeGateway::default(), events);
+    app.run().unwrap();
+
+    let Some(Sheet::Book { entry, .. }) = app.sheet() else {
+        panic!("expected the book sheet");
+    };
+    assert_eq!(entry.relative_path, order[1]);
+    // The sheet slides over a library that has not moved.
+    assert_eq!(app.display().flushes.last(), Some(&RefreshMode::Partial));
+}
+
+#[test]
+fn list_view_taps_on_page_two_use_the_list_page_size() {
+    let per_page = list_rows_per_page();
+    let l = layout();
+    // Row 0 left of centre (inside the shelf's first cover cell, so only the
+    // page offset can be wrong) and row 1 at its right end.
+    let taps = [
+        (0, (l.width / 6, l.content_top() + l.row_h)),
+        (1, list_row_right_end(1)),
+    ];
+    for (row, (x, y)) in taps {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Manga");
+        make_series(&lib, per_page + 2);
+        let order = library_order(&lib);
+        let pages = order.len().div_ceil(per_page);
+        assert_eq!(pages, 2);
+
+        let events = vec![tap_nav(0), tap_page(true, pages), UiEvent::Tap { x, y }];
+        let mut app = app(&lib, FakeGateway::default(), events);
+        app.run().unwrap();
+
+        assert_eq!(
+            opened_chapters(&lib),
+            vec![order[per_page + row].clone()],
+            "row {row} of page 2 is series #{}",
+            per_page + row
+        );
+    }
+}
+
+#[test]
+fn shelf_view_tap_on_a_cover_cell_opens_that_series() {
+    // The shelf path, pinned explicitly: the third cover on the first row.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_series(&lib, 3);
+    let order = library_order(&lib);
+    gideon_core::ProfileSettings {
+        library_view: Some("shelf".into()),
+        ..Default::default()
+    }
+    .save(&lib)
+    .unwrap();
+
+    let l = layout();
+    let shelf = ShelfLayout::new(l.width, l.content_height(), SHELF_COLUMNS);
+    let (cx, cy) = shelf.cell_origin(2);
+    let (x, y) = (
+        cx + shelf.cell_width() / 2,
+        l.content_top() + cy + shelf.cell_height() / 2,
+    );
+    let events = vec![tap_nav(0), UiEvent::Tap { x, y }, reader_tap_back()];
+    let mut app = app(&lib, FakeGateway::default(), events);
+    app.run().unwrap();
+
+    assert_eq!(opened_chapters(&lib), vec![order[2].clone()]);
 }
