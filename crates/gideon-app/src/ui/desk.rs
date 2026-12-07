@@ -31,6 +31,7 @@ use gideon_render::text::{draw_text, measure_text};
 
 use super::*;
 
+mod book;
 pub(super) mod reader;
 pub(super) mod today;
 
@@ -153,6 +154,11 @@ pub(super) struct Geom {
     pub toolbar: Rect,
     pub sidebar: Rect,
     pub content: Rect,
+    /// Reading a book: the pages side by side (1 or 2), 0 otherwise. The
+    /// content area is then the first page's column.
+    pub columns: u32,
+    /// Between two columns.
+    pub gap: u32,
 }
 
 impl Geom {
@@ -194,6 +200,8 @@ impl Geom {
             toolbar: Rect::new(0, 0, width, toolbar_h),
             sidebar: Rect::new(0, content_y, sidebar_w, height - content_y),
             content: Rect::new(content_x, content_y, width - content_x, height - content_y),
+            columns: 0,
+            gap: 0,
         }
     }
 
@@ -477,6 +485,8 @@ pub(super) enum Hot {
 pub(super) enum Tool {
     ToggleSidebar,
     Back,
+    /// The book's text settings ("Aa").
+    TextSettings,
     List,
     Grid,
     Sort,
@@ -526,6 +536,10 @@ pub(super) struct DeskState {
     /// A ⌘ shortcut that ended a reading session, to be handled by the
     /// window once the Library is back.
     pub pending_key: Option<(DeskKey, Mods)>,
+    /// A book is being opened: lay it out for the reading columns.
+    pub opening_book: bool,
+    /// `DeskPrefs::book_columns == "two"`, read once.
+    pub book_two: std::cell::Cell<Option<bool>>,
 }
 
 impl DeskState {
@@ -549,10 +563,12 @@ impl DeskState {
             scroll_carry: 0,
             counts: (0, 0),
             pending_key: None,
+            opening_book: false,
+            book_two: std::cell::Cell::new(None),
         }
     }
 
-    fn scale(&self) -> f32 {
+    pub(super) fn scale(&self) -> f32 {
         self.scale_probe
             .as_ref()
             .map_or(self.scale, |probe| probe())
@@ -680,6 +696,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     pub(super) fn desk_geom(&self) -> Option<Geom> {
         let desk = self.desk.as_ref()?;
+        if self.desk_reading_book() {
+            return Some(Geom::reading(
+                self.display.width(),
+                self.display.height(),
+                desk.scale(),
+                self.desk_book_two_columns(),
+            ));
+        }
         Some(Geom::new(
             self.display.width(),
             self.display.height(),
@@ -865,6 +889,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     // --- painting -------------------------------------------------------
 
     pub(super) fn render_desk(&mut self, mode: RefreshMode) -> Result<()> {
+        self.desk_sync_layout();
         let content = self.compose_desk_content()?;
         self.present_desk_content(Some(content), mode)
     }
@@ -880,6 +905,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             return Ok(());
         };
         let mut frame = RgbPage::new_white(g.width, g.height);
+        if g.columns > 0 && self.load_settings().book_night {
+            fill_rect_rgb(&mut frame, 0, 0, g.width, g.height, BLACK);
+        }
         if let Some(content) = content {
             copy_into_rgb(&mut frame, &content, g.content.x, g.content.y);
         }
@@ -913,6 +941,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 self.overlay_sheet(&mut canvas);
             }
             return Ok(canvas);
+        }
+        if let Some(spread) = self.compose_desk_book_spread()? {
+            return Ok(spread);
         }
         let mut canvas = match self.compose_final() {
             Ok(canvas) => canvas,
@@ -979,6 +1010,27 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     let (cx, cy) = ((r.x + r.w / 2) as i32, (r.y + r.h / 2) as i32);
                     stroke_line(frame, cx + s / 4, cy - s / 2, cx - s / 4, cy, g, color);
                     stroke_line(frame, cx - s / 4, cy, cx + s / 4, cy + s / 2, g, color);
+                }
+                Tool::TextSettings => {
+                    let open =
+                        matches!(self.sheet, Some(Sheet::BookText { .. } | Sheet::BookFonts));
+                    let fill = if open {
+                        BLACK
+                    } else if hot {
+                        t.accent_wash()
+                    } else {
+                        WHITE
+                    };
+                    fill_rect_rgb(frame, r.x, r.y, r.w, r.h, fill);
+                    stroke_rect(frame, r, g, BLACK);
+                    centered_text(
+                        frame,
+                        r,
+                        g.pxf(13.0),
+                        "Aa",
+                        true,
+                        if open { WHITE } else { BLACK },
+                    );
                 }
                 Tool::List | Tool::Grid => {
                     let on = (tool == Tool::List) == (self.desk_view() == View::List);
@@ -1096,6 +1148,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             .min()
             .unwrap_or(g.width)
             .saturating_sub(g.px(10.0));
+        if g.columns > 0 {
+            self.draw_desk_book_title(frame, g, title_x, right);
+            return;
+        }
         let title = self.desk_title();
         let px = g.pxf(14.0);
         let ty = bar.y + (bar.h.saturating_sub(px as u32)) / 2;
@@ -1150,6 +1206,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let bar = g.toolbar;
         let icon = g.px(26.0);
         let iy = bar.y + bar.h.saturating_sub(icon) / 2;
+        if g.columns > 0 {
+            // Reading: back, and the text settings at the right.
+            let aa = g.px(34.0);
+            return vec![
+                (Tool::Back, Rect::new(g.px(10.0), iy, icon, icon)),
+                (
+                    Tool::TextSettings,
+                    Rect::new(g.width.saturating_sub(aa + g.px(12.0)), iy, aa, icon),
+                ),
+            ];
+        }
         let mut out = vec![
             (Tool::ToggleSidebar, Rect::new(g.px(10.0), iy, icon, icon)),
             (
@@ -2112,6 +2179,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 if g.sidebar.contains(x, y) {
                     return Routed::Done(self.desk_tap_sidebar(&g, x, y));
                 }
+                if g.columns > 0
+                    && self.sheet.is_none()
+                    && matches!(self.stack.last(), Some(Screen::BookReader { .. }))
+                {
+                    return Routed::Done(self.desk_book_tap(&g, x));
+                }
                 let Some((lx, ly)) = local(x, y) else {
                     return Routed::Done(Ok(Flow::Continue));
                 };
@@ -2255,6 +2328,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         match tool {
             Tool::ToggleSidebar => self.desk_toggle_sidebar(),
             Tool::Back => self.desk_back(),
+            Tool::TextSettings => self.desk_book_text_settings(),
             Tool::List => self.desk_set_view(View::List),
             Tool::Grid => self.desk_set_view(View::Grid),
             Tool::Sort => {

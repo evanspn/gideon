@@ -227,3 +227,116 @@ fn the_wheel_turns_one_page_per_flick() {
     );
     assert_eq!(store(&app).get("Alpha/ch2.cbz").unwrap().current_page, 3);
 }
+
+fn with_book(root: &Path) {
+    let long: Vec<String> = (0..80)
+        .map(|i| {
+            format!(
+                "Paragraph {i}: Billy Pilgrim has come unstuck in time, and so it goes, \
+                 again and again, across every page of this chapter."
+            )
+        })
+        .collect();
+    let refs: Vec<&str> = long.iter().map(String::as_str).collect();
+    super::library_tabs::make_epub_with(
+        &root.join("Books/Kurt Vonnegut/book-0001.epub"),
+        "Slaughterhouse-Five",
+        "Kurt Vonnegut",
+        &[("One", &refs)],
+    );
+}
+
+fn book_page(app: &DeskApp) -> Option<usize> {
+    app.stack.iter().rev().find_map(|s| match s {
+        Screen::BookReader { page, .. } => Some(*page),
+        _ => None,
+    })
+}
+
+fn open_first_book(app: &mut DeskApp) {
+    let _ = app.desk_event(UiEvent::Key {
+        key: DeskKey::Char('3'),
+        mods: Mods::CMD,
+    });
+    let _ = app.desk_event(key_event(DeskKey::Enter));
+    assert!(book_page(app).is_some(), "the book opened");
+}
+
+#[test]
+fn a_wide_window_reads_a_book_in_two_columns_and_turns_a_spread() {
+    let tmp = tempfile::tempdir().unwrap();
+    with_book(tmp.path());
+    let mut app = desk_app(tmp.path(), (1440, 900), StartScreen::Library);
+    let library_w = app.layout.width;
+    open_first_book(&mut app);
+    let g = app.desk_geom().unwrap();
+    assert_eq!(g.columns, 2);
+    assert_eq!(app.layout.width, g.content.w, "laid out for one column");
+    assert!(g.content.w <= 560, "a column is a readable measure");
+    app.display_mut().flushes.clear();
+    let _ = app.desk_event(key_event(DeskKey::Right));
+    assert_eq!(
+        book_page(&app),
+        Some(2),
+        "one turn shows the next two pages"
+    );
+    assert_eq!(app.display().flushes, vec![RefreshMode::Partial]);
+    let _ = app.desk_event(key_event(DeskKey::Left));
+    assert_eq!(book_page(&app), Some(0));
+    // A click in the right third turns; the middle does not close the book.
+    let _ = app.desk_event(UiEvent::Tap { x: 1300, y: 400 });
+    let _ = app.desk_event(UiEvent::Tap { x: 720, y: 400 });
+    assert_eq!(book_page(&app), Some(2));
+    // Esc closes the book; the Library is laid out for its own width again.
+    let _ = app.desk_event(key_event(DeskKey::Escape));
+    assert!(book_page(&app).is_none());
+    assert_eq!(app.layout.width, library_w);
+}
+
+#[test]
+fn a_square_window_reads_one_column_and_text_is_sized_in_points() {
+    let tmp = tempfile::tempdir().unwrap();
+    with_book(tmp.path());
+    let mut app = desk_app(tmp.path(), (900, 900), StartScreen::Library);
+    open_first_book(&mut app);
+    assert_eq!(app.desk_geom().unwrap().columns, 1);
+    let _ = app.desk_event(key_event(DeskKey::Right));
+    assert_eq!(book_page(&app), Some(1));
+    // 44 (the default) is 17 points: 17 px at 1x …
+    let (px, ..) = app.book_page_metrics();
+    assert!((px - 17.0).abs() < 0.01, "{px}");
+    // … and 34 px on a Retina screen, the same physical size.
+    let retina = desk_app(
+        tempfile::tempdir().unwrap().path(),
+        (1800, 1800),
+        StartScreen::Library,
+    )
+    .with_desktop_scale_factor(2.0);
+    let (px, ..) = retina.book_page_metrics();
+    assert!((px - 34.0).abs() < 0.01, "{px}");
+}
+
+#[test]
+fn aa_opens_the_text_settings_over_the_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    with_book(tmp.path());
+    let mut app = desk_app(tmp.path(), (1440, 900), StartScreen::Library);
+    open_first_book(&mut app);
+    let g = app.desk_geom().unwrap();
+    let (_, aa) = app
+        .desk_toolbar_layout(&g)
+        .into_iter()
+        .find(|(t, _)| *t == desk::Tool::TextSettings)
+        .unwrap();
+    let _ = app.desk_event(UiEvent::Tap {
+        x: aa.x + 2,
+        y: aa.y + 2,
+    });
+    assert!(matches!(app.sheet, Some(Sheet::BookText { .. })));
+    let _ = app.desk_event(key_event(DeskKey::Escape));
+    assert!(app.sheet.is_none());
+    assert!(
+        book_page(&app).is_some(),
+        "Esc closed the sheet, not the book"
+    );
+}
