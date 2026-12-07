@@ -171,20 +171,60 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
 - "Check for updates" is off: updates are Kobo-only (the updater installs
   the Kobo ARM build), so rebuild from source instead.
 
-### gideon.app
+### Install gideon.app
+
+**From a release:** every GitHub release has a
+`gideon-desktop-macos-arm64-v<version>.dmg` (Apple Silicon). Open it and
+drag `gideon` onto the `Applications` link beside it, then eject the disk
+image.
+
+The app is ad-hoc signed but **not notarized** (no Apple Developer ID), so
+Gatekeeper blocks the first launch of a downloaded copy. Either right-click
+`gideon` in Applications > Open > Open (once; later launches are normal), or
+run:
 
 ```sh
-scripts/package-macos.sh        # -> dist/gideon.app and dist/gideon-desktop-macos-arm64.zip
+xattr -dr com.apple.quarantine /Applications/gideon.app
+```
+
+**From source:**
+
+```sh
+scripts/install-macos.sh          # build, then install to /Applications
+scripts/install-macos.sh --user   # install to ~/Applications (no admin needed)
+```
+
+It builds `gideon.app` (`scripts/package-macos.sh`), quits a gideon running
+from the install location, swaps the new copy in (staged beside the old one,
+then moved into place), clears the quarantine flag and prints how to launch
+it. Without `--user` it uses `/Applications` when you can write to it and
+falls back to `~/Applications` otherwise; it never runs `sudo`.
+`--no-build` reuses `dist/gideon.app`, `--app path/to/gideon.app` installs a
+given bundle, and `--prefix DIR` installs into any folder.
+
+**Packaging only:**
+
+```sh
+scripts/package-macos.sh   # -> dist/gideon.app, dist/gideon-desktop-macos-arm64.zip
+                           #    and dist/gideon-desktop-macos-arm64.dmg
 ```
 
 builds the release binary and wraps it in a double-clickable `gideon.app`
-(arm64, icon drawn at build time by `scripts/make-icon.py`). CI uploads the
-same zip as the `gideon-desktop-macos-arm64` artifact. To install, unzip it
-and drag `gideon.app` to `/Applications`.
+(arm64, icon drawn at build time by `scripts/make-icon.py`), a zip of it,
+and a compressed drag-to-install disk image (`scripts/make-dmg.sh`: volume
+`gideon` with `gideon.app` and an `Applications` link). CI uploads the zip
+and the .dmg as the `gideon-desktop-macos-arm64` and
+`gideon-desktop-macos-arm64-dmg` artifacts.
 
-The app is ad-hoc signed but **not notarized**, so Gatekeeper blocks a
-downloaded copy the first time: right-click it > Open > Open, or run
-`xattr -dr com.apple.quarantine /Applications/gideon.app` once.
+**Smoke-tested every release.** `ci/desktop-smoke.sh path/to/gideon.dmg`
+checks a .dmg the way a user installs it: `hdiutil verify`, mount read-only,
+the `gideon.app` + `Applications` layout, copy the app out, `codesign
+--verify --deep --strict` and the Info.plist, a headless first frame
+(1264x1680, not blank) and every `ci/desktop-e2e` script on the bundled
+binary, then a real `open` launch under a scratch HOME that must log its
+start, create the default library and quit cleanly. CI runs it on every
+build; the release workflow runs it on the release's .dmg and publishes the
+release only if it passes (failure output is uploaded as an artifact).
 
 Opened from Finder (no arguments), or with `browse` and no `--library`, it
 browses a library folder, the first of:
