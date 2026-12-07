@@ -4,7 +4,10 @@
 use super::*;
 use crate::ui::desk;
 use crate::ui::desk::reader::ReaderGeom;
+use crate::ui::{DeskCursor, DeskWindow};
 use gideon_device::{DeskKey, Mods};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 const NOW: u64 = 1_773_489_600;
 
@@ -179,24 +182,303 @@ fn cmd_bracket_goes_back_and_another_shortcut_runs_after_leaving() {
     );
 }
 
+/// What the reader asked of its window: pointer shapes, pointer shown or
+/// hidden, full screen on or off; and whether it is full screen.
+#[derive(Default)]
+pub(super) struct WindowLog {
+    pub cursors: Vec<DeskCursor>,
+    pub visible: Vec<bool>,
+    pub fullscreen_requests: Vec<bool>,
+    pub fullscreen: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct FakeWindow(pub Rc<RefCell<WindowLog>>);
+
+impl DeskWindow for FakeWindow {
+    fn set_cursor(&self, cursor: DeskCursor) {
+        self.0.borrow_mut().cursors.push(cursor);
+    }
+    fn set_cursor_visible(&self, visible: bool) {
+        self.0.borrow_mut().visible.push(visible);
+    }
+    fn set_fullscreen(&self, on: bool) {
+        let mut log = self.0.borrow_mut();
+        log.fullscreen_requests.push(on);
+        log.fullscreen = on;
+    }
+    fn is_fullscreen(&self) -> bool {
+        self.0.borrow().fullscreen
+    }
+}
+
+/// An 880x600 window: too narrow for a spread, so Alpha's square pages
+/// show one at a time, 588 pixels square at (146, 6), with the reader's
+/// background either side. The toolbar's rule is at y = 48.
+fn reader_app(root: &Path, fullscreen: bool) -> (DeskApp, FakeWindow) {
+    let app = desk_app(root, (880, 600), StartScreen::Library);
+    let window = FakeWindow::default();
+    window.0.borrow_mut().fullscreen = fullscreen;
+    (app.with_desktop_window(Box::new(window.clone())), window)
+}
+
+/// Whether the toolbars are on screen: their rule, over the background
+/// beside the page. When the script runs out the reader stops where it is
+/// (as when the window closes), so the display still shows its last frame.
+fn toolbars_shown(app: &DeskApp) -> bool {
+    app.display().pixel(60, 48) < 40
+}
+
+const ON_PAGE: (u32, u32) = (440, 300);
+
+fn hover((x, y): (u32, u32)) -> UiEvent {
+    UiEvent::Hover { x, y }
+}
+
+fn tap((x, y): (u32, u32)) -> UiEvent {
+    UiEvent::Tap { x, y }
+}
+
 #[test]
-fn clicks_in_the_side_thirds_turn_and_the_middle_toggles_the_toolbars() {
+fn moving_over_the_page_never_brings_the_toolbars_back() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = desk_app(tmp.path(), (900, 900), StartScreen::Library);
+    let (mut app, _) = reader_app(tmp.path(), false);
+    // A turn hides them; then the mouse wanders all over the page.
     read_selection(
         &mut app,
         vec![
-            UiEvent::Tap { x: 850, y: 450 },
-            UiEvent::Tap { x: 50, y: 450 },
-            UiEvent::Tap { x: 850, y: 450 },
-            UiEvent::Tap { x: 850, y: 450 },
-            UiEvent::Tap { x: 450, y: 450 },
+            key_event(DeskKey::Right),
+            hover(ON_PAGE),
+            hover((200, 100)),
+            hover((700, 500)),
+        ],
+    );
+    assert!(!toolbars_shown(&app));
+}
+
+#[test]
+fn in_a_window_the_top_or_bottom_edge_brings_the_toolbars() {
+    for edge in [(440, 10), (440, 590)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _) = reader_app(tmp.path(), false);
+        read_selection(
+            &mut app,
+            vec![key_event(DeskKey::Right), hover(ON_PAGE), hover(edge)],
+        );
+        assert!(toolbars_shown(&app), "{edge:?}");
+    }
+}
+
+#[test]
+fn tab_toggles_the_toolbars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = reader_app(tmp.path(), false);
+    read_selection(
+        &mut app,
+        vec![key_event(DeskKey::Right), key_event(DeskKey::Tab)],
+    );
+    assert!(toolbars_shown(&app));
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = reader_app(tmp.path(), false);
+    read_selection(&mut app, vec![key_event(DeskKey::Tab)]);
+    assert!(!toolbars_shown(&app), "shown at open; Tab hides them");
+}
+
+#[test]
+fn full_screen_opens_without_toolbars_and_neither_the_page_nor_the_edges_bring_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, window) = reader_app(tmp.path(), true);
+    read_selection(
+        &mut app,
+        vec![hover(ON_PAGE), hover((440, 10)), hover((440, 590))],
+    );
+    assert!(!toolbars_shown(&app));
+    assert!(window.0.borrow().fullscreen, "still full screen");
+}
+
+#[test]
+fn full_screen_shows_the_toolbars_on_tab_or_a_click_in_the_edge_band() {
+    for event in [key_event(DeskKey::Tab), tap((440, 10))] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _) = reader_app(tmp.path(), true);
+        read_selection(&mut app, vec![hover((440, 10)), event]);
+        assert!(toolbars_shown(&app), "{event:?}");
+    }
+}
+
+#[test]
+fn esc_in_full_screen_hides_the_toolbars_then_leaves_full_screen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, window) = reader_app(tmp.path(), true);
+    read_selection(
+        &mut app,
+        vec![
+            key_event(DeskKey::Tab),
+            key_event(DeskKey::Escape),
             key_event(DeskKey::Escape),
         ],
     );
-    // 2 → 3 → 2 → 3 → 4 (saved progress never rewinds, so the back turn
-    // shows as the last forward one landing on 4, not 5).
-    assert_eq!(store(&app).get("Alpha/ch2.cbz").unwrap().current_page, 4);
+    let log = window.0.borrow();
+    assert_eq!(log.fullscreen_requests, vec![false], "out of full screen");
+    assert!(!log.fullscreen);
+    // Back in a window, with the toolbars (Esc did not leave the chapter).
+    assert!(toolbars_shown(&app));
+}
+
+#[test]
+fn f_reads_full_screen_and_the_next_chapter_opens_full_screen_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, window) = reader_app(tmp.path(), false);
+    read_selection(
+        &mut app,
+        vec![key_event(DeskKey::Char('f')), key_event(DeskKey::Escape)],
+    );
+    // F went full screen; Esc (toolbars hidden by then) came back out.
+    assert_eq!(window.0.borrow().fullscreen_requests, vec![true, false]);
+
+    // Left full screen with ⌘[: the Library returns in a window, and the
+    // next chapter opens full screen again.
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, window) = reader_app(tmp.path(), false);
+    read_selection(
+        &mut app,
+        vec![
+            key_event(DeskKey::Char('f')),
+            UiEvent::Key {
+                key: DeskKey::Char('['),
+                mods: Mods::CMD,
+            },
+        ],
+    );
+    assert_eq!(window.0.borrow().fullscreen_requests, vec![true, false]);
+    assert!(app.desk_library_active());
+    read_selection(&mut app, vec![]);
+    // (The script ending closes the window, which leaves full screen.)
+    assert_eq!(
+        window.0.borrow().fullscreen_requests[..3],
+        [true, false, true],
+        "remembered for this session"
+    );
+}
+
+#[test]
+fn full_screen_entered_in_the_library_is_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, window) = reader_app(tmp.path(), true);
+    read_selection(
+        &mut app,
+        vec![UiEvent::Key {
+            key: DeskKey::Char('['),
+            mods: Mods::CMD,
+        }],
+    );
+    assert!(window.0.borrow().fullscreen_requests.is_empty());
+}
+
+#[test]
+fn the_pointer_is_a_magnifier_over_the_page_and_a_hand_over_controls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, window) = reader_app(tmp.path(), false);
+    read_selection(
+        &mut app,
+        vec![
+            key_event(DeskKey::Right),
+            hover(ON_PAGE),
+            hover((440, 310)),
+            hover((60, 300)),
+            tap(ON_PAGE),
+            tap(ON_PAGE),
+            // The edge brings the toolbars: the back button.
+            hover((20, 24)),
+            key_event(DeskKey::Escape),
+        ],
+    );
+    assert_eq!(
+        window.0.borrow().cursors,
+        vec![
+            DeskCursor::ZoomIn,
+            DeskCursor::Arrow,
+            DeskCursor::ZoomOut,
+            DeskCursor::ZoomIn,
+            DeskCursor::Pointer,
+            // Back in the Library.
+            DeskCursor::Arrow,
+        ],
+        "a shape is only sent when it changes"
+    );
+}
+
+#[test]
+fn a_click_zooms_the_page_a_drag_pans_it_and_another_click_zooms_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = reader_app(tmp.path(), false);
+    // Page 3 of Alpha ch2 is solid gray 80; zoomed 2x around a point near
+    // its top-left corner, the background shows at the top-left and the
+    // page covers the window's far corner, which it did not before.
+    let corner = (870, 590);
+    read_selection(&mut app, vec![key_event(DeskKey::Right)]);
+    assert!(app.display().pixel(corner.0, corner.1) > 200, "background");
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = reader_app(tmp.path(), false);
+    read_selection(&mut app, vec![key_event(DeskKey::Right), tap((160, 20))]);
+    // That click was in the edge band: it showed the toolbars instead.
+    assert!(toolbars_shown(&app));
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = reader_app(tmp.path(), false);
+    read_selection(&mut app, vec![key_event(DeskKey::Right), tap((160, 60))]);
+    let page = app.display().pixel(corner.0, corner.1);
+    assert!(page < 140, "zoomed: the page fills the window ({page})");
+    // Twice the page is wider than the window: no background shows past
+    // its edges, even zoomed near one.
+    assert!(app.display().pixel(5, 300) < 140);
+    // A drag pans it (still all page), and the next click zooms back out.
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = reader_app(tmp.path(), false);
+    read_selection(
+        &mut app,
+        vec![
+            key_event(DeskKey::Right),
+            tap((160, 60)),
+            UiEvent::Drag {
+                x0: 400,
+                y0: 300,
+                x1: 100,
+                y1: 200,
+            },
+            UiEvent::Swipe {
+                x0: 400,
+                y0: 300,
+                x1: 100,
+                y1: 200,
+            },
+            tap((160, 60)),
+        ],
+    );
+    assert!(
+        app.display().pixel(corner.0, corner.1) > 200,
+        "fitted again"
+    );
+}
+
+#[test]
+fn clicks_beside_the_page_turn_and_keys_still_do() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = reader_app(tmp.path(), false);
+    read_selection(
+        &mut app,
+        vec![
+            tap((850, 300)),
+            tap((50, 300)),
+            tap((850, 300)),
+            tap((850, 300)),
+            // On the page: a zoom, not a turn.
+            tap(ON_PAGE),
+            key_event(DeskKey::Right),
+            key_event(DeskKey::Escape),
+        ],
+    );
+    // 2 → 3 → 2 → 3 → 4, zoom, → 5.
+    assert_eq!(store(&app).get("Alpha/ch2.cbz").unwrap().current_page, 5);
 }
 
 #[test]

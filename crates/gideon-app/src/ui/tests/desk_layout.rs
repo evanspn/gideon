@@ -590,3 +590,30 @@ fn today_resumes_lists_chapters_and_hovers_its_buttons() {
     done(&mut app, UiEvent::Tap { x, y });
     assert!(app.stack.len() > 1, "a chapter list opened");
 }
+
+#[test]
+fn the_pointer_is_a_hand_over_rows_an_i_beam_over_the_search_and_an_arrow_elsewhere() {
+    use super::desk_phase2::FakeWindow;
+    use crate::ui::DeskCursor;
+    let dir = tempfile::tempdir().unwrap();
+    let window = FakeWindow::default();
+    let mut app = desk_app(dir.path(), (1440, 900), StartScreen::Library)
+        .with_desktop_window(Box::new(window.clone()));
+    let g = app.desk_geom().unwrap();
+    let row = (g.content.x + 100, g.content.y + 100);
+    done(&mut app, UiEvent::Hover { x: row.0, y: row.1 });
+    done(
+        &mut app,
+        UiEvent::Hover {
+            x: row.0 + 3,
+            y: row.1 + 2,
+        },
+    );
+    done(&mut app, UiEvent::Hover { x: 1250, y: 22 });
+    done(&mut app, UiEvent::Hover { x: 700, y: 22 });
+    assert_eq!(
+        window.0.borrow().cursors,
+        vec![DeskCursor::Pointer, DeskCursor::Text, DeskCursor::Arrow],
+        "sent only on a change"
+    );
+}

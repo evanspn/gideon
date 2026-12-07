@@ -38,6 +38,7 @@ pub(super) mod field;
 pub(super) mod prefs;
 pub(super) mod reader;
 pub(super) mod today;
+pub(super) mod window;
 
 /// The modifiers the menu bar's "Check for Updates…" sends with `u`: every
 /// one, so no typed chord collides with it.
@@ -578,6 +579,20 @@ pub(super) struct DeskState {
     pub field: Option<(field::FieldOwner, field::Caret)>,
     /// ⌘C / ⌘X / ⌘V's pasteboard.
     pub clipboard: Box<dyn field::Clipboard>,
+    /// The window, when there is one (see [`window::DeskWindow`]).
+    pub window: Option<Box<dyn window::DeskWindow>>,
+    /// The pointer shape last asked for.
+    pub cursor: Option<window::DeskCursor>,
+    /// The pointer is hidden (full screen reading, the mouse at rest).
+    pub cursor_hidden: bool,
+    /// Where the pointer last hovered.
+    pub pointer: Option<(u32, u32)>,
+    /// This session's reader was last left full screen: the next chapter
+    /// opens full screen too.
+    pub reader_fullscreen: bool,
+    /// The reader put the window in full screen, so leaving the reader
+    /// takes it out again.
+    pub reader_owns_fullscreen: bool,
 }
 
 impl DeskState {
@@ -611,6 +626,12 @@ impl DeskState {
             dark: std::cell::Cell::new(None),
             field: None,
             clipboard: Box::new(field::SystemClipboard),
+            window: None,
+            cursor: None,
+            cursor_hidden: false,
+            pointer: None,
+            reader_fullscreen: false,
+            reader_owns_fullscreen: false,
         }
     }
 
@@ -2957,7 +2978,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     fn desk_hover(&mut self, g: &Geom, x: u32, y: u32) -> Result<Flow> {
         let hot = self.desk_hot_at(g, x, y);
+        let cursor = self.desk_cursor_at(g, x, y);
+        self.desk_set_cursor(cursor);
         let changed = if let Some(desk) = self.desk.as_mut() {
+            desk.pointer = Some((x, y));
             let was = desk.hover;
             desk.hover = hot;
             if let (Some(menu), Some(Hot::MenuRow(i))) = (desk.menu.as_mut(), hot) {

@@ -19,9 +19,13 @@ expect-flush partial
 expect-pixel 60 20 #ecebe8 6
 shot reader-turned.png
 
-# The pointer brings the toolbars back; Single shows one page, centred,
-# with the reader's background either side.
+# Moving the mouse over the page leaves them hidden; the top edge brings
+# them back. Single shows one page, centred, with the reader's background
+# either side.
 hover 700 450
+wait 300
+expect-pixel 60 20 #ecebe8 6
+hover 700 10
 wait-frame
 expect-pixel 700 48 #000000 8
 tap 1224 23
@@ -30,6 +34,17 @@ expect-pixel 300 450 #ecebe8 6
 shot reader-single.png
 tap 1281 23
 wait-frame
+expect-pixel 720 450 #d8d6d2 6
+
+# A click on the page zooms it in around the click (the gutter moves off
+# to the right); Esc zooms back out.
+tap 600 450
+wait-frame
+expect-changed
+shot reader-zoomed.png
+dkey esc
+wait-frame
+expect-changed
 expect-pixel 720 450 #d8d6d2 6
 
 # Esc goes back to the Library with Harbor Lights still selected.

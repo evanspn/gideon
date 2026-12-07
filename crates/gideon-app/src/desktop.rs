@@ -66,7 +66,7 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::{data_dir, desktop_script, ui};
 
@@ -557,8 +557,13 @@ fn run_app(
             Layout::Kobo => app,
             Layout::Desktop => {
                 let scale = layout.scale.clone();
-                app.with_desktop_layout(true)
-                    .with_desktop_scale(Box::new(move || scale.get()))
+                let app = app
+                    .with_desktop_layout(true)
+                    .with_desktop_scale(Box::new(move || scale.get()));
+                match layout.window.clone() {
+                    Some(link) => app.with_desktop_window(Box::new(link)),
+                    None => app,
+                }
             }
         }
     })
@@ -573,6 +578,49 @@ struct AppLayout {
     /// Check for a newer .dmg once at launch (the window only: scripted and
     /// headless runs stay offline and deterministic).
     launch_update_check: bool,
+    /// The window, for the desktop layout's pointer and full screen.
+    window: Option<WindowLink>,
+}
+
+/// The app thread's handle on the window ([`ui::DeskWindow`]): requests go
+/// to the event loop as [`UserEvent`]s; whether the window is full screen
+/// is shared, kept by the window (the green button changes it too).
+#[derive(Debug, Clone)]
+struct WindowLink {
+    proxy: EventLoopProxy<UserEvent>,
+    fullscreen: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ui::DeskWindow for WindowLink {
+    fn set_cursor(&self, cursor: ui::DeskCursor) {
+        let _ = self.proxy.send_event(UserEvent::Cursor(cursor));
+    }
+
+    fn set_cursor_visible(&self, visible: bool) {
+        let _ = self.proxy.send_event(UserEvent::CursorVisible(visible));
+    }
+
+    fn set_fullscreen(&self, on: bool) {
+        // Known at once; the window corrects it if the change never lands.
+        self.fullscreen
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.proxy.send_event(UserEvent::Fullscreen(on));
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.fullscreen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The macOS pointer for a [`ui::DeskCursor`].
+fn cursor_icon(cursor: ui::DeskCursor) -> CursorIcon {
+    match cursor {
+        ui::DeskCursor::Arrow => CursorIcon::Default,
+        ui::DeskCursor::Pointer => CursorIcon::Pointer,
+        ui::DeskCursor::Text => CursorIcon::Text,
+        ui::DeskCursor::ZoomIn => CursorIcon::ZoomIn,
+        ui::DeskCursor::ZoomOut => CursorIcon::ZoomOut,
+    }
 }
 
 impl AppLayout {
@@ -582,6 +630,7 @@ impl AppLayout {
             layout,
             scale: SharedScale::default(),
             launch_update_check: false,
+            window: None,
         }
     }
 }
@@ -775,7 +824,8 @@ fn run_window(
     args: DesktopArgs,
     script: Option<ScriptJob>,
 ) -> Result<()> {
-    let app_layout = AppLayout {
+    let fullscreen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut app_layout = AppLayout {
         launch_update_check: true,
         ..AppLayout::fixed(layout)
     };
@@ -792,6 +842,10 @@ fn run_window(
         .build()
         .context("couldn't start the window event loop")?;
     let proxy = event_loop.create_proxy();
+    app_layout.window = Some(WindowLink {
+        proxy: proxy.clone(),
+        fullscreen: fullscreen.clone(),
+    });
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (sender, input) = input_channel();
     let watch = Arc::new(desktop_script::FrameWatch::default());
@@ -894,6 +948,7 @@ fn run_window(
         ui_scale: scale,
         library: window_library,
         dropped: Vec::new(),
+        fullscreen,
         _proxy: proxy,
         menu: None,
     };
@@ -1181,6 +1236,12 @@ enum UserEvent {
     ScriptDone,
     /// A menu bar item was chosen (its id).
     Menu(String),
+    /// The desktop layout: show this pointer.
+    Cursor(ui::DeskCursor),
+    /// The desktop layout: show or hide the pointer.
+    CursorVisible(bool),
+    /// The desktop layout: enter or leave full screen.
+    Fullscreen(bool),
 }
 
 /// The newest frame not yet presented. Frames replace each other (only the
@@ -1241,6 +1302,8 @@ struct WindowApp {
     /// Files dropped since the event loop last went idle: one drag of
     /// several files is one import.
     dropped: Vec<PathBuf>,
+    /// Whether the window is full screen, shared with the app thread.
+    fullscreen: Arc<std::sync::atomic::AtomicBool>,
     _proxy: EventLoopProxy<UserEvent>,
     /// The desktop layout's menu bar, kept alive while it shows.
     menu: Option<muda::Menu>,
@@ -1432,6 +1495,19 @@ impl WindowApp {
         }
     }
 
+    /// Enter or leave macOS full screen: the window's own Space, as the
+    /// green button does (winit's borderless full screen on macOS is the
+    /// native `toggleFullScreen:`).
+    fn set_fullscreen(&mut self, on: bool) {
+        if let Some(w) = &self.window {
+            w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+            self.fullscreen.store(
+                w.fullscreen().is_some(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     fn exit(&mut self, event_loop: &ActiveEventLoop) {
         self.save_geometry();
         self.exit_requested = true;
@@ -1513,6 +1589,10 @@ impl WindowApp {
         let (Some(dir), Some(window)) = (self.geometry_dir.take(), self.window.as_ref()) else {
             return;
         };
+        // Full screen is the screen's size, not the window's.
+        if window.fullscreen().is_some() {
+            return;
+        }
         let Ok(position) = window.outer_position() else {
             return;
         };
@@ -1788,6 +1868,18 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                 }
                 None => {}
             },
+            UserEvent::Cursor(cursor) => {
+                if let Some(w) = &self.window {
+                    // winit only touches AppKit when the shape changes.
+                    w.set_cursor(cursor_icon(cursor));
+                }
+            }
+            UserEvent::CursorVisible(visible) => {
+                if let Some(w) = &self.window {
+                    w.set_cursor_visible(visible);
+                }
+            }
+            UserEvent::Fullscreen(on) => self.set_fullscreen(on),
         }
     }
 
@@ -1863,6 +1955,11 @@ impl ApplicationHandler<UserEvent> for WindowApp {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(w) = &self.window {
                     self.ui_scale.set(w.scale_factor());
+                    // The green button goes full screen without asking us.
+                    self.fullscreen.store(
+                        w.fullscreen().is_some(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 self.window_resized(event_loop)
             }
@@ -1947,8 +2044,20 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                     ctrl: m.control_key(),
                 };
                 // ⌘W and ⌘Q close; Esc is the app's Back and never quits.
+                // ⌃⌘F is the Mac's full screen, on every screen: the View
+                // menu's Enter Full Screen when the menu bar is up, here
+                // otherwise.
                 if mods.cmd && matches!(code, KeyCode::KeyW | KeyCode::KeyQ) {
                     self.close(event_loop);
+                } else if mods.cmd && mods.ctrl && code == KeyCode::KeyF {
+                    // Never the app's (a ⌘ shortcut would leave the reader).
+                    if self.menu.is_none() {
+                        let on = self
+                            .window
+                            .as_ref()
+                            .is_some_and(|w| w.fullscreen().is_none());
+                        self.set_fullscreen(on);
+                    }
                 } else if let Some(chars) = typed_text(code, text.as_deref(), mods) {
                     for ch in chars {
                         self.send(PointerEvent::Text(ch));
