@@ -31,6 +31,8 @@ use gideon_render::text::{draw_text, measure_text};
 
 use super::*;
 
+pub(super) mod today;
+
 /// Toolbar height, in points.
 const TOOLBAR_PT: f32 = 44.0;
 /// Full sidebar width.
@@ -465,6 +467,8 @@ pub(super) enum Hot {
     Button(usize),
     Chapter(usize),
     MenuRow(usize),
+    /// Something on the desktop Today.
+    Today(today::TodayHit),
 }
 
 /// A toolbar control.
@@ -831,6 +835,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         if self.desk_library_active() {
             let mut canvas = self.compose_desk_library();
+            if self.sheet.is_some() {
+                self.overlay_sheet(&mut canvas);
+            }
+            return Ok(canvas);
+        }
+        if self.desk_today_active() {
+            let mut canvas = self.compose_desk_today();
             if self.sheet.is_some() {
                 self.overlay_sheet(&mut canvas);
             }
@@ -2040,6 +2051,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 if self.desk_library_active() && self.sheet.is_none() {
                     return Routed::Done(self.desk_tap_library(&g, lx, ly));
                 }
+                if self.desk_today_active() && self.sheet.is_none() {
+                    return Routed::Done(self.desk_tap_today(&g, lx, ly));
+                }
                 if self.sheet.is_none() && self.screen_has_nav() && ly >= self.layout.nav_top() {
                     return Routed::Done(Ok(Flow::Continue));
                 }
@@ -2330,10 +2344,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if let Some((_, _, _, action)) = lay.buttons.iter().find(|(r, ..)| r.contains(x, y)) {
             return match (action.clone(), &entry) {
                 (Button::Continue, _) => self.desk_open(&entry),
-                (Button::AllChapters, Entry::Series(card)) => {
-                    let (sheet_entry, series_dir, read_key) = self.series_sheet_parts(card);
-                    self.tap_book_sheet(0, sheet_entry, series_dir, read_key)
-                }
+                (Button::AllChapters, Entry::Series(card)) => self.desk_open_chapters(card),
                 (Button::BookAction(label), Entry::Book(card)) => match card.books.first() {
                     Some(book) => self.book_file_action(book.clone(), Some(&label)),
                     None => Ok(Flow::Continue),
@@ -2385,6 +2396,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
             }
         }
+    }
+
+    /// A series' chapter list (the long-press sheet's first row).
+    pub(super) fn desk_open_chapters(&mut self, card: &SeriesCard) -> Result<Flow> {
+        let (sheet_entry, series_dir, read_key) = self.series_sheet_parts(card);
+        self.tap_book_sheet(0, sheet_entry, series_dir, read_key)
     }
 
     /// What the Kobo's long-press sheet acts on for a series: the chapter a
@@ -2555,6 +2572,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 .find(|(_, r)| r.contains(x, y))
                 .map(|(h, _)| h);
         }
+        if self.desk_today_active() && self.sheet.is_none() && g.content.contains(x, y) {
+            return self
+                .desk_today_hit(g, x - g.content.x, y - g.content.y)
+                .map(Hot::Today);
+        }
         if !self.desk_library_active() || self.sheet.is_some() || !g.content.contains(x, y) {
             return None;
         }
@@ -2623,6 +2645,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 self.render_current(RefreshMode::Partial)?;
             }
+            return Ok(Flow::Continue);
+        }
+        // Today fits the window; nothing to scroll or page.
+        if self.desk_today_active() {
             return Ok(Flow::Continue);
         }
         // A Kobo screen pages rather than scrolls: half a content area of
@@ -2728,16 +2754,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             }
             if key == DeskKey::Enter {
                 // ⌘↵: continue reading, what Today's Continue card opens.
-                return match self.continue_target() {
-                    Some(ContinueTarget::Manga(card)) => self.open_series_card(&card),
-                    Some(ContinueTarget::Book(book, _)) => {
-                        self.open_book_reader(book)?;
-                        Ok(Flow::Continue)
-                    }
-                    None => Ok(Flow::Continue),
-                };
+                return self.desk_resume();
             }
             return Ok(Flow::Continue);
+        }
+        // Return on Today resumes, as the Continue card's button says.
+        if key == DeskKey::Enter && self.desk_today_active() && self.sheet.is_none() {
+            return self.desk_resume();
         }
         // Typing into the Library search.
         if self.desk_library_active() && self.desk.as_ref().is_some_and(|d| d.searching) {
