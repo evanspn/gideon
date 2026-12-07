@@ -48,6 +48,7 @@ jobs:
               - 'Cross.toml'
               - 'ci/**'
               - 'scripts/package-macos.sh'
+              - 'scripts/make-dmg.sh'
               - 'scripts/make-icon.py'
               - '.github/workflows/**'
             shell:
@@ -138,9 +139,10 @@ jobs:
   # The macOS desktop window build (`desktop` feature): fast UI iteration on
   # a Mac. Lints and tests the two crates the feature touches (gideon-app and
   # gideon-device, whose gesture tests now run here too; the rest of the
-  # workspace is platform-neutral and covered by the Linux jobs), renders
-  # the first frame headlessly as a smoke test, and uploads an unsigned
-  # arm64 binary. It exercises none of the Kobo device paths.
+  # workspace is platform-neutral and covered by the Linux jobs), packages
+  # gideon.app and the .dmg, smoke-tests the .dmg the way the release
+  # workflow does (ci/desktop-smoke.sh), and uploads the ad-hoc signed arm64
+  # zip and .dmg. It exercises none of the Kobo device paths.
   desktop:
     name: macOS desktop build
     runs-on: macos-latest
@@ -164,18 +166,6 @@ jobs:
       - name: Build release binary
         if: needs.changes.outputs.code == 'true'
         run: cargo build -p gideon-app --features desktop --release
-      - name: Smoke test (headless first frame)
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          python3 ci/make_fixture.py "$RUNNER_TEMP/Manga"
-          GIDEON_DATA_DIR="$RUNNER_TEMP/data" ./target/release/gideon browse \
-            --library "$RUNNER_TEMP/Manga" --screenshot "$RUNNER_TEMP/first-frame.png"
-          sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/first-frame.png" | tee "$RUNNER_TEMP/dims.txt"
-          grep -q 'pixelWidth: 1264' "$RUNNER_TEMP/dims.txt"
-          grep -q 'pixelHeight: 1680' "$RUNNER_TEMP/dims.txt"
-          # The right size is not enough: a blank (one-colour) frame passes
-          # that. Require real content.
-          python3 ci/png_colors.py "$RUNNER_TEMP/first-frame.png" --min 16
       # No --library and nothing known: the managed default library is
       # created (and stored) without a prompt, under a scratch HOME.
       - name: Default library (no --library)
@@ -188,29 +178,40 @@ jobs:
           test -d "$home/Documents/gideon/Manga"
           test -d "$home/Documents/gideon/Books"
           grep -qx "$home/Documents/gideon/Manga" "$RUNNER_TEMP/data-default/desktop-library"
-      # Drive the real app headlessly through scripted taps, swipes and keys
-      # (ci/desktop-e2e/*.gdscript), each against a fresh fixture library.
-      - name: Desktop e2e scripts (headless)
-        if: needs.changes.outputs.code == 'true'
-        run: ci/desktop-e2e/run.sh target/release/gideon "$RUNNER_TEMP/desktop-e2e"
-      - uses: actions/upload-artifact@v4
-        if: failure() && needs.changes.outputs.code == 'true'
-        with:
-          name: desktop-e2e-shots
-          path: ${{ runner.temp }}/desktop-e2e
-          if-no-files-found: ignore
-      - name: Package gideon.app
+      # gideon.app, its zip and the drag-to-install .dmg (the binary is
+      # already built above, so this is packaging only).
+      - name: Package gideon.app and the .dmg
         if: needs.changes.outputs.code == 'true'
         run: |
           scripts/package-macos.sh "$RUNNER_TEMP/dist"
-          codesign --verify --deep --strict "$RUNNER_TEMP/dist/gideon.app"
-          plutil -lint "$RUNNER_TEMP/dist/gideon.app/Contents/Info.plist"
           unzip -l "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.zip"
+      # The same smoke test every release's .dmg must pass
+      # (ci/desktop-smoke.sh): verify and mount the image, copy the app out,
+      # codesign/plist checks, the headless first frame (1264x1680, not
+      # blank) and every ci/desktop-e2e script on the BUNDLED binary, then a
+      # real `open` launch under a scratch HOME. The first-frame and e2e
+      # checks used to run on target/release/gideon; the bundle holds the
+      # same build, so they run once, here, against what users get.
+      - name: Smoke-test the .dmg
+        if: needs.changes.outputs.code == 'true'
+        run: ci/desktop-smoke.sh "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.dmg" "$RUNNER_TEMP/desktop-smoke"
+      - uses: actions/upload-artifact@v4
+        if: failure() && needs.changes.outputs.code == 'true'
+        with:
+          name: desktop-smoke
+          path: ${{ runner.temp }}/desktop-smoke
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: needs.changes.outputs.code == 'true'
         with:
           name: gideon-desktop-macos-arm64
           path: ${{ runner.temp }}/dist/gideon-desktop-macos-arm64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          name: gideon-desktop-macos-arm64-dmg
+          path: ${{ runner.temp }}/dist/gideon-desktop-macos-arm64.dmg
           if-no-files-found: error
 
   installer:
