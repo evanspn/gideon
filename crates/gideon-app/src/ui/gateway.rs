@@ -520,7 +520,10 @@ impl SourceGateway for AidokuGateway {
         // binary: anywhere else that leaves a binary that cannot exec. The
         // desktop UI never offers updates; this is the last line.
         if cfg!(all(feature = "desktop", not(feature = "kobo"))) {
-            anyhow::bail!("Updates are Kobo-only — rebuild from source.");
+            anyhow::bail!(
+                "Updates are Kobo-only — download the newest .dmg from \
+                 github.com/evanspn/gideon/releases."
+            );
         }
 
         let Some(release) = latest_release()? else {

@@ -54,6 +54,7 @@ jobs:
             shell:
               - 'installer/**'
               - 'ci/**'
+              - 'scripts/*.sh'
               - '.github/workflows/**'
             # The dashboard and the serverless functions it calls. Note what
             # is NOT here: crates/**. A Kobo change cannot break a static
@@ -231,7 +232,11 @@ jobs:
       # lint below fails with command-not-found, which is loud and obvious.
       - name: Lint shell scripts
         if: needs.changes.outputs.shell == 'true'
-        run: shellcheck installer/install.sh installer/gideon-launch.sh installer/nickelmenu.sh ci/installer_test.sh ci/nickelmenu_test.sh ci/launch_nm_test.sh ci/qemu_integration.sh
+        run: >-
+          shellcheck installer/install.sh installer/gideon-launch.sh installer/nickelmenu.sh
+          ci/installer_test.sh ci/nickelmenu_test.sh ci/launch_nm_test.sh ci/qemu_integration.sh
+          ci/desktop-smoke.sh ci/desktop-e2e/run.sh
+          scripts/package-macos.sh scripts/make-dmg.sh scripts/install-macos.sh scripts/desktop.sh
       - name: Run installer test suite
         if: needs.changes.outputs.shell == 'true'
         run: |

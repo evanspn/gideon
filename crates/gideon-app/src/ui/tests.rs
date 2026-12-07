@@ -5911,7 +5911,13 @@ fn a_build_without_updates_never_checks_stages_or_installs_one() {
     };
     assert_eq!(title, "Updates");
     assert!(body.contains("Kobo-only"), "{body}");
-    assert!(body.contains("rebuild from source"), "{body}");
+    // Points a .dmg user at the releases page, not only at a rebuild.
+    assert!(
+        body.contains("github.com/evanspn/gideon/releases"),
+        "{body}"
+    );
+    assert!(body.contains(".dmg"), "{body}");
+    assert!(body.contains("rebuild"), "{body}");
     assert_eq!(app.gateway().update_checks.get(), 0, "never checked");
     assert_eq!(app.gateway().installs.get(), 0, "never installed");
 

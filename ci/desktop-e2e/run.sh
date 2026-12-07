@@ -8,7 +8,7 @@
 # each other's state. Shots go to <out-dir>/<script>/. Exits non-zero if
 # any script fails.
 set -u
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../.." || exit 1
 
 bin="${1:-target/release/gideon}"
 out="${2:-${TMPDIR:-/tmp}/gideon-desktop-e2e}"
@@ -19,7 +19,7 @@ failed=""
 for script in ci/desktop-e2e/*.gdscript; do
     name="$(basename "$script" .gdscript)"
     python3 ci/make_fixture.py "$work/$name/Manga" >/dev/null
-    rm -rf "$out/$name"
+    rm -rf "${out:?}/$name"
     echo "== $name"
     if ! GIDEON_DATA_DIR="$work/$name/data" "$bin" browse \
         --library "$work/$name/Manga" --headless \
