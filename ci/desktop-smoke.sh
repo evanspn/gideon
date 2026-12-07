@@ -2,7 +2,8 @@
 # Smoke-test a gideon desktop disk image the way a user installs it.
 #
 #   ci/desktop-smoke.sh path/to/gideon.dmg [out-dir] [--expect-version X.Y.Z]
-#                       [--expect-notarized]
+#                       [--expect-notarized] [--checks-only]
+#                       [--expect-app-sha256 HASH]
 #
 # 1. hdiutil verify, then mount read-only at a private mountpoint;
 # 2. the volume holds gideon.app and an Applications -> /Applications link;
@@ -23,6 +24,13 @@
 # the hardened runtime and `spctl -t exec` reports it as
 # "source=Notarized Developer ID".
 #
+# Every run writes <out-dir>/app.sha256: a hash over the copied app's files
+# (paths and contents). --expect-app-sha256 fails unless the app matches it,
+# and --checks-only stops after steps 1-4 (and the notarization checks). The
+# release workflow uses the pair to run the slow steps 5-6 on a copy of the
+# .dmg while Apple notarizes the original, then re-checks the stapled
+# original quickly and proves it holds the very app that was exercised.
+#
 # Used by CI's macOS job and the release workflow. Exits non-zero on the
 # first failure; the mount, the launched app and the scratch files are
 # cleaned up either way, and screenshots and logs stay in out-dir
@@ -30,12 +38,14 @@
 set -u
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 
-dmg="" out="" expect_version="" expect_notarized=""
+dmg="" out="" expect_version="" expect_notarized="" checks_only="" expect_app_sha=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --expect-version) expect_version="${2:?--expect-version needs a value}"; shift 2 ;;
         --expect-notarized) expect_notarized=1; shift ;;
-        -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --checks-only) checks_only=1; shift ;;
+        --expect-app-sha256) expect_app_sha="${2:?--expect-app-sha256 needs a value}"; shift 2 ;;
+        -h|--help) sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "desktop-smoke: unknown option $1" >&2; exit 2 ;;
         *)
             if [ -z "$dmg" ]; then dmg="$1"
@@ -45,7 +55,7 @@ while [ $# -gt 0 ]; do
             shift ;;
     esac
 done
-[ -n "$dmg" ] || { echo "usage: ci/desktop-smoke.sh path/to/gideon.dmg [out-dir] [--expect-version X.Y.Z] [--expect-notarized]" >&2; exit 2; }
+[ -n "$dmg" ] || { echo "usage: ci/desktop-smoke.sh path/to/gideon.dmg [out-dir] [--expect-version X.Y.Z] [--expect-notarized] [--checks-only] [--expect-app-sha256 HASH]" >&2; exit 2; }
 [ -f "$dmg" ] || { echo "desktop-smoke: no such file: $dmg" >&2; exit 2; }
 dmg="$(cd "$(dirname "$dmg")" && pwd)/$(basename "$dmg")"
 out="${out:-${TMPDIR:-/tmp}/gideon-desktop-smoke}"
@@ -164,6 +174,25 @@ if [ -n "$expect_notarized" ]; then
     cat "$out/spctl-app.log"
     grep -q 'source=Notarized Developer ID' "$out/spctl-app.log" ||
         die "spctl does not report gideon.app as 'source=Notarized Developer ID'"
+fi
+
+step "app content hash"
+# Relative paths and contents of every file in the bundle, in a fixed order.
+app_sha="$(cd "$app" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do
+    printf '%s  ' "$f"
+    shasum -a 256 < "$f" | cut -d' ' -f1
+done | shasum -a 256 | cut -d' ' -f1)"
+[ -n "$app_sha" ] || die "could not hash gideon.app"
+echo "$app_sha" > "$out/app.sha256"
+echo "gideon.app content sha256: $app_sha"
+if [ -n "$expect_app_sha" ]; then
+    [ "$app_sha" = "$expect_app_sha" ] ||
+        die "gideon.app differs from the expected one (sha256 $app_sha, expected $expect_app_sha)"
+fi
+
+if [ -n "$checks_only" ]; then
+    echo "--checks-only: skipping the first frame, the e2e scripts and the app launch"
+    exit 0
 fi
 
 step "headless first frame (bundled binary)"
