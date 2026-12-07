@@ -98,6 +98,10 @@ pub enum UiEvent {
     /// A plain key's character arrives as a [`DeskKey::Char`], because it
     /// is also a shortcut where no field has the keyboard.
     Text { ch: char },
+    /// Desktop layout only: files dropped on the window were copied into
+    /// the library, `manga` CBZs and `books` EPUBs or PDFs. The window does
+    /// the copying (off the UI thread); the app shows what arrived.
+    Imported { manga: u32, books: u32 },
 }
 
 /// A key on a desktop keyboard ([`UiEvent::Key`]).

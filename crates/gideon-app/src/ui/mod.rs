@@ -2199,7 +2199,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     | UiEvent::Scroll { .. }
                     | UiEvent::Key { .. }
                     | UiEvent::Appearance { .. }
-                    | UiEvent::Text { .. },
+                    | UiEvent::Text { .. }
+                    | UiEvent::Imported { .. },
                 ) => {}
             }
             if !in_motion {
@@ -2377,6 +2378,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // A text selection belongs to the page it was made on: any change of
         // screen ends it, so it can never be picked up again later.
         self.selection = None;
+        if let Some(desk) = self.desk.as_mut() {
+            if !desk.going_forward {
+                desk.forward.clear();
+            }
+        }
         self.stack.push(screen);
         self.render_current(RefreshMode::Full)
     }
@@ -3053,6 +3059,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         self.stack.truncate(1);
         self.stack[0] = screen;
+        if let Some(desk) = self.desk.as_mut() {
+            desk.forward.clear();
+        }
         self.render_current(RefreshMode::Full)
     }
 
@@ -7299,7 +7308,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         | UiEvent::Hover { .. }
                         | UiEvent::ContextClick { .. }
                         | UiEvent::Scroll { .. }
-                        | UiEvent::Appearance { .. },
+                        | UiEvent::Appearance { .. }
+                        | UiEvent::Imported { .. },
                     ) => {}
                     Ok(UiEvent::LongPress { x, y }) => {
                         if reader.panel_zoom_active() {

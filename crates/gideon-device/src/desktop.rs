@@ -160,6 +160,8 @@ pub enum PointerEvent {
     /// Desktop layout: a character of typed text (an input method's
     /// commit), passed through as [`UiEvent::Text`].
     Text(char),
+    /// Desktop layout: dropped files were imported ([`UiEvent::Imported`]).
+    Imported { manga: u32, books: u32 },
 }
 
 /// The window's end of the input channel. Cheap to clone; dropping every
@@ -267,6 +269,9 @@ impl DesktopInput {
             }
             PointerEvent::Text(ch) => {
                 self.pending.push_back(UiEvent::Text { ch });
+            }
+            PointerEvent::Imported { manga, books } => {
+                self.pending.push_back(UiEvent::Imported { manga, books });
             }
             PointerEvent::Resize { width, height } => {
                 // The newest size replaces any still waiting: the app lays
