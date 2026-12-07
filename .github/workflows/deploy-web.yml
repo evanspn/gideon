@@ -78,7 +78,7 @@ jobs:
           # whether this job deployed them or the Git integration did. The
           # retry window is generous because an integration deploy starts on
           # its own schedule, not ours.
-          for f in app.js styles.css index.html; do
+          for f in app.js styles.css tokens.css theme.js index.html; do
             ok=false
             for attempt in $(seq 1 20); do
               code=$(curl -s -o "/tmp/live_$f" -w "%{http_code}" "https://gideon-sync.vercel.app/$f")

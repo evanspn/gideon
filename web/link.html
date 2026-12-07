@@ -2,24 +2,47 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>gideon — link a computer</title>
+    <link rel="preload" href="./fonts/dejavu-sans.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="./tokens.css" />
     <link rel="stylesheet" href="./styles.css" />
+    <script src="./theme.js"></script>
   </head>
   <body>
-    <main class="app">
-      <div class="head"><div class="brand">gideon <span>· link a computer</span></div></div>
-      <div class="card">
-        <h1>Link a computer</h1>
-        <p>
-          Give another machine (like the gideon CLI/MCP on your computer) access to this
-          account <b>without typing your password on it</b>. Paste the pairing code the
-          computer showed you; you'll get back an encrypted link code that only that
-          computer can read.
-        </p>
-        <div id="link-body"></div>
+    <div class="shell">
+      <header class="tbar">
+        <a class="tb-brand" href="./" aria-label="gideon"><span class="mk"></span><b>gideon</b></a>
+        <h1 class="crumb"><b>Link a computer</b></h1>
+        <div class="sp"></div>
+      </header>
+      <div class="body">
+        <nav class="sb" aria-label="Sections">
+          <div class="sb-g">Read</div>
+          <a class="sb-i" href="./#today" title="Today"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg><span class="lb">Today</span></a>
+          <a class="sb-i" href="./#stats" title="Stats"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/></svg><span class="lb">Stats</span></a>
+          <a class="sb-i" href="./#library" title="Library"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 4v16M12 5l4 15M17 4l3 16"/></svg><span class="lb">Library</span></a>
+          <div class="sb-g">Find</div>
+          <a class="sb-i" href="./#discover" title="Discover"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg><span class="lb">Discover</span></a>
+          <div class="sb-g">Kobo</div>
+          <a class="sb-i" href="./#send" title="Send to Kobo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3M7 8l5-5 5 5M4 14v6h16v-6"/></svg><span class="lb">Send to Kobo</span></a>
+          <a class="sb-i" href="./#catalogues" title="Catalogues"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13"/><rect x="3" y="5" width="2" height="2"/><rect x="3" y="11" width="2" height="2"/><rect x="3" y="17" width="2" height="2"/></svg><span class="lb">Catalogues</span></a>
+          <div class="sb-g">Account</div>
+          <a class="sb-i" href="./#mal" title="MyAnimeList"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg><span class="lb">MyAnimeList</span></a>
+          <a class="sb-i on" href="./link.html" title="Link a computer" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="5" width="15" height="10"/><path d="M2 19h20"/></svg><span class="lb">Link a computer</span></a>
+        </nav>
+        <main class="main"><div class="content"><div class="narrow-page">
+          <section class="sec">
+            <div class="sh"><span class="mk"></span><span>Link a computer</span></div>
+            <p class="lead">Give another machine (the gideon CLI or MCP on your computer) access to this account <b>without typing your password on it</b>. Paste the pairing code the computer showed you; you get back an encrypted link code only that computer can read.</p>
+            <div id="link-body"></div>
+          </section>
+        </div></div></main>
       </div>
-    </main>
+      <nav class="navbar" aria-label="Sections">
+        <a href="./#today">Today</a><a href="./#stats">Stats</a><a href="./#library">Library</a><a href="./#discover">Discover</a>
+      </nav>
+    </div>
     <script type="module">
       const $ = (id) => document.getElementById(id);
       const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
@@ -28,15 +51,15 @@
 
       if (!session?.refresh_token) {
         $("link-body").innerHTML =
-          `<div class="note">You're not signed in on this device. <a href="./index.html">Sign in first</a>, then come back to this page.</div>`;
+          `<div class="note err">You're not signed in on this device. <a href="./index.html">Sign in first</a>, then come back to this page.</div>`;
       } else {
         $("link-body").innerHTML = `
-          <div class="stack">
-            <input type="text" id="pairing" placeholder="Pairing code from the computer" autocomplete="off"
-              autocapitalize="none" spellcheck="false" />
-          </div>
-          <div class="field actions"><button class="primary" id="make">Create link code</button></div>
-          <div class="note" id="out"></div>`;
+          <div class="form">
+            <div class="field"><label for="pairing">Pairing code</label>
+              <div class="inline"><input class="input mono" type="text" id="pairing" placeholder="Pairing code from the computer" autocomplete="off"
+                autocapitalize="none" spellcheck="false" /><button class="btn acc" id="make">Create link code</button></div></div>
+            <div id="out" role="status"></div>
+          </div>`;
         $("make").addEventListener("click", async () => {
           const out = $("out");
           try {
@@ -57,16 +80,15 @@
             const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, payload);
             const ephPub = await crypto.subtle.exportKey("spki", eph.publicKey);
             const blob = btoa(JSON.stringify({ e: b64(ephPub), i: b64(iv), c: b64(ct) }));
-            out.innerHTML = `Link code created — copy it and give it to the computer:<br/>
-              <code style="display:block;word-break:break-all;user-select:all;-webkit-user-select:all;
-                background:var(--track);border-radius:8px;padding:10px;margin:10px 0">${blob}</code>
-              <button class="primary" id="copy">Copy link code</button>`;
+            out.innerHTML = `<div class="form"><div class="note">Link code created. Copy it into the computer:</div>
+              <div class="code">${blob}</div>
+              <div class="btns"><button class="btn" id="copy">Copy link code</button><span class="hint" style="margin:0">Your password never leaves this page.</span></div></div>`;
             $("copy").addEventListener("click", async () => {
               await navigator.clipboard.writeText(blob).catch(() => {});
               $("copy").textContent = "Copied ✓";
             });
           } catch (e) {
-            out.textContent = "That pairing code doesn't look right — paste it exactly as the computer showed it.";
+            out.innerHTML = `<div class="note err">That pairing code doesn't look right — paste it exactly as the computer showed it.</div>`;
           }
         });
       }

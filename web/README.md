@@ -83,9 +83,36 @@ Live at **https://gideon-sync.vercel.app**.
 
 ## Stack
 
-Plain static files — `index.html`, `app.js`, `styles.css`. No build step and no
-SDK: `app.js` talks to Supabase's Auth + REST endpoints with plain `fetch`, so
-there's no CDN dependency at runtime.
+Plain static files — `index.html`, `app.js`, `tokens.css`, `styles.css`,
+`theme.js`. No build step and no SDK: `app.js` talks to Supabase's Auth + REST
+endpoints with plain `fetch`, so there's no CDN dependency at runtime.
+
+## Design
+
+The site wears the desktop app's design system: the toolbar and source-list
+sidebar (an icon rail from 640px, a Kobo-style bottom nav bar on phones),
+wash section headers with the accent block, library rows, flat square
+buttons, compact fields, the heatmap and the sheets. Class names follow the
+app's `draw_*` functions (`.sh` = `draw_section_header`, `.lrow` =
+`draw_library_row`, `.sheet` = `draw_sheet`, …).
+
+* **Colours live only in `tokens.css`** — the Ink & Rust profile in light,
+  and dark as each light value through the desktop's dark mapping.
+  `styles.css` uses `var(--…)` for every colour; `tests/shell.spec.js` fails
+  on a raw hex or rgb() value there.
+* **Appearance** is System / Light / Dark (account sheet), stored per browser
+  as `gideon.theme`; System leaves `data-theme` off and follows
+  `prefers-color-scheme`. `theme.js` applies it in `<head>`, before paint.
+* **Font**: DejaVu Sans, as on the device and the desktop app, self-hosted
+  from `fonts/` as a Latin-subset woff2 (regular + bold, ~45 KB together),
+  with Verdana and system fallbacks. Licence: `fonts/DEJAVU-LICENSE`
+  (Bitstream Vera / DejaVu; subsetting keeps the name free of "Bitstream"
+  and "Vera", as the licence requires). Regenerate with fontTools:
+  `pyftsubset crates/gideon-render/assets/DejaVuSans.ttf --flavor=woff2
+  --layout-features=kern,liga --unicodes=U+0020-007E,U+00A0-00FF,…`.
+* **Library inspector**: at 1200px and up the list view selects a row into
+  an inspector (click), and a double-click or Enter opens the reader; below
+  that a tap expands the chapter list, as before.
 
 ## Deploy (Vercel)
 

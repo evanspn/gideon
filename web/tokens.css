@@ -1,0 +1,72 @@
+/* gideon web colour tokens.
+   Light = gideon_render::widgets::Theme::INK_RUST + the desktop shell's greys
+   (crates/gideon-app/src/ui/desk.rs). Dark = each light value run through the
+   desktop's dark mapping (ui/desk/appearance.rs: dark_color = lightness flip,
+   then laid onto #1C1C1E..#E8E8E8), so web and app agree.
+   Covers and page images are pictures: they are never remapped.
+
+   This is the ONLY file in web/ allowed to hold raw colours (tests/tokens.spec.js
+   fails on a hex value anywhere else). Values match the approved design
+   (designs/gideon-web-rework); a generator in gideon-render is to take over
+   writing this file once the desktop dark theme lands. */
+:root {
+  color-scheme: light;
+
+  /* paper and ink */
+  --paper: #FFFFFF;          /* WHITE: window and page background */
+  --ink: #000000;            /* INK: all text, every size */
+  --muted: #444444;          /* MUTED: secondary text */
+  --group: #555555;          /* GROUP: sidebar group labels, field labels */
+  --placeholder: #888888;    /* FieldColors.placeholder */
+  --frame: #000000;          /* structural edges: toolbar, sidebar, sheet top, button borders */
+  --rule: #CCCCCC;           /* RULE: hairlines, field border, progress track */
+  --row-rule: #E3E3E3;       /* ROW_RULE: between list rows */
+  --track: #D8D8D8;          /* slider track */
+
+  /* accent (profile: Ink & Rust) */
+  --accent: #A85F38;         /* Theme.accent = .bar = .label */
+  --accent-ink: #FFFFFF;     /* text on an accent fill */
+  --accent-press: #8F4F2D;   /* hover/pressed accent button */
+  --wash: #F2E7E2;           /* Theme::accent_wash(): accent mixed 85% to paper */
+  --hover: #FAF4F1;          /* row hover */
+  --star: #B08A2E;           /* score marker */
+  --status: #4C7A55;
+  --status-tint: #DBE7DD;    /* reading-status chip */
+  --genre: #3F6B8C;
+  --genre-tint: #DAE4EB;     /* genre chip */
+  --danger: #9B3B2A;
+
+  /* heatmap (heatmap::Palette::INK_RUST, levels 0..4) */
+  --heat-0: #EEEEEE; --heat-1: #DCC9A6; --heat-2: #C9A86B; --heat-3: #A85F38; --heat-4: #6C3F24;
+
+  /* pictures: placeholder cover and the reader's page ground (never remapped) */
+  --cover-ph: #6E6E6E; --cover-ph-ink: #FFFFFF; --page: #FFFFFF;
+
+  --scrim: rgba(0, 0, 0, .18);
+  --shadow: rgba(0, 0, 0, .18);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #1C1C1E; --ink: #E8E8E8; --muted: #B2B2B2; --group: #A4A4A5;
+    --placeholder: #7B7B7C; --frame: #E8E8E8; --rule: #454546; --row-rule: #323234; --track: #3B3B3D;
+    --accent: #BB8163; --accent-ink: #1C1C1E; --accent-press: #C49177; --wash: #332A28; --hover: #272222;
+    --star: #C3A55D; --status: #86AB8E; --status-tint: #2F3933; --genre: #789BB6; --genre-tint: #2C343B;
+    --danger: #C67A6D;
+    --heat-0: #2A2A2B; --heat-1: #63543A; --heat-2: #927849; --heat-3: #BB8163; --heat-4: #CBA792;
+    --scrim: rgba(0, 0, 0, .45);
+    --shadow: rgba(0, 0, 0, .5);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #1C1C1E; --ink: #E8E8E8; --muted: #B2B2B2; --group: #A4A4A5;
+  --placeholder: #7B7B7C; --frame: #E8E8E8; --rule: #454546; --row-rule: #323234; --track: #3B3B3D;
+  --accent: #BB8163; --accent-ink: #1C1C1E; --accent-press: #C49177; --wash: #332A28; --hover: #272222;
+  --star: #C3A55D; --status: #86AB8E; --status-tint: #2F3933; --genre: #789BB6; --genre-tint: #2C343B;
+  --danger: #C67A6D;
+  --heat-0: #2A2A2B; --heat-1: #63543A; --heat-2: #927849; --heat-3: #BB8163; --heat-4: #CBA792;
+  --scrim: rgba(0, 0, 0, .45);
+  --shadow: rgba(0, 0, 0, .5);
+}
