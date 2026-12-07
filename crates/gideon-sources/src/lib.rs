@@ -19,7 +19,7 @@ pub mod update;
 
 pub use cleanup::{plan_finished_cleanup, run_finished_cleanup, CleanupCandidate, CleanupSummary};
 pub use download::pages_to_cbz;
-pub use fetch::{FakeFetcher, Fetcher, UreqFetcher};
+pub use fetch::{FakeFetcher, FetchPolicy, Fetcher, UreqFetcher};
 pub use list::{
     parse_source_list, resolve_icon_url, resolve_package_url, SourceInformation, SourceLists,
     DEFAULT_SOURCE_LISTS,
