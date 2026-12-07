@@ -5,8 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a PR makes the run for the previous push moot; cancel it
+# rather than let both queue for runners (the macOS one especially). Pushes
+# to main are never cancelled: each merge gets its own complete run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  # No debuginfo for CI's dev/test builds: nobody attaches a debugger to a
+  # runner, panics still print file:line, and it roughly halves the target/
+  # directory every job caches, restores and links.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # fontconfig is linked via dlopen at runtime (bobo's recipe); no dev
   # headers needed at build time on any platform.
   RUST_FONTCONFIG_DLOPEN: "on"
@@ -22,11 +33,32 @@ env:
 # something worth reading, not something to raise.
 
 jobs:
-  # Which parts of the tree changed. Heavy jobs still RUN on every PR so the
-  # required status checks always report — they just skip their expensive
-  # steps when nothing they cover was touched. Filtering the jobs away
-  # instead would leave required checks permanently pending and block the
-  # merge, which is the classic way this optimisation backfires.
+  # Which parts of the tree changed, and for which product. Since the macOS
+  # desktop app joined the Kobo binary, most PRs touch only one of them:
+  #
+  #   kobo     anything that can change the armv7 Kobo binary, its CLI or
+  #            the Linux test suite: all code EXCEPT the desktop-only files
+  #            below. Gates the Linux tests, the CLI smoke and the armv7
+  #            cross-build.
+  #   desktop  anything that can change the macOS app: all code EXCEPT the
+  #            Kobo-only device files (cfg'd out of every non-Kobo build).
+  #            Gates the macOS job.
+  #   code     any code at all: formatting and Clippy (both feature sets)
+  #            always run. Clippy --features kobo type-checks exactly what
+  #            the armv7 build compiles, which is what lets a desktop-only PR
+  #            skip the cross-build: ui/desk.rs IS compiled into the Kobo
+  #            binary (it is only switched off at runtime), so it must keep
+  #            compiling with the Kobo feature set.
+  #
+  # Shared code (gideon-core, -render, -sources, -sync, the rest of
+  # gideon-app and gideon-device), Cargo.toml/lock and this workflow match
+  # both, so they run everything.
+  #
+  # The REQUIRED checks (Format & Clippy, Tests, CLI smoke test,
+  # Cross-check, Installer tests; see the "Checks Must Pass" ruleset) still
+  # RUN on every PR and only skip their expensive steps, so they always
+  # report. The macOS and web jobs are not required, so they skip at the job
+  # level, which also saves the macOS runner's one-minute billing minimum.
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
@@ -34,7 +66,10 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
       shell: ${{ steps.filter.outputs.shell }}
+      installer: ${{ steps.filter.outputs.installer }}
       web: ${{ steps.filter.outputs.web }}
+      kobo: ${{ steps.product.outputs.kobo }}
+      desktop: ${{ steps.product.outputs.desktop }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
@@ -51,10 +86,19 @@ jobs:
               - 'scripts/make-dmg.sh'
               - 'scripts/make-icon.py'
               - '.github/workflows/**'
+            # Every shell script, Kobo or macOS: shellcheck lints them all.
             shell:
               - 'installer/**'
               - 'ci/**'
               - 'scripts/*.sh'
+              - '.github/workflows/**'
+            # What the installer test suite exercises. A desktop script
+            # change gets shellcheck, not the Kobo installer suite.
+            installer:
+              - 'installer/**'
+              - 'ci/installer_test.sh'
+              - 'ci/nickelmenu_test.sh'
+              - 'ci/launch_nm_test.sh'
               - '.github/workflows/**'
             # The dashboard and the serverless functions it calls. Note what
             # is NOT here: crates/**. A Kobo change cannot break a static
@@ -64,6 +108,29 @@ jobs:
               - 'api/**'
               - 'vercel.json'
               - '.github/workflows/**'
+      # Product filters. predicate-quantifier "every": a changed file counts
+      # only if it matches EVERY pattern of the filter, i.e. it is in the
+      # first set and none of the "!" exclusions. The filter is true if any
+      # changed file counts. Keep the desktop-only list in step with
+      # post-merge.yml's paths-ignore.
+      - uses: dorny/paths-filter@v4
+        id: product
+        with:
+          predicate-quantifier: every
+          filters: |
+            kobo:
+              - '{crates/**,Cargo.toml,Cargo.lock,Cross.toml,ci/make_fixture.py,.github/workflows/**}'
+              - '!crates/gideon-app/src/desktop.rs'
+              - '!crates/gideon-app/src/desktop_script.rs'
+              - '!crates/gideon-app/src/desktop/**'
+              - '!crates/gideon-app/src/ui/desk.rs'
+              - '!crates/gideon-app/src/ui/desk/**'
+              - '!crates/gideon-app/src/ui/tests/desk_*.rs'
+              - '!crates/gideon-device/src/desktop.rs'
+            desktop:
+              - '{crates/**,Cargo.toml,Cargo.lock,ci/desktop-e2e/**,ci/desktop-smoke.sh,ci/png_colors.py,scripts/package-macos.sh,scripts/make-dmg.sh,scripts/make-icon.py,.github/workflows/**}'
+              - '!crates/gideon-device/src/kobo.rs'
+              - '!crates/gideon-device/src/kobo_input.rs'
 
   lint:
     name: Format & Clippy
@@ -80,6 +147,11 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.code == 'true'
+        with:
+          # Only main writes caches; PRs restore main's. PR-scoped caches
+          # (up to 0.9 GB each) were pushing the repo past its 10 GB cache
+          # quota and evicting main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         if: needs.changes.outputs.code == 'true'
         run: cargo fmt --all -- --check
@@ -98,16 +170,18 @@ jobs:
     needs: changes
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run tests
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
         run: cargo test --workspace
       - name: Run tests (kobo feature)
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
         run: cargo test --workspace --features gideon-app/kobo
 
   smoke:
@@ -118,16 +192,18 @@ jobs:
     needs: changes
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
         run: cargo build --workspace
       - name: Generate a CBZ fixture and exercise the CLI
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
         run: |
           python3 ci/make_fixture.py /tmp/manga
           ./target/debug/gideon info "/tmp/manga/Sample Manga/vol1.cbz"
@@ -149,28 +225,32 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 25
     needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    # The packaged app here is a CI build, not the release: release.yml
+    # builds and smoke-tests the shipped .dmg with the full release profile.
+    # Here thin LTO with one codegen unit only slows the e2e loop (the
+    # release build was 100s of the job), so build with parallel codegen and
+    # no LTO: still opt-level 3, still the same code.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.code == 'true'
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.changes.outputs.code == 'true'
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.code == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy (desktop feature)
-        if: needs.changes.outputs.code == 'true'
         run: cargo clippy -p gideon-app -p gideon-device --all-targets --features gideon-app/desktop -- -D warnings
       - name: Run tests (desktop feature)
-        if: needs.changes.outputs.code == 'true'
         run: cargo test -p gideon-device -p gideon-app --features gideon-app/desktop
       - name: Build release binary
-        if: needs.changes.outputs.code == 'true'
         run: cargo build -p gideon-app --features desktop --release
       # No --library and nothing known: the managed default library is
       # created (and stored) without a prompt, under a scratch HOME.
       - name: Default library (no --library)
-        if: needs.changes.outputs.code == 'true'
         run: |
           home="$RUNNER_TEMP/home"
           mkdir -p "$home"
@@ -182,7 +262,6 @@ jobs:
       # gideon.app, its zip and the drag-to-install .dmg (the binary is
       # already built above, so this is packaging only).
       - name: Package gideon.app and the .dmg
-        if: needs.changes.outputs.code == 'true'
         run: |
           scripts/package-macos.sh "$RUNNER_TEMP/dist"
           unzip -l "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.zip"
@@ -192,24 +271,21 @@ jobs:
       # blank) and every ci/desktop-e2e script on the BUNDLED binary, then a
       # real `open` launch under a scratch HOME. The first-frame and e2e
       # checks used to run on target/release/gideon; the bundle holds the
-      # same build, so they run once, here, against what users get.
+      # same build, so they run once, here, against the bundled app.
       - name: Smoke-test the .dmg
-        if: needs.changes.outputs.code == 'true'
         run: ci/desktop-smoke.sh "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.dmg" "$RUNNER_TEMP/desktop-smoke"
       - uses: actions/upload-artifact@v7
-        if: failure() && needs.changes.outputs.code == 'true'
+        if: failure()
         with:
           name: desktop-smoke
           path: ${{ runner.temp }}/desktop-smoke
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v7
-        if: needs.changes.outputs.code == 'true'
         with:
           name: gideon-desktop-macos-arm64
           path: ${{ runner.temp }}/dist/gideon-desktop-macos-arm64.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
-        if: needs.changes.outputs.code == 'true'
         with:
           name: gideon-desktop-macos-arm64-dmg
           path: ${{ runner.temp }}/dist/gideon-desktop-macos-arm64.dmg
@@ -238,7 +314,7 @@ jobs:
           ci/desktop-smoke.sh ci/desktop-e2e/run.sh
           scripts/package-macos.sh scripts/make-dmg.sh scripts/install-macos.sh scripts/desktop.sh
       - name: Run installer test suite
-        if: needs.changes.outputs.shell == 'true'
+        if: needs.changes.outputs.installer == 'true'
         run: |
           ./ci/installer_test.sh
           ./ci/nickelmenu_test.sh
@@ -254,26 +330,22 @@ jobs:
     # Slowest observed: 26s of tests, plus the browser download.
     timeout-minutes: 12
     needs: changes
+    if: needs.changes.outputs.web == 'true'
     defaults:
       run:
         working-directory: web
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.web == 'true'
       - uses: actions/setup-node@v7
-        if: needs.changes.outputs.web == 'true'
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Install dependencies
-        if: needs.changes.outputs.web == 'true'
         run: npm ci
       - name: Install Chromium
-        if: needs.changes.outputs.web == 'true'
         run: npx playwright install --with-deps chromium
       - name: Serverless function tests
-        if: needs.changes.outputs.web == 'true'
         run: npm run test:api
       # --ignore-snapshots on purpose: .gitignore excludes *.png repo-wide,
       # so the visual baselines are a local-and-macOS affair and a runner has
@@ -281,7 +353,6 @@ jobs:
       # error states — runs. Drop the flag the day the baselines are
       # committed for linux.
       - name: Browser tests
-        if: needs.changes.outputs.web == 'true'
         run: npx playwright test --ignore-snapshots
 
   kobo-cross:
@@ -292,18 +363,20 @@ jobs:
     needs: changes
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
         with:
           targets: armv7-unknown-linux-musleabihf
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cross
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: cross
       - name: Build for Kobo target (full build catches link errors)
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.kobo == 'true'
         run: cross build --release --features gideon-app/kobo --target armv7-unknown-linux-musleabihf
