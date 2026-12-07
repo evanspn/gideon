@@ -5,10 +5,16 @@
 //! * [`MemoryDisplay`] — in-memory, used by tests and headless rendering.
 //! * `KoboDisplay` (feature `kobo`) — Linux framebuffer with mxcfb e-ink
 //!   refresh ioctls, for actual Kobo hardware.
+//! * `desktop::DesktopDisplay` — hands frames to a desktop window (the
+//!   macOS build in gideon-app's `desktop` feature). Compiled on macOS (and
+//!   in tests) only, so it never ships in the Kobo library.
 
 use gideon_render::{GrayPage, RgbPage};
 
 pub mod bluetooth;
+#[cfg(any(test, target_os = "macos"))]
+pub mod desktop;
+pub mod gesture;
 pub mod input;
 #[cfg(feature = "kobo")]
 pub mod kobo;
@@ -19,7 +25,7 @@ pub mod network;
 pub mod power;
 
 pub use input::{FakeInput, InputSource, TouchTransform, UiEvent};
-pub use light::{KoboFrontlight, LightControl};
+pub use light::{CoalescedLight, KoboFrontlight, LightControl, SystemClock};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -113,6 +119,13 @@ pub trait Display {
     /// Set the Kaleido color post-process applied to color refreshes.
     /// Default: no-op (only the Kobo color backend honors it).
     fn set_color_post_process(&mut self, _mode: ColorPostProcess) {}
+
+    /// Change the display's size to `width` x `height`, clearing it to
+    /// white; true if the size changed. Default: a fixed panel that cannot
+    /// resize (false). Only the desktop window's display resizes.
+    fn resize(&mut self, _width: u32, _height: u32) -> bool {
+        false
+    }
 }
 
 /// Allow driving a display through a mutable reference, so a UI can lend
@@ -144,6 +157,10 @@ impl<D: Display + ?Sized> Display for &mut D {
 
     fn set_color_post_process(&mut self, mode: ColorPostProcess) {
         (**self).set_color_post_process(mode)
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> bool {
+        (**self).resize(width, height)
     }
 }
 
@@ -215,6 +232,18 @@ impl Display for MemoryDisplay {
         self.flushes.push(mode);
         Ok(())
     }
+
+    /// Resizable, like the desktop window's display, so the UI's resize
+    /// handling is testable without a window.
+    fn resize(&mut self, width: u32, height: u32) -> bool {
+        if (width, height) == (self.width, self.height) || width == 0 || height == 0 {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.buffer = vec![0xFF; (width * height) as usize];
+        true
+    }
 }
 
 /// Shared blit implementation: copy the visible window of `page` (starting
@@ -270,7 +299,10 @@ pub(crate) fn overlay_into(
 
 /// Like [`blit_into`], but for packed RGB (3 bytes per pixel) buffers.
 /// Same window/centering/padding semantics as the grayscale version.
-#[cfg(feature = "kobo")]
+#[cfg_attr(
+    not(any(test, feature = "kobo", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) fn blit_rgb_into(
     buffer: &mut [u8],
     screen_w: u32,

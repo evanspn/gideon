@@ -14,9 +14,10 @@ restores together.
 
 How it works:
 - A paired BT page-turn remote shows up as a Linux evdev node. Device discovery
-  and key mapping live in `crates/gideon-device/src/kobo_input.rs`
-  (`remote_key_to_page` maps standard HID keys to page turns; KEY_POWER stays a
-  sleep key).
+  lives in `crates/gideon-device/src/kobo_input.rs`; the key mapping
+  (`remote_key_to_page`: standard HID keys to page turns; KEY_POWER stays a
+  sleep key) and touch-gesture classification live in
+  `crates/gideon-device/src/gesture.rs`, shared with the desktop build.
 - The set of open remote nodes drives the Home screen Bluetooth indicator
   (`crates/gideon-app/src/ui/mod.rs`).
 - Page direction from the remote is fixed across screen rotation.
@@ -34,6 +35,13 @@ reboot (`is_mtk_platform` in `installer/gideon-launch.sh`). Don't
 "optimize" that back to an in-place restart, and don't replace it with a
 D-Bus Bluetooth power-off before the restart: kobo.koplugin tested that and
 the kernel still panics.
+
+## Desktop build
+
+`gideon-app --features desktop` (macOS; see README "Desktop (macOS)") runs
+the real UI in a window for fast UI iteration. It does NOT exercise Kobo
+device code paths — framebuffer ioctls and waveforms, evdev, MTK Wi-Fi/BT,
+suspend — so it is never evidence that a device-side change works.
 
 # Front-end work: demo first
 

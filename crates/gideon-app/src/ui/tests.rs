@@ -62,6 +62,8 @@ struct FakeGateway {
     update_message: String,
     update_available: bool,
     installs: std::cell::Cell<usize>,
+    /// How many update checks reached the gateway.
+    update_checks: std::cell::Cell<usize>,
     /// How many cover downloads were requested.
     covers: std::cell::Cell<usize>,
     /// Source ids passed to `uninstall_source`, in order.
@@ -91,6 +93,7 @@ impl Default for FakeGateway {
             update_message: "up to date".to_string(),
             update_available: false,
             installs: std::cell::Cell::new(0),
+            update_checks: std::cell::Cell::new(0),
             covers: std::cell::Cell::new(0),
             uninstalled: RefCell::new(Vec::new()),
             catalogs: Vec::new(),
@@ -219,6 +222,7 @@ impl SourceGateway for FakeGateway {
     }
 
     fn check_updates(&self) -> Result<super::gateway::UpdateCheck> {
+        self.update_checks.set(self.update_checks.get() + 1);
         Ok(super::gateway::UpdateCheck {
             message: self.update_message.clone(),
             available: self.update_available,
@@ -561,15 +565,24 @@ fn tap_sort() -> UiEvent {
     }
 }
 
-/// Tap the first cover cell on the library shelf.
+/// Tap the first library series in either view: a point inside both the
+/// shelf's first cover cell and the dense list's first row (two menu rows
+/// tall), so it opens series #0 whichever `library_view` is active.
 fn tap_shelf_cell0() -> UiEvent {
-    let l = layout();
+    let (x, y) = library_cell0_point(&layout());
+    UiEvent::Tap { x, y }
+}
+
+/// See [`tap_shelf_cell0`]: the overlap of shelf cell 0 and list row 0.
+fn library_cell0_point(l: &UiLayout) -> (u32, u32) {
     let shelf = ShelfLayout::new(l.width, l.content_height(), SHELF_COLUMNS);
     let (cx, cy) = shelf.cell_origin(0);
-    UiEvent::Tap {
-        x: cx + shelf.cell_width() / 2,
-        y: l.content_top() + cy + shelf.cell_height() / 2,
-    }
+    let bottom = (cy + shelf.cell_height()).min(l.row_h * 2);
+    assert!(cy < bottom, "shelf cell 0 and list row 0 must overlap");
+    (
+        cx + shelf.cell_width() / 2,
+        l.content_top() + (cy + bottom) / 2,
+    )
 }
 
 fn reader_tap_next() -> UiEvent {
@@ -605,7 +618,6 @@ fn panel_point_for(rx: u32, ry: u32, rot: u32) -> (u32, u32) {
     }
 }
 
-/// [`tap_row`] aimed at a menu rendered at rotation `rot`.
 /// [`tap_card`] at rotation `rot`: the card centre in reading orientation,
 /// mapped back into panel coordinates.
 fn tap_card_rot(i: usize, rot: u32) -> UiEvent {
@@ -635,22 +647,10 @@ fn tap_nav_rot(zone: u32, rot: u32) -> UiEvent {
     UiEvent::Tap { x, y }
 }
 
-fn tap_row_rot(i: usize, rot: u32) -> UiEvent {
-    let l = menu_layout(rot);
-    let (x, y) = panel_point_for(l.width / 2, l.row_top(i) + l.row_h / 2, rot);
-    UiEvent::Tap { x, y }
-}
-
 /// [`tap_shelf_cell0`] aimed at a library shelf rendered at rotation `rot`.
 fn tap_shelf_cell0_rot(rot: u32) -> UiEvent {
-    let l = menu_layout(rot);
-    let shelf = ShelfLayout::new(l.width, l.content_height(), SHELF_COLUMNS);
-    let (cx, cy) = shelf.cell_origin(0);
-    let (x, y) = panel_point_for(
-        cx + shelf.cell_width() / 2,
-        l.content_top() + cy + shelf.cell_height() / 2,
-        rot,
-    );
+    let (rx, ry) = library_cell0_point(&menu_layout(rot));
+    let (x, y) = panel_point_for(rx, ry, rot);
     UiEvent::Tap { x, y }
 }
 
@@ -878,7 +878,6 @@ fn rotated_reader_taps_follow_reading_orientation() {
     let tap_panel_middle = UiEvent::Tap { x: W / 2, y: H / 2 };
     let events = vec![
         tap_nav_rot(0, 90),
-        tap_row_rot(0, 90),
         tap_shelf_cell0_rot(90),
         tap_panel_bottom, // next -> page 1
         tap_panel_bottom, // next -> page 2
@@ -1189,6 +1188,31 @@ fn gyro_rotates_menus_in_auto_mode() {
 }
 
 #[test]
+fn a_resize_lays_the_menus_out_for_the_new_size_with_a_full_refresh() {
+    // The desktop window's display follows the window; a Kobo never sends
+    // this (its panel cannot resize).
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(
+        dir.path(),
+        FakeGateway::default(),
+        vec![UiEvent::Resize {
+            width: 900,
+            height: 1200,
+        }],
+    );
+    app.run().unwrap();
+    let d = app.display();
+    assert_eq!((d.width(), d.height()), (900, 1200));
+    assert_eq!(d.flushes.last(), Some(&RefreshMode::Full));
+    // The title separator spans the new width, at the new row height.
+    let l = UiLayout::new(900, 1200);
+    assert_ne!(l.title_h, menu_layout(0).title_h);
+    for x in [10, 600, 890] {
+        assert_eq!(d.pixel(x, l.title_h - 1), 0x55, "x={x}");
+    }
+}
+
+#[test]
 fn gyro_is_ignored_when_orientation_locked() {
     // No settings dir: orientation defaults to locked, so the gyro is off.
     let dir = tempfile::tempdir().unwrap();
@@ -1355,7 +1379,6 @@ fn physical_buttons_swap_when_upside_down() {
 
     let events = vec![
         tap_nav_rot(0, 180),
-        tap_row_rot(0, 180),
         tap_shelf_cell0_rot(180),
         UiEvent::PageBack, // 180°: the back button goes forward -> page 3
         UiEvent::Tap { x: W / 2, y: H / 2 }, // center is Back at any rotation
@@ -1388,7 +1411,6 @@ fn bluetooth_remote_direction_is_absolute_upside_down() {
 
     let events = vec![
         tap_nav_rot(0, 180),
-        tap_row_rot(0, 180),
         tap_shelf_cell0_rot(180),
         UiEvent::RemoteNext, // 180°: still advances -> page 3 (no swap)
         UiEvent::Tap { x: W / 2, y: H / 2 }, // center is Back at any rotation
@@ -2459,7 +2481,15 @@ fn predownload_window_does_not_march_through_the_series() {
     for id in ["c2", "c3"] {
         let path = lib.join(format!("Manga One/{id}.cbz"));
         make_cbz(&path, 2);
-        record_chapter_in_index(&lib, &guard, &source, &manga, id, &path);
+        record_chapter_in_index(
+            &lib,
+            &guard,
+            &MetadataQueue::default(),
+            &source,
+            &manga,
+            id,
+            &path,
+        );
     }
 
     // Re-trigger from the SAME chapter: the window is satisfied, so nothing new
@@ -2485,6 +2515,10 @@ struct BgGateway {
     pages: usize,
     delay_ms: u64,
     started: Option<std::sync::mpsc::Sender<String>>,
+    /// The fetcher the app's MyAnimeList lookups go through. `None` (as for
+    /// every other test gateway) means no lookups at all — no test reaches
+    /// the real network.
+    metadata: Option<BlockingMetaFetcher>,
 }
 
 impl BgGateway {
@@ -2494,7 +2528,25 @@ impl BgGateway {
             pages,
             delay_ms: 0,
             started: None,
+            metadata: None,
         }
+    }
+}
+
+/// A metadata fetcher that reports each request and then hangs until the test
+/// releases it (by dropping the sender) — MyAnimeList on a network where it is
+/// blackholed, minus the minute and a half of waiting.
+#[derive(Clone)]
+struct BlockingMetaFetcher {
+    started: std::sync::mpsc::Sender<String>,
+    release: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl gideon_sources::Fetcher for BlockingMetaFetcher {
+    fn get(&self, url: &url::Url) -> gideon_sources::Result<Vec<u8>> {
+        let _ = self.started.send(url.to_string());
+        let _ = self.release.lock().unwrap().recv();
+        Err(gideon_sources::Error::Offline)
     }
 }
 
@@ -2546,6 +2598,11 @@ impl SourceGateway for BgGateway {
     }
     fn background_clone(&self) -> Option<Box<dyn SourceGateway + Send>> {
         Some(Box::new(self.clone()))
+    }
+    fn metadata_fetcher(&self) -> Option<Box<dyn gideon_sources::Fetcher + Send>> {
+        self.metadata
+            .clone()
+            .map(|f| Box::new(f) as Box<dyn gideon_sources::Fetcher + Send>)
     }
     fn check_updates(&self) -> Result<super::gateway::UpdateCheck> {
         Ok(super::gateway::UpdateCheck {
@@ -2633,6 +2690,7 @@ fn leaving_a_manga_cancels_its_queued_pre_downloads() {
         pages: 2,
         delay_ms: 300, // hold c2 open long enough to cancel the rest
         started: Some(started_tx),
+        metadata: None,
     };
     let mut app = UiApp::new(
         MemoryDisplay::new(W, H),
@@ -2975,6 +3033,7 @@ fn download_from_here_queues_a_persistent_batch_that_survives_leaving() {
         pages: 2,
         delay_ms: 40, // keep the batch in flight while we leave the manga
         started: Some(started_tx),
+        metadata: None,
     };
     let mut app = UiApp::new(
         MemoryDisplay::new(W, H),
@@ -3048,6 +3107,93 @@ fn download_from_here_queues_a_persistent_batch_that_survives_leaving() {
         app.downloaded_chapter_path(&source, &manga, "c6").is_none(),
         "only the requested five chapters were queued"
     );
+}
+
+#[test]
+fn a_hung_metadata_lookup_never_holds_up_a_queued_batch() {
+    // MyAnimeList metadata is a nicety. On a network where api.jikan.moe is
+    // unreachable, the lookup after a series' first chapter used to run on the
+    // download worker itself and hold every later chapter of the batch for
+    // about 90 s. Here the lookup hangs outright: the batch must land anyway.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    std::fs::create_dir_all(&lib).unwrap();
+
+    let (meta_started_tx, meta_started_rx) = std::sync::mpsc::channel::<String>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let mut gateway = BgGateway::new("Hung Lookup Manga", 2);
+    gateway.metadata = Some(BlockingMetaFetcher {
+        started: meta_started_tx,
+        release: std::sync::Arc::new(std::sync::Mutex::new(release_rx)),
+    });
+    let mut app = UiApp::new(
+        MemoryDisplay::new(W, H),
+        FakeInput::new(vec![]),
+        gateway,
+        lib.clone(),
+    );
+
+    let source = SourceEntry {
+        id: "src".into(),
+        name: "Src".into(),
+    };
+    // A title of its own: the "already looked up" set is process-wide.
+    let manga = MangaEntry {
+        id: "hung".into(),
+        title: "Hung Lookup Manga".into(),
+        cover_url: None,
+    };
+    let chapters: Vec<ChapterEntry> = (1..=6)
+        .map(|i| ChapterEntry {
+            id: format!("c{i}"),
+            num: Some(i as f32),
+            title: None,
+            lang: Some("en".into()),
+        })
+        .collect();
+    app.stack.push(Screen::ChapterList {
+        source: source.clone(),
+        manga: manga.clone(),
+        chapters: chapters.clone(),
+        page: 0,
+        sort: ChapterSort::default(),
+    });
+
+    // ⋮ on c1 → "Download from here…" → "Download 5 chapters".
+    let (kx, ky) = tap_row_kebab(0);
+    app.activate(0, kx, ky).unwrap();
+    let UiEvent::Tap { x, y } = tap_row(1) else {
+        unreachable!()
+    };
+    app.activate(1, x, y).unwrap();
+    let UiEvent::Tap { x, y } = tap_row(0) else {
+        unreachable!()
+    };
+    app.activate(0, x, y).unwrap();
+
+    // The lookup still happens — on its own thread — and is now stuck.
+    let url = meta_started_rx
+        .recv_timeout(WORKER_WAIT)
+        .expect("the series' metadata is still looked up");
+    assert!(url.contains("api.jikan.moe"), "a MyAnimeList search: {url}");
+
+    // Every chapter of the batch lands while it is stuck.
+    let all_landed = wait_for(|| {
+        (1..=5).all(|i| {
+            app.downloaded_chapter_path(&source, &manga, &format!("c{i}"))
+                .is_some()
+        })
+    });
+    assert!(
+        all_landed,
+        "a hung metadata lookup must not hold up the chapters queued behind it"
+    );
+    assert!(
+        meta_started_rx.try_recv().is_err(),
+        "one lookup per series, not one per chapter"
+    );
+
+    drop(release_tx); // let the lookup fail, as a timeout would
 }
 
 /// How long a test may wait for the background download worker.
@@ -4625,7 +4771,6 @@ fn edge_slides_follow_reading_orientation_when_rotated() {
     };
     let events = vec![
         tap_nav_rot(0, 180),
-        tap_row_rot(0, 180),
         tap_shelf_cell0_rot(180),
         slide,
         UiEvent::Tap { x: W / 2, y: H / 2 }, // center is Back at any rotation
@@ -5733,6 +5878,88 @@ fn update_prompt_installs_on_tap() {
         1,
         "tap on prompt should install"
     );
+}
+
+#[test]
+fn a_build_without_updates_never_checks_stages_or_installs_one() {
+    // The desktop build: the updater downloads the Kobo ARM binary and swaps
+    // it in for the running one, which would leave a Mac with a binary it
+    // cannot exec. The Discover card says why instead, and nothing reaches
+    // the gateway's update calls.
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = FakeGateway {
+        update_available: true,
+        update_message: "Update available: 0.0.0 -> 9.9.9.".into(),
+        ..FakeGateway::default()
+    };
+    let mut app = app(dir.path(), gateway, vec![nav_discover(), tap_card(4)]).with_updates(false);
+    assert!(
+        app.discover_cards()
+            .iter()
+            .any(|(title, detail)| *title == "Check for updates"
+                && *detail == UPDATES_UNAVAILABLE_DETAIL),
+        "the card says updates are Kobo-only: {:?}",
+        app.discover_cards()
+    );
+    assert_eq!(
+        app.run().unwrap(),
+        Exit::Close,
+        "no restart into a new binary"
+    );
+    let Screen::Message { title, body } = app.screen() else {
+        panic!("expected the updates message, got {:?}", app.screen());
+    };
+    assert_eq!(title, "Updates");
+    assert!(body.contains("Kobo-only"), "{body}");
+    assert!(body.contains("rebuild from source"), "{body}");
+    assert_eq!(app.gateway().update_checks.get(), 0, "never checked");
+    assert_eq!(app.gateway().installs.get(), 0, "never installed");
+
+    // Defence in depth: even an update prompt that somehow got on screen
+    // refuses to install.
+    let mut app = app_with_prompt(dir.path(), false);
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    assert_eq!(app.gateway().installs.get(), 0, "the prompt never installs");
+    let Screen::Message { body, .. } = app.screen() else {
+        panic!("expected the updates message, got {:?}", app.screen());
+    };
+    assert!(body.contains("Kobo-only"), "{body}");
+}
+
+/// An app showing an update prompt, then a tap on it.
+fn app_with_prompt(library: &Path, updates: bool) -> UiApp<MemoryDisplay, FakeInput, FakeGateway> {
+    let mut app = app(library, FakeGateway::default(), vec![tap_row(0)]).with_updates(updates);
+    app.stack.push(Screen::UpdatePrompt {
+        body: "Update available.".into(),
+    });
+    app
+}
+
+#[test]
+fn the_kobo_build_still_offers_and_installs_updates() {
+    // The Kobo build never calls `with_updates`: updates stay on, the card
+    // reads as before, and the check and install go through the gateway.
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = FakeGateway {
+        update_available: true,
+        update_message: "Update available: 0.0.0 -> 9.9.9.".into(),
+        ..FakeGateway::default()
+    };
+    let mut app = app(dir.path(), gateway, vec![nav_discover(), tap_card(4)]);
+    assert!(app
+        .discover_cards()
+        .contains(&("Check for updates", "download the newest gideon")));
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    assert!(
+        matches!(app.screen(), Screen::UpdatePrompt { .. }),
+        "got {:?}",
+        app.screen()
+    );
+    assert_eq!(app.gateway().update_checks.get(), 1);
+
+    let mut app = app_with_prompt(dir.path(), true);
+    assert_eq!(app.run().unwrap(), Exit::Restart);
+    assert_eq!(app.gateway().installs.get(), 1);
 }
 
 // --- popular manga (MyAnimeList tab) ---
@@ -8964,6 +9191,260 @@ fn a_slider_scrubs_from_wherever_the_finger_lands_and_goes_both_ways() {
         .unwrap();
     assert_eq!(levels.borrow().0, 80, "brightness kept the drag");
     assert_eq!(levels.borrow().1, 0, "warmth was never touched");
+}
+
+// --- frontlight write coalescing ---
+
+/// A clock that moves on by `step` every time it is read, so a scripted run
+/// of the event loop spends time without sleeping.
+#[derive(Clone)]
+struct SteppingClock {
+    now: std::rc::Rc<std::cell::Cell<std::time::Instant>>,
+    start: std::time::Instant,
+    step: std::time::Duration,
+}
+
+impl SteppingClock {
+    fn new(step_ms: u64) -> Self {
+        let start = std::time::Instant::now();
+        Self {
+            now: std::rc::Rc::new(std::cell::Cell::new(start)),
+            start,
+            step: std::time::Duration::from_millis(step_ms),
+        }
+    }
+    fn elapsed(&self) -> std::time::Duration {
+        self.now.get() - self.start
+    }
+}
+
+impl gideon_device::light::Clock for SteppingClock {
+    fn now(&self) -> std::time::Instant {
+        let t = self.now.get();
+        self.now.set(t + self.step);
+        t
+    }
+}
+
+type SharedSaves = std::rc::Rc<RefCell<Vec<(u8, u8)>>>;
+
+/// The device's lamp stack: a `CoalescedLight` over a fake backend whose log
+/// is the hardware writes, with every settings save recorded.
+fn coalesced_lights(
+    step_ms: u64,
+) -> (SharedLog, SharedSaves, SteppingClock, Box<dyn LightControl>) {
+    let (_, log, backend) = lights_recording_raw();
+    let saves = SharedSaves::default();
+    let clock = SteppingClock::new(step_ms);
+    let s = saves.clone();
+    let light = gideon_device::CoalescedLight::new(
+        backend,
+        Box::new(clock.clone()),
+        Box::new(move |b, w| s.borrow_mut().push((b, w))),
+    );
+    (log, saves, clock, Box::new(light))
+}
+
+fn lights_recording_raw() -> (SharedLevels, SharedLog, FakeLights) {
+    let levels = std::rc::Rc::new(RefCell::new((20u8, 0u8)));
+    let log = SharedLog::default();
+    (levels.clone(), log.clone(), FakeLights { levels, log })
+}
+
+/// Geometry of the open quick-settings sheet's sliders: (x for a percent,
+/// y of slider row `i`).
+fn quick_slider_geometry(
+    app: &UiApp<MemoryDisplay, FakeInput, FakeGateway>,
+) -> (impl Fn(u32) -> u32, impl Fn(u32) -> u32) {
+    let l = layout();
+    let sheet_top = app.sheet_bounds().expect("a sheet is open").0;
+    let title_h = (l.text_px * 1.6) as u32;
+    let track = l.width - l.pad * 2;
+    let (pad, row_h) = (l.pad, l.row_h);
+    (
+        move |percent: u32| pad + track * percent / 100,
+        move |i: u32| {
+            sheet_top
+                + title_h
+                + super::SETTINGS_GAP
+                + i * (row_h + super::SETTINGS_GAP)
+                + row_h / 2
+        },
+    )
+}
+
+#[test]
+fn a_slider_drag_throttles_lamp_writes_and_saves_once_at_touch_up() {
+    // The slider's fill follows every increment, but the lamp gets the newest
+    // level at most every 100 ms, the final level at touch-up, and
+    // settings.json one save — not one sysfs write and one save per step.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_cbz(&lib.join("Berserk/vol1.cbz"), 2);
+    let (log, saves, clock, lights) = coalesced_lights(5);
+    let mut app = app(&lib, FakeGateway::default(), vec![])
+        .with_lights(lights)
+        .with_settings_dir(dir.path().join("d"));
+    app.run().unwrap();
+    app.open_quick_settings().unwrap();
+    let (at, row) = quick_slider_geometry(&app);
+    let y = row(0);
+
+    // One drag from 10% to 90%, a report per percent, then the lift.
+    let mut events: Vec<UiEvent> = (11..=90)
+        .map(|p| UiEvent::Drag {
+            x0: at(10),
+            y0: y,
+            x1: at(p),
+            y1: y,
+        })
+        .collect();
+    events.push(UiEvent::Swipe {
+        x0: at(10),
+        y0: y,
+        x1: at(90),
+        y1: y,
+    });
+    app.input = FakeInput::new(events);
+    let before = app.display().flushes.len();
+    let t0 = clock.elapsed();
+    app.run().unwrap();
+    let elapsed = clock.elapsed() - t0;
+
+    let shown = app.quick_sliders()[0].1;
+    assert_eq!(shown, 90, "the slider followed the finger to the end");
+    let writes = log.borrow().clone();
+    let bound = (elapsed.as_millis() as usize).div_ceil(100) + 1;
+    assert!(
+        writes.len() <= bound,
+        "{} lamp writes in {elapsed:?} (bound {bound}): {writes:?}",
+        writes.len()
+    );
+    assert!(
+        writes.len() < 80 / 2,
+        "80 increments must not mean 80 writes: {writes:?}"
+    );
+    assert_eq!(
+        writes.last(),
+        Some(&Lamp::Brightness(90)),
+        "final level lands"
+    );
+    assert_eq!(
+        *saves.borrow(),
+        [(90, 0)],
+        "settings saved once, at touch-up"
+    );
+
+    // Every increment still repainted the slider, as a bounded Partial (the
+    // first flush is this run's opening paint).
+    let flushes = &app.display().flushes[before + 1..];
+    assert_eq!(flushes.len(), 80, "one repaint per increment");
+    assert!(
+        flushes.iter().all(|m| *m == RefreshMode::Partial),
+        "a slider value change must never flash: {flushes:?}"
+    );
+
+    // After the lift nothing more goes to the lamp or the disk.
+    let lights = app.lights.as_mut().unwrap();
+    assert_eq!(lights.due_in(), None, "nothing pending after touch-up");
+    for _ in 0..100 {
+        lights.tick();
+    }
+    assert_eq!(log.borrow().len(), writes.len(), "no write after touch-up");
+    assert_eq!(saves.borrow().len(), 1, "no second save");
+}
+
+#[test]
+fn repeated_slider_taps_coalesce_and_land_after_a_short_idle() {
+    // Taps have no lift that ends the adjustment: the final level reaches
+    // the lamp, and settings.json, once the taps stop — via the event loop's
+    // own wait, with no further input.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_cbz(&lib.join("Berserk/vol1.cbz"), 2);
+    let (log, saves, _clock, lights) = coalesced_lights(5);
+    let mut app = app(&lib, FakeGateway::default(), vec![])
+        .with_lights(lights)
+        .with_settings_dir(dir.path().join("d"));
+    app.run().unwrap();
+    app.open_quick_settings().unwrap();
+    let (at, row) = quick_slider_geometry(&app);
+    let y = row(1);
+
+    let taps = [30, 40, 50, 60, 70]
+        .into_iter()
+        .map(|p| UiEvent::Tap { x: at(p), y })
+        .collect();
+    // Plenty of idle waits after the last tap; the loop stops waiting on
+    // the lamp (and the script errors out) once it has settled.
+    app.input = FakeInput::new(taps).with_idle_after(1000);
+    app.run().unwrap();
+
+    assert_eq!(
+        app.quick_sliders()[1].1,
+        70,
+        "the slider shows the last tap"
+    );
+    let writes = log.borrow().clone();
+    assert!(writes.len() < 5, "five quick taps coalesce: {writes:?}");
+    assert_eq!(
+        writes.first(),
+        Some(&Lamp::Warmth(30)),
+        "first tap is immediate"
+    );
+    assert_eq!(
+        writes.last(),
+        Some(&Lamp::Warmth(70)),
+        "last tap lands after idle"
+    );
+    assert_eq!(
+        *saves.borrow(),
+        [(20, 70)],
+        "saved once, after the taps stop"
+    );
+    assert!(
+        app.input.idle_after > 0,
+        "settled within the scripted idle, not at exit"
+    );
+}
+
+#[test]
+fn a_reader_edge_slide_throttles_lamp_writes_and_saves_once_at_lift() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_cbz(&lib.join("Sample/vol1.cbz"), 3);
+    let (log, saves, _clock, lights) = coalesced_lights(5);
+
+    // Up the right edge a percent at a time (H / 100 px per percent), +50.
+    let step = |n: u32| H - 100 - n * H / 100;
+    let mut events = vec![tap_nav(0), tap_shelf_cell0()];
+    events.extend((1..=50).map(|n| UiEvent::Drag {
+        x0: W - 5,
+        y0: H - 100,
+        x1: W - 5,
+        y1: step(n),
+    }));
+    events.push(UiEvent::Swipe {
+        x0: W - 5,
+        y0: H - 100,
+        x1: W - 5,
+        y1: step(50),
+    });
+    events.push(reader_tap_back());
+    let mut app = app(&lib, FakeGateway::default(), events).with_lights(lights);
+    app.run().unwrap();
+
+    let writes = log.borrow().clone();
+    assert!(
+        writes.len() < 25,
+        "50 increments, far fewer writes: {writes:?}"
+    );
+    assert_eq!(
+        writes.last(),
+        Some(&Lamp::Brightness(70)),
+        "lands on 20 + 50"
+    );
+    assert_eq!(*saves.borrow(), [(70, 0)], "saved once, at the lift");
 }
 
 #[test]
@@ -13891,4 +14372,285 @@ mod all_screens {
         }
         std::fs::write(out.join("refresh.tsv"), tsv).unwrap();
     }
+}
+
+// --- desktop window input (gideon_device::desktop) ---
+//
+// `gideon_device::desktop` is compiled on macOS only (it never ships in the
+// Kobo library), so these run there: locally and in the desktop CI job.
+
+/// Click the mouse at a point of a half-size desktop window: through the
+/// window-to-panel mapping, the pointer channel and the shared gesture
+/// classifiers — the path the macOS window feeds the app.
+#[cfg(target_os = "macos")]
+fn desktop_click(sender: &gideon_device::desktop::PointerSender, panel_x: u32, panel_y: u32) {
+    use gideon_device::desktop::{window_to_screen, PointerEvent};
+    let window = (W / 2, H / 2);
+    let at = (f64::from(panel_x) / 2.0, f64::from(panel_y) / 2.0);
+    let (x, y) = window_to_screen(at, window, (W, H));
+    assert!(sender.send(PointerEvent::Down { x, y }));
+    assert!(sender.send(PointerEvent::Up { x, y }));
+}
+
+/// Where the nav tab `zone` is, in panel coordinates (as `tap_nav`).
+#[cfg(target_os = "macos")]
+fn nav_point(zone: u32) -> (u32, u32) {
+    match tap_nav(zone) {
+        UiEvent::Tap { x, y } => (x, y),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn desktop_app(
+    library: &Path,
+) -> (
+    gideon_device::desktop::PointerSender,
+    UiApp<MemoryDisplay, gideon_device::desktop::DesktopInput, FakeGateway>,
+) {
+    let (sender, input) = gideon_device::desktop::input_channel();
+    let app = UiApp::new(
+        MemoryDisplay::new(W, H),
+        input,
+        FakeGateway::default(),
+        library.to_path_buf(),
+    )
+    .with_books_dir(library.join("Books"));
+    (sender, app)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn desktop_mouse_clicks_on_the_nav_bar_switch_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut app) = desktop_app(dir.path());
+    let (lx, ly) = nav_point(0);
+    desktop_click(&sender, lx, ly);
+    // Closing the window drops the sender: the loop ends like the power
+    // menu's Close once the queued clicks are handled.
+    drop(sender);
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    assert!(matches!(app.screen(), Screen::Library { .. }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut app) = desktop_app(dir.path());
+    desktop_click(&sender, lx, ly);
+    let (tx, ty) = nav_point(1);
+    desktop_click(&sender, tx, ty);
+    drop(sender);
+    assert_eq!(app.run().unwrap(), Exit::Close);
+    assert!(matches!(app.screen(), Screen::Stats), "the Today tab");
+    // Landing paint + one repaint per tab switch, each a whole new screen.
+    assert_eq!(
+        app.display().flushes,
+        vec![RefreshMode::Full, RefreshMode::Full, RefreshMode::Full]
+    );
+}
+
+// --- Library list view: taps hit-test the rows that are drawn ---
+//
+// The dense list is the default Manga Library view, but taps and long presses
+// were hit-tested against the cover shelf's 3-column grid: the right end of a
+// row did nothing, the blank space under a short list opened the first series,
+// and the middle of row 0 could open series #2. The shelf's first cell happens
+// to overlap list row 0, which is why every test aimed at `tap_shelf_cell0`
+// kept passing.
+
+/// Height of one dense library row: `list_row_height` (two menu rows).
+fn list_row_h() -> u32 {
+    layout().row_h * 2
+}
+
+/// Rows a list page holds: `list_rows_per_page`.
+fn list_rows_per_page() -> usize {
+    let l = layout();
+    (l.content_height() / list_row_h()).max(1) as usize
+}
+
+/// A tap (or long press) at the far right end of list row `i` on the
+/// current page — inside the row, outside the shelf's first cover column.
+fn list_row_right_end(i: usize) -> (u32, u32) {
+    let l = layout();
+    (
+        l.width - l.pad - 1,
+        l.content_top() + i as u32 * list_row_h() + l.row_h,
+    )
+}
+
+/// `n` single-chapter series, named so title order is their index order.
+fn make_series(lib: &Path, n: usize) {
+    for i in 0..n {
+        make_cbz(&lib.join(format!("Series {i:02}/vol1.cbz")), 2);
+    }
+}
+
+/// The Library's series in display order, as each card's first chapter key.
+fn library_order(lib: &Path) -> Vec<String> {
+    let mut app = app(lib, FakeGateway::default(), vec![tap_nav(0)]);
+    app.run().unwrap();
+    assert_eq!(
+        app.load_settings().library_view,
+        "list",
+        "these tests are about the default view"
+    );
+    let Screen::Library { items, .. } = app.screen() else {
+        panic!("expected the library");
+    };
+    items
+        .iter()
+        .map(|c| c.chapters[0].relative_path.clone())
+        .collect()
+}
+
+/// The chapters a run opened in the reader (it leaves progress behind).
+fn opened_chapters(lib: &Path) -> Vec<String> {
+    let Ok(store) = ProgressStore::load(&progress_path(lib)) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = (0..64)
+        .map(|i| format!("Series {i:02}/vol1.cbz"))
+        .filter(|k| store.get(k).is_some())
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn list_view_tap_at_the_right_end_of_a_row_opens_that_series() {
+    for row in [0usize, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Manga");
+        make_series(&lib, 3);
+        let order = library_order(&lib);
+
+        let (x, y) = list_row_right_end(row);
+        let events = vec![tap_nav(0), UiEvent::Tap { x, y }];
+        let mut app = app(&lib, FakeGateway::default(), events);
+        app.run().unwrap();
+
+        assert_eq!(
+            opened_chapters(&lib),
+            vec![order[row].clone()],
+            "a tap at the right end of list row {row} opens that row's series"
+        );
+    }
+}
+
+#[test]
+fn list_view_tap_below_the_last_row_does_nothing() {
+    // One series: its row is the only thing on the page, and the blank space
+    // under it (still inside the shelf's first cover cell) is not a target.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_series(&lib, 1);
+    let l = layout();
+    // Left of centre, so the point also lies inside the shelf's first cover
+    // cell — the series a shelf hit-test would wrongly open.
+    let (x, y) = (l.width / 6, l.content_top() + list_row_h() + l.row_h);
+    assert!(y < l.nav_top());
+
+    let mut baseline = app(&lib, FakeGateway::default(), vec![tap_nav(0)]);
+    baseline.run().unwrap();
+    let flushes_before = baseline.display().flushes.len();
+
+    let events = vec![tap_nav(0), UiEvent::Tap { x, y }];
+    let mut tapped = app(&lib, FakeGateway::default(), events);
+    tapped.run().unwrap();
+
+    assert!(opened_chapters(&lib).is_empty(), "no reader was opened");
+    assert!(matches!(tapped.screen(), Screen::Library { .. }));
+    // A tap on nothing repaints nothing.
+    assert_eq!(tapped.display().flushes.len(), flushes_before);
+
+    // Same below the last of three rows.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_series(&lib, 3);
+    let y = l.content_top() + 3 * list_row_h() + l.row_h;
+    assert!(y < l.nav_top());
+    let events = vec![tap_nav(0), UiEvent::Tap { x, y }];
+    let mut app = app(&lib, FakeGateway::default(), events);
+    app.run().unwrap();
+    assert!(opened_chapters(&lib).is_empty(), "no reader was opened");
+}
+
+#[test]
+fn list_view_long_press_targets_the_pressed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_series(&lib, 3);
+    let order = library_order(&lib);
+
+    // Row 1, left of centre: on the shelf grid that point is cover cell 0.
+    let l = layout();
+    let (x, y) = (l.width / 6, l.content_top() + list_row_h() + l.row_h);
+    let events = vec![tap_nav(0), UiEvent::LongPress { x, y }];
+    let mut app = app(&lib, FakeGateway::default(), events);
+    app.run().unwrap();
+
+    let Some(Sheet::Book { entry, .. }) = app.sheet() else {
+        panic!("expected the book sheet");
+    };
+    assert_eq!(entry.relative_path, order[1]);
+    // The sheet slides over a library that has not moved.
+    assert_eq!(app.display().flushes.last(), Some(&RefreshMode::Partial));
+}
+
+#[test]
+fn list_view_taps_on_page_two_use_the_list_page_size() {
+    let per_page = list_rows_per_page();
+    let l = layout();
+    // Row 0 left of centre (inside the shelf's first cover cell, so only the
+    // page offset can be wrong) and row 1 at its right end.
+    let taps = [
+        (0, (l.width / 6, l.content_top() + l.row_h)),
+        (1, list_row_right_end(1)),
+    ];
+    for (row, (x, y)) in taps {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Manga");
+        make_series(&lib, per_page + 2);
+        let order = library_order(&lib);
+        let pages = order.len().div_ceil(per_page);
+        assert_eq!(pages, 2);
+
+        let events = vec![tap_nav(0), tap_page(true, pages), UiEvent::Tap { x, y }];
+        let mut app = app(&lib, FakeGateway::default(), events);
+        app.run().unwrap();
+
+        assert_eq!(
+            opened_chapters(&lib),
+            vec![order[per_page + row].clone()],
+            "row {row} of page 2 is series #{}",
+            per_page + row
+        );
+    }
+}
+
+#[test]
+fn shelf_view_tap_on_a_cover_cell_opens_that_series() {
+    // The shelf path, pinned explicitly: the third cover on the first row.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_series(&lib, 3);
+    let order = library_order(&lib);
+    gideon_core::ProfileSettings {
+        library_view: Some("shelf".into()),
+        ..Default::default()
+    }
+    .save(&lib)
+    .unwrap();
+
+    let l = layout();
+    let shelf = ShelfLayout::new(l.width, l.content_height(), SHELF_COLUMNS);
+    let (cx, cy) = shelf.cell_origin(2);
+    let (x, y) = (
+        cx + shelf.cell_width() / 2,
+        l.content_top() + cy + shelf.cell_height() / 2,
+    );
+    let events = vec![tap_nav(0), UiEvent::Tap { x, y }, reader_tap_back()];
+    let mut app = app(&lib, FakeGateway::default(), events);
+    app.run().unwrap();
+
+    assert_eq!(opened_chapters(&lib), vec![order[2].clone()]);
 }

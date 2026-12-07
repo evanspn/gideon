@@ -620,12 +620,13 @@ impl ReadingStats {
     /// The last `weeks` weeks as a GitHub-style intensity grid: one entry per
     /// week column, each holding seven levels in `0..=4`, index 0 = Sunday.
     ///
-    /// Laid out exactly like `heatmapHtml` in `web/app.js`: the window starts
-    /// `weeks * 7 - 1` days before today and is then rounded *back* to the
-    /// preceding Sunday, so columns are whole weeks and the last column holds
-    /// today. Cells before the window's start and after today are level 0 —
-    /// the caller draws the trailing ones as padding if it wants to, using
+    /// Exactly `weeks` whole Sunday-first columns, the last one holding
+    /// today (see [`Self::heatmap_start`]). Cells after today are level 0 —
+    /// the caller draws them as padding if it wants to, using
     /// [`Self::heatmap_start`] to work out which dates the cells stand for.
+    /// (`heatmapHtml` in `web/app.js` rounds its start back to a Sunday after
+    /// counting `weeks * 7 - 1` days, so it can show one extra, partial
+    /// leading week; it scrolls, so nothing is lost there.)
     ///
     /// Quantisation is by *rank*, not by fraction of the busiest day, and
     /// `heatmapHtml` in `web/app.js` does the same so both surfaces shade a
@@ -641,7 +642,7 @@ impl ReadingStats {
     pub fn heatmap(&self, weeks: usize) -> Vec<[u8; 7]> {
         let levels = self.heatmap_thresholds();
         let start = self.heatmap_start(weeks);
-        let mut grid = Vec::with_capacity(weeks + 1);
+        let mut grid = Vec::with_capacity(weeks);
         let mut col_start = start;
         while col_start <= self.today {
             let mut col = [0u8; 7];
@@ -702,10 +703,15 @@ impl ReadingStats {
 
     /// The local day index of the first cell (a Sunday) of a `weeks`-wide
     /// [`Self::heatmap`] grid, for labelling months and tooltips.
+    ///
+    /// It is the Sunday `weeks - 1` whole weeks before the Sunday that opens
+    /// today's week, so the grid is exactly `weeks` columns and the last one
+    /// holds today. Counting back `weeks * 7 - 1` days and *then* rounding to
+    /// a Sunday gave `weeks + 1` columns on every day but Saturday, and the
+    /// device, which draws `weeks` columns, lost the one holding today.
     pub fn heatmap_start(&self, weeks: usize) -> i64 {
-        let span = (weeks as i64 * 7 - 1).max(0);
-        let start = self.today - span;
-        start - weekday(start) as i64
+        let this_week = self.today - weekday(self.today) as i64;
+        this_week - (weeks as i64 - 1).max(0) * 7
     }
 }
 
@@ -1007,6 +1013,51 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_is_exactly_n_weeks_ending_with_today_on_every_weekday() {
+        // The device draws `weeks` columns and nothing more, so a grid with
+        // an extra leading column pushed today's column off the end: Today
+        // said "1 day streak" over an empty heatmap on every day but
+        // Saturday. Pin the shape for each weekday with a fixed clock.
+        let tz = LocalTimeZone::fixed(0);
+        const WEEKS: usize = 18;
+        // 2026-08-16 is a Sunday; walk it through Saturday.
+        let sunday = days_from_civil(2026, 8, 16);
+        assert_eq!(weekday(sunday), 0);
+        for offset in 0..7i64 {
+            let today = sunday + offset;
+            let now = (today * SECS_PER_DAY + 12 * 3600) as u64;
+            let at = (today * SECS_PER_DAY + 10 * 3600) as u64;
+            let s = stats(&[("S/v1.cbz", progress(0, 1, at))], &tz, now);
+            assert_eq!(s.pages_on(today), 1);
+
+            let grid = s.heatmap(WEEKS);
+            assert_eq!(
+                grid.len(),
+                WEEKS,
+                "weekday {offset}: the grid must be exactly {WEEKS} weeks"
+            );
+            let last = grid.last().unwrap();
+            assert!(
+                last[weekday(today) as usize] > 0,
+                "weekday {offset}: today's reading must be in the last column"
+            );
+            assert!(
+                grid[..WEEKS - 1].iter().flatten().all(|&l| l == 0),
+                "weekday {offset}: nothing else was read"
+            );
+
+            // heatmap_start names the first cell, so callers can date cells.
+            let start = s.heatmap_start(WEEKS);
+            assert_eq!(weekday(start), 0, "columns start on a Sunday");
+            assert_eq!(
+                start + (WEEKS as i64 - 1) * 7 + weekday(today) as i64,
+                today,
+                "weekday {offset}: today is in the last column's row for its weekday"
+            );
+        }
+    }
+
+    #[test]
     fn heatmap_grid_shape_and_quantisation() {
         let tz = LocalTimeZone::fixed(0);
         let today = days_from_civil(2026, 8, 17); // a Monday
@@ -1032,14 +1083,10 @@ mod tests {
         const WEEKS: usize = 18;
         let start = s.heatmap_start(WEEKS);
         assert_eq!(weekday(start), 0, "the grid always begins on a Sunday");
-        assert!(start <= s.today - (WEEKS as i64 * 7 - 1));
+        assert!(start <= s.today && s.today < start + WEEKS as i64 * 7);
 
         let grid = s.heatmap(WEEKS);
-        assert_eq!(
-            grid.len(),
-            WEEKS + 1,
-            "a partial leading week adds a column"
-        );
+        assert_eq!(grid.len(), WEEKS, "whole weeks, the last one holding today");
         assert!(grid.iter().all(|c| c.len() == 7));
 
         // Look the five active days up by position in the grid.

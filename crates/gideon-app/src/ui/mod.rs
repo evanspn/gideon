@@ -15,6 +15,7 @@ mod book_search;
 mod gateway;
 mod highlights;
 mod layout;
+mod metadata;
 mod text_sheet;
 mod words;
 
@@ -178,6 +179,7 @@ use gideon_render::{
 };
 
 use crate::reader::Reader;
+use metadata::MetadataQueue;
 
 /// Discover's rows: finding something NEW to read. Library, Settings and
 /// Reading stats used to sit here too, back when this screen was the whole
@@ -200,6 +202,13 @@ const HOME_DETAILS: [&str; 5] = [
     "novels for the Kobo's own reader",
     "download the newest gideon",
 ];
+/// The "Check for updates" card's line in a build that cannot update itself
+/// (the desktop window: the updater installs the Kobo ARM binary).
+const UPDATES_UNAVAILABLE_DETAIL: &str = "Kobo-only — rebuild from source";
+/// What "Check for updates" says in such a build.
+const UPDATES_UNAVAILABLE_BODY: &str = "Updates are Kobo-only — rebuild from source.\n\
+     The updater installs the Kobo build of gideon; on this computer, \
+     pull the newest code and rebuild instead.";
 /// A tappable top row shown on Home ONLY when offline (device only): a manual
 /// "scan + reconnect" for the roam-while-idle case, without a battery-draining
 /// background connectivity poll.
@@ -1257,6 +1266,49 @@ const IDLE_SUSPEND: std::time::Duration = std::time::Duration::from_secs(15 * 60
 /// How long each idle-detection poll waits between wall-clock checks.
 const IDLE_SUSPEND_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long an input wait may block: the idle tick, or less while a lamp
+/// adjustment has a hardware write or a settle coming due.
+fn light_wait(lights: &Option<Box<dyn LightControl>>) -> std::time::Duration {
+    lights
+        .as_ref()
+        .and_then(|l| l.due_in())
+        .map_or(IDLE_SUSPEND_TICK, |due| due.min(IDLE_SUSPEND_TICK))
+}
+
+/// Let a lamp adjustment do whatever has come due (see `CoalescedLight`).
+fn tick_lights(lights: &mut Option<Box<dyn LightControl>>) {
+    if let Some(l) = lights.as_mut() {
+        l.tick();
+    }
+}
+
+/// Input on the lamp has stopped: final level to the hardware, saved once.
+fn settle_lights(lights: &mut Option<Box<dyn LightControl>>) {
+    if let Some(l) = lights.as_mut() {
+        l.settle();
+    }
+}
+
+/// The input wait without a suspend hook (desktop, tests): block for the
+/// next event, polling only while a lamp adjustment has work coming due.
+fn wait_without_sleeper(
+    input: &mut impl InputSource,
+    lights: &mut Option<Box<dyn LightControl>>,
+) -> gideon_device::Result<UiEvent> {
+    loop {
+        let Some(due) = lights.as_ref().and_then(|l| l.due_in()) else {
+            return input.next_event();
+        };
+        let polled = input.poll_event(due);
+        tick_lights(lights);
+        match polled {
+            Ok(Some(event)) => return Ok(event),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// A handled event that took at least this long (render + e-ink refresh wait,
 /// IO, network) leaves the screen changed under any taps made meanwhile: they
 /// were aimed at the old screen, so they are dropped instead of firing late.
@@ -1496,6 +1548,10 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// pre-download thread and the foreground download path never clobber
     /// each other's entries.
     index_guard: Arc<Mutex<()>>,
+    /// The MyAnimeList metadata thread, fed by every chapter download and by
+    /// the library backfill. Inert when the gateway has no metadata fetcher
+    /// (tests), so nothing reaches the real network.
+    metadata: MetadataQueue,
     /// Background chapter pre-downloader, built lazily on first use from
     /// [`SourceGateway::background_clone`]. `None` until then — and stays
     /// `None` for gateways without background support (tests), which fall
@@ -1510,6 +1566,10 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// The most recent global searches (newest first, capped at
     /// [`RECENT_SEARCHES`]) for instant reopen from the search screen.
     recent_searches: Vec<RecentSearch>,
+    /// Whether this build may check for and install updates. Only the Kobo
+    /// build can: the updater swaps the running binary for the Kobo (ARM)
+    /// release, so anywhere else it would leave a binary that cannot run.
+    updates: bool,
 }
 
 /// The last look-ahead request: which chapters of which manga to keep stocked
@@ -1536,6 +1596,8 @@ struct CoverCache {
 impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     pub fn new(display: D, input: I, gateway: G, library_dir: PathBuf) -> Self {
         let layout = UiLayout::new(display.width(), display.height());
+        let index_guard = Arc::new(Mutex::new(()));
+        let metadata = MetadataQueue::spawn(gateway.metadata_fetcher(), Arc::clone(&index_guard));
         Self {
             display,
             input,
@@ -1587,11 +1649,21 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             selection_paints: 0,
             settings_page: 0,
             progress_cache: std::cell::RefCell::new(None),
-            index_guard: Arc::new(Mutex::new(())),
+            index_guard,
+            metadata,
             predownloader: None,
             lookahead: None,
             recent_searches: Vec::new(),
+            updates: true,
         }
+    }
+
+    /// Allow (the default) or refuse in-app updates. The desktop build turns
+    /// them off: the release it would install is the Kobo ARM binary.
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
+    pub fn with_updates(mut self, enabled: bool) -> Self {
+        self.updates = enabled;
+        self
     }
 
     /// Where downloaded books go, overriding the default beside the library.
@@ -1780,9 +1852,23 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.battery.as_ref().and_then(|probe| probe())
     }
 
+    /// Take the display and input back, ending this app. The desktop
+    /// window's Restart builds a fresh app over them (the Kobo re-execs).
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
+    pub fn into_parts(self) -> (D, I) {
+        let Self { display, input, .. } = self;
+        (display, input)
+    }
+
     /// The underlying display (for tests and headless screenshots).
     pub fn display(&self) -> &D {
         &self.display
+    }
+
+    /// Whether this app may check for and install updates.
+    #[cfg(all(test, feature = "desktop", target_os = "macos"))]
+    pub(crate) fn updates_enabled(&self) -> bool {
+        self.updates
     }
 
     #[cfg(test)]
@@ -1857,10 +1943,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             // session (the reader runs inside the tap handler), and a
             // stale clock suspended the device seconds after the user
             // stopped flipping pages.
+            //
+            // A lamp adjustment in progress shortens the wait to its next
+            // due write (see `light_wait`), and every return from the wait
+            // ticks it, so the final level lands without another event.
             let event = if self.sleeper.is_some() {
                 let mut idle_since = std::time::Instant::now();
                 loop {
-                    match self.input.poll_event(IDLE_SUSPEND_TICK) {
+                    let polled = self.input.poll_event(light_wait(&self.lights));
+                    tick_lights(&mut self.lights);
+                    match polled {
                         Ok(Some(event)) => break Ok(event),
                         Ok(None) => {
                             if idle_since.elapsed() >= self.idle_suspend {
@@ -1874,7 +1966,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     }
                 }
             } else {
-                self.input.next_event()
+                wait_without_sleeper(&mut self.input, &mut self.lights)
             };
             let handling_started = std::time::Instant::now();
             // A finger in motion is never "stale": the input layer already
@@ -1909,7 +2001,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     };
                     let (x0, y0) = self.map_menu_point(x0, y0);
                     let (x1, y1) = self.map_menu_point(x1, y1);
-                    match self.drag_menu(x0, y0, x1, y1, released) {
+                    let flow = self.drag_menu(x0, y0, x1, y1, released);
+                    // Touch-up: a slider or edge slide's final level goes to
+                    // the lamp now, and is saved once.
+                    if released {
+                        settle_lights(&mut self.lights);
+                    }
+                    match flow {
                         Ok(Flow::Quit(exit)) => return Ok(exit),
                         Ok(Flow::Continue) => {}
                         Err(e) => self.show_error(&e)?,
@@ -1960,6 +2058,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         self.show_error(&e)?;
                     }
                 }
+                // The desktop window was resized: the screen follows it.
+                Ok(UiEvent::Resize { width, height }) => {
+                    if let Err(e) = self.resize_display(width, height) {
+                        self.show_error(&e)?;
+                    }
+                }
             }
             if !in_motion {
                 self.drop_stale_taps(handling_started);
@@ -1989,6 +2093,22 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.render_current(RefreshMode::Full)
     }
 
+    /// The display changed size (the desktop window was resized; a Kobo
+    /// panel never is): lay every screen out again for the new size —
+    /// books on the stack are reflowed, so the page you were on keeps its
+    /// first line — and repaint in full, since every pixel moved.
+    fn resize_display(&mut self, width: u32, height: u32) -> Result<()> {
+        if !self.display.resize(width, height) {
+            return Ok(());
+        }
+        self.selection = None;
+        self.rebuild_layout();
+        for index in 0..self.stack.len() {
+            self.reflow_book_pages(index);
+        }
+        self.render_current(RefreshMode::Full)
+    }
+
     /// Suspend via the sleep hook (no-op without one), then repaint: the
     /// panel may have been dimmed or ghosted while asleep, and the key
     /// press that woke us must not fire an action.
@@ -1996,6 +2116,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if self.sleeper.is_none() || self.sleep_debounced() {
             return Ok(());
         }
+        // A lamp adjustment still settling lands and is saved before the
+        // power goes down.
+        settle_lights(&mut self.lights);
         // E-ink keeps its image with zero power: this stays on the panel
         // for the whole nap, and doubles as feedback that the cover close
         // / button press registered. The battery line answers "should I
@@ -3720,9 +3843,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 _ => lights.set_warmth(percent),
             }
         }
-        // The device's `LightControl` persists the level itself (see
-        // `PersistedLights` in main.rs), so there is nothing to save here —
-        // and nothing to forget to save.
+        // The device's `LightControl` throttles the hardware writes and
+        // persists the level once input stops (see `CoalescedLight`), so
+        // there is nothing to save here — and nothing to forget to save.
         // One slider's fill changed. Partial, and no flash.
         self.render_current(RefreshMode::Partial)?;
         Ok(())
@@ -4603,11 +4726,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if missing.is_empty() {
             return;
         }
-        let library_dir = self.library_dir.clone();
-        std::thread::spawn(move || {
-            gideon_device::power::lower_current_thread_to_idle();
-            crate::manga::backfill_series_metadata(&library_dir, &missing, METADATA_BACKFILL_BATCH);
-        });
+        self.metadata
+            .request_backfill(&self.library_dir, missing, METADATA_BACKFILL_BATCH);
     }
 
     fn build_source_rows(&self) -> Result<Vec<SourceRow>> {
@@ -5736,7 +5856,18 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         })
     }
 
+    /// The message a build without updates shows instead of the updater.
+    fn updates_unavailable(&mut self) -> Result<()> {
+        self.push(Screen::Message {
+            title: "Updates".to_string(),
+            body: UPDATES_UNAVAILABLE_BODY.to_string(),
+        })
+    }
+
     fn check_updates(&mut self) -> Result<()> {
+        if !self.updates {
+            return self.updates_unavailable();
+        }
         self.ensure_online()?;
         self.show_status(&["Checking for updates…"])?;
         let check = match self.gateway.check_updates() {
@@ -5769,6 +5900,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Install the update; on success the app restarts itself in place so
     /// the new version is live immediately (no manual close-and-reopen).
     fn install_update(&mut self) -> Result<Flow> {
+        if !self.updates {
+            // Unreachable through the UI (the check never offers a prompt),
+            // but never stage another platform's binary over this one.
+            self.pop()?; // leave the prompt
+            self.updates_unavailable()?;
+            return Ok(Flow::Continue);
+        }
         self.show_status(&["Downloading update…"])?;
         let body = self
             .gateway
@@ -5850,6 +5988,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         record_chapter_in_index(
             &self.library_dir,
             &self.index_guard,
+            &self.metadata,
             source,
             manga,
             &chapter.id,
@@ -5967,6 +6106,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 gateway,
                 self.library_dir.clone(),
                 Arc::clone(&self.index_guard),
+                self.metadata.clone(),
                 storage_limit,
             ));
             return true;
@@ -6016,6 +6156,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             &self.gateway,
             &self.library_dir,
             &self.index_guard,
+            &self.metadata,
             self.settings_dir.as_deref(),
         );
     }
@@ -6028,6 +6169,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         gateway: &G,
         library_dir: &Path,
         index_guard: &Arc<Mutex<()>>,
+        metadata: &MetadataQueue,
         settings_dir: Option<&Path>,
     ) {
         let Some(plan) = lookahead else {
@@ -6046,6 +6188,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     gateway,
                     library_dir.to_path_buf(),
                     Arc::clone(index_guard),
+                    metadata.clone(),
                     settings.storage_size_limit.bytes(),
                 ));
             }
@@ -6260,7 +6403,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         )
     }
 
-    /// The series card whose shelf cell contains the tap, if any.
+    /// The series card under the tap, if any, in whichever view is on
+    /// screen: a full-width row of [`Self::compose_library_list`], or a cover
+    /// cell of the shelf. Hit-testing the shelf grid while the list is drawn
+    /// misses the right end of every row, opens a series from the blank space
+    /// under a short list, and pages by the wrong count.
     fn library_cell_at(
         &self,
         items: &[SeriesCard],
@@ -6268,6 +6415,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         x: u32,
         y: u32,
     ) -> Option<SeriesCard> {
+        if self.load_settings().library_view == "list" {
+            let local_y = y.checked_sub(self.layout.content_top())?;
+            let per_page = self.list_rows_per_page();
+            let row = (local_y / self.list_row_height()) as usize;
+            if row >= per_page || x >= self.layout.width {
+                return None;
+            }
+            return items.get(page * per_page + row).cloned();
+        }
         let shelf = self.shelf_layout();
         let capacity = shelf.capacity().max(1);
         let local_y = y.saturating_sub(self.layout.content_top());
@@ -6455,7 +6611,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // The reader works in PANEL coordinates (self.layout may be the
         // rotated menu layout): build its gesture geometry from the
         // display itself, leaving the reader pipeline untouched.
-        let panel = UiLayout::new(self.display.width(), self.display.height());
+        let mut panel = UiLayout::new(self.display.width(), self.display.height());
         let mut rotation = self.reader_rotation;
         // Orientation lock (kept in sync with the app-wide field): locked
         // persists rotation across sessions and ignores the gyro; "auto"
@@ -6493,7 +6649,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 let event = if self.sleeper.is_some() {
                     let idle_since = std::time::Instant::now();
                     loop {
-                        match self.input.poll_event(IDLE_SUSPEND_TICK) {
+                        let polled = self.input.poll_event(light_wait(&self.lights));
+                        tick_lights(&mut self.lights);
+                        match polled {
                             Ok(Some(event)) => break Ok(event),
                             Ok(None) => {
                                 if idle_since.elapsed() >= self.idle_suspend {
@@ -6504,7 +6662,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         }
                     }
                 } else {
-                    self.input.next_event()
+                    wait_without_sleeper(&mut self.input, &mut self.lights)
                 };
                 // While the controls sheet is up, taps go to its rows; any
                 // other event closes it (Sleep still suspends below).
@@ -6606,6 +6764,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         Ok(UiEvent::Sleep) => {
                             // Fall through: the suspend handling below
                             // repaints in full, wiping the sheet away.
+                            sheet_open = false;
+                        }
+                        // The same for a window resize: the page is laid out
+                        // again below, without the sheet.
+                        Ok(UiEvent::Resize { .. }) => {
                             sheet_open = false;
                         }
                         Ok(UiEvent::Rotate { rotation: target }) => {
@@ -6727,6 +6890,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             reader.show_current_page()?;
                         }
                     }
+                    // The desktop window was resized: refit the page to it,
+                    // and the menus waiting behind the reader with it.
+                    Ok(UiEvent::Resize { width, height }) => {
+                        if reader.resize(width, height) {
+                            panel = UiLayout::new(width, height);
+                            self.layout = if rotation % 180 == 90 {
+                                UiLayout::new(height, width)
+                            } else {
+                                UiLayout::new(width, height)
+                            };
+                            reader.show_current_page()?;
+                        }
+                    }
                     // Every reader gesture follows the READING orientation, the
                     // same as taps: map both swipe endpoints into the reading
                     // frame FIRST, then decide edges and direction there. The
@@ -6838,19 +7014,25 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             EdgeLamp::Warmth => lights.warmth(),
                         });
                         let new = (base as i32 + delta).clamp(0, 100) as u8;
+                        // The finger is up: whatever the throttle held back
+                        // goes to the lamp now, and is saved once.
                         let banner = match lamp {
                             EdgeLamp::Brightness => {
                                 if new == lights.brightness() {
+                                    lights.settle();
                                     continue;
                                 }
                                 lights.set_brightness(new);
+                                lights.settle();
                                 format!("Brightness {new}%")
                             }
                             EdgeLamp::Warmth => {
                                 if new == lights.warmth() {
+                                    lights.settle();
                                     continue;
                                 }
                                 lights.set_warmth(new);
+                                lights.settle();
                                 format!("Night light {new}%")
                             }
                         };
@@ -6883,7 +7065,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             continue;
                         }
                         // Save the reading position before the power goes
-                        // down — a dead battery must not lose it.
+                        // down — a dead battery must not lose it. The lamp
+                        // level too, if an adjustment is still settling.
+                        settle_lights(&mut self.lights);
                         reader.save_progress(&mut store, key);
                         store.merge_save(&progress_file)?;
                         // …and get it off the device while there's still a
@@ -6982,6 +7166,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             &self.gateway,
                             &self.library_dir,
                             &self.index_guard,
+                            &self.metadata,
                             self.settings_dir.as_deref(),
                         );
                         // Anything the pre-sleep flush couldn't send goes out
@@ -7971,6 +8156,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let nav = self.screen_has_nav();
         let mut chrome = compose_chrome_paged(l, "", page, page_count, !nav, 0, !nav);
         draw_library_tabs(&mut chrome, l, LibraryTab::Manga);
+        // The desktop's first launch lands on an empty managed library: say
+        // where manga goes, as the cover shelf does.
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
+        if items.is_empty() {
+            self.draw_empty_library_hint(&mut chrome);
+        }
         let mut canvas = RgbPage::from_gray(&chrome);
         let row_h = self.list_row_height();
 
@@ -8294,6 +8485,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             cards.push((HOME_RECONNECT_ROW, "scan and rejoin your network"));
         }
         cards.extend(HOME_ROWS.iter().copied().zip(HOME_DETAILS.iter().copied()));
+        if !self.updates {
+            for card in &mut cards {
+                if card.0 == "Check for updates" {
+                    card.1 = UPDATES_UNAVAILABLE_DETAIL;
+                }
+            }
+        }
         cards
     }
 
@@ -8939,6 +9137,43 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         rows
     }
 
+    /// The second line of the empty Library: where CBZs go. On the Kobo the
+    /// Manga folder over USB; on the desktop, the library's real path.
+    fn empty_library_hint(&self) -> String {
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
+        {
+            let path = self.library_dir.display().to_string();
+            let home = std::env::var("HOME").unwrap_or_default();
+            let path = match path.strip_prefix(&home) {
+                Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+                _ => path,
+            };
+            format!("or copy .cbz files into {path}")
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "macos")))]
+        "or copy .cbz files into the Manga folder over USB.".to_string()
+    }
+
+    /// "No manga yet" and where CBZs go, in the first two content rows.
+    fn draw_empty_library_hint(&self, canvas: &mut GrayPage) {
+        let l = &self.layout;
+        let lines = [
+            "No manga yet — download chapters via Browse sources,".to_string(),
+            self.empty_library_hint(),
+        ];
+        for (row, line) in lines.iter().enumerate() {
+            draw_text(
+                canvas,
+                l.pad,
+                l.row_top(row) + (l.row_h - l.text_px as u32) / 2,
+                l.text_px,
+                line,
+                l.width - 2 * l.pad,
+                false,
+            );
+        }
+    }
+
     fn compose_library(&self, items: &[SeriesCard], page: usize) -> Result<GrayPage> {
         let l = &self.layout;
         let shelf = self.shelf_layout();
@@ -8949,24 +9184,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let mut canvas = compose_chrome_paged(l, "", page, page_count, !nav, 0, !nav);
         draw_library_tabs(&mut canvas, l, LibraryTab::Manga);
         if items.is_empty() {
-            draw_text(
-                &mut canvas,
-                l.pad,
-                l.row_top(0) + (l.row_h - l.text_px as u32) / 2,
-                l.text_px,
-                "No manga yet — download chapters via Browse sources,",
-                l.width - 2 * l.pad,
-                false,
-            );
-            draw_text(
-                &mut canvas,
-                l.pad,
-                l.row_top(1) + (l.row_h - l.text_px as u32) / 2,
-                l.text_px,
-                "or copy .cbz files into the Manga folder over USB.",
-                l.width - 2 * l.pad,
-                false,
-            );
+            self.draw_empty_library_hint(&mut canvas);
             return Ok(canvas);
         }
 
@@ -9454,15 +9672,27 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// paragraph that was at the top of the page.
     fn reflow_book(&mut self) -> Result<()> {
         self.selection = None;
+        let top = self.stack.len().saturating_sub(1);
+        if !self.reflow_book_pages(top) {
+            return Ok(());
+        }
+        // Every line moved: a flash, not a partial that ghosts the old text.
+        self.render_current(RefreshMode::Full)
+    }
+
+    /// Lay the book reader at `stack[index]` (if that is one) out again
+    /// against the current layout, keeping the page that holds the first
+    /// line on screen. True if there was a book reader there.
+    fn reflow_book_pages(&mut self, index: usize) -> bool {
         let Some(Screen::BookReader {
             text,
             chapter,
             pages,
             page,
             ..
-        }) = self.stack.last()
+        }) = self.stack.get(index)
         else {
-            return Ok(());
+            return false;
         };
         let place = pages
             .get(*page)
@@ -9471,12 +9701,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             .unwrap_or((0, 0));
         let fresh = self.layout_book_chapter(text, *chapter);
         let at = resume_page(&fresh, place);
-        if let Some(Screen::BookReader { pages, page, .. }) = self.stack.last_mut() {
+        if let Some(Screen::BookReader { pages, page, .. }) = self.stack.get_mut(index) {
             *pages = std::sync::Arc::new(fresh);
             *page = at;
         }
-        // Every line moved: a flash, not a partial that ghosts the old text.
-        self.render_current(RefreshMode::Full)
+        true
     }
 
     /// A page of the book: the lines, and a footer with the title and
@@ -11661,6 +11890,7 @@ impl Predownloader {
         gateway: Box<dyn SourceGateway + Send>,
         library_dir: PathBuf,
         index_guard: Arc<Mutex<()>>,
+        metadata: MetadataQueue,
         storage_limit: u64,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<PreloadJob>();
@@ -11742,6 +11972,7 @@ impl Predownloader {
                             record_chapter_in_index(
                                 &library_dir,
                                 &index_guard,
+                                &metadata,
                                 &job.source,
                                 &job.manga,
                                 &job.chapter_id,
@@ -11980,6 +12211,7 @@ fn chapter_on_disk(
 fn record_chapter_in_index(
     library_dir: &Path,
     guard: &Mutex<()>,
+    metadata: &MetadataQueue,
     source: &SourceEntry,
     manga: &MangaEntry,
     chapter_id: &str,
@@ -12008,14 +12240,12 @@ fn record_chapter_in_index(
     if let Err(e) = index.save(library_dir) {
         eprintln!("gideon: couldn't save the series index: {e}");
     }
-    // Drop the index guard before the metadata lookup: it reloads and saves
-    // the index itself, and it may touch the network. Holding the lock across
-    // a request would stall every other download's bookkeeping behind it.
     drop(_g);
-    // Best-effort, and deliberately after the chapter is safely on disk: this
-    // can't fail the download, and it no-ops when offline, when the series
-    // already has metadata, or when MyAnimeList has never heard of it.
-    crate::manga::cache_series_metadata(library_dir, &dir);
+    // Best-effort, and only queued: the lookup runs on the metadata thread,
+    // never in front of the next chapter of a batch (a blackholed MyAnimeList
+    // used to hold the batch here for ~90 s). It no-ops when offline, when the
+    // series already has metadata, or when MyAnimeList has never heard of it.
+    metadata.request_series(library_dir, &dir);
 }
 
 /// Card name for a library entry: "Series — Chapter" when it lives in a

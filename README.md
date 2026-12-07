@@ -123,6 +123,143 @@ when linking the source runtime's C dependencies.)
 The framebuffer must be in 8-bit grayscale mode (`fbdepth -d 8`, shipped with
 KOReader, does this).
 
+## Desktop (macOS)
+
+For fast UI iteration, the `desktop` feature runs the real `gideon browse` UI
+in a window on a Mac: the mouse is the finger (click = tap, drag = swipe,
+hold = long-press), and the keys a Bluetooth remote sends turn pages —
+Right, Down, PageDown, Space and Enter forward; Left, Up and PageUp back.
+Esc, Cmd-W, Cmd-Q or closing the window closes, as gideon's own exit does.
+
+```sh
+cargo run -p gideon-app --features desktop --release -- browse --library path/to/manga
+# or: scripts/desktop.sh [--library path/to/manga]   (no args = a sample library)
+```
+
+- By default the window is a normal resizable Mac window and the UI renders
+  at its real size in physical pixels (sharp on Retina, no scaling),
+  laying itself out again when the window settles at a new size. A window
+  wider than 3:4 shows the portrait layout at full height, centred, with
+  gray margins. The window's size and position are remembered
+  (`desktop-window` in the data dir). `gideon.app` opened from Finder
+  works the same way.
+- `--device libra-colour|clara`: emulate a Kobo panel at its fixed
+  resolution (1264x1680 / 1072x1448) in a fixed window, for pixel-exact
+  checks against the device. `--scale 0.4`: that window's size (default
+  0.5, smaller if the screen is too short); `--scale` alone means Libra
+  Colour.
+- `--size WxH`: a fixed framebuffer of that size instead (e.g. `--size
+  1600x2200 --screenshot out.png` to check a desktop layout headlessly).
+- `--eink`: flash black/white on every Full refresh, never on Partial.
+- `--screenshot out.png`: render the first frame headlessly and exit.
+  `GIDEON_DESKTOP_CAPTURE=out.png` saves what the live window shows;
+  `GIDEON_DESKTOP_WINDOW=WxH[,WxH...]` (points) opens the window at the
+  first size and resizes it to each later one, 1.5 s apart.
+- Settings and sources live in `~/Library/Application Support/gideon`
+  (override with `GIDEON_DATA_DIR`). That is not where the default
+  (non-desktop) build keeps them (`~/.config/gideon`), so the two builds
+  don't share settings or installed sources unless you point
+  `GIDEON_DATA_DIR` at one of them.
+- Any folder of CBZs works as a library; `python3 ci/make_fixture.py
+  path/to/manga` makes a small sample. Books (EPUBs) go in a `Books/`
+  folder beside the library folder, as on the Kobo.
+- `--script flows.gdscript [--headless] [--script-out DIR]`: drive the app
+  from a script instead of the mouse — `tap X Y`, `swipe X1 Y1 X2 Y2 [ms]`,
+  `hold X Y [ms]`, `key left|right|pageup|pagedown|space|enter|esc`,
+  `wait MS`, `wait-frame [timeout_ms]`, `shot NAME.png`,
+  `expect-flush full|partial` (the newest flush), `expect-flushes
+  full|partial` (every flush since the last input),
+  `expect-pixel X Y #rrggbb [tol]`,
+  `expect-changed`, `quit` (coordinates in panel pixels: `--script`,
+  `--headless` and `--screenshot` use the Libra Colour panel unless
+  `--device` or `--size` says otherwise). The first failed
+  expectation saves `fail.png`, prints `FAIL line N: ...` and exits
+  non-zero. Works headless and in the live window, without OS-level mouse
+  injection. `ci/desktop-e2e/run.sh` runs the flows in `ci/desktop-e2e/`
+  (CI does too); details in `crates/gideon-app/src/desktop_script.rs`.
+- Battery, frontlight and suspend are stubbed. Wi-Fi and Bluetooth are not
+  stubbed but skipped: their code checks for a Kobo (`on_device()`) and does
+  nothing elsewhere, and source fetches use the Mac's network. Don't set
+  `GIDEON_WIFI_FORCE=1` here — it makes the Wi-Fi code run the Kobo's device
+  scripts. None of the Kobo device code (framebuffer, evdev, MTK radios,
+  suspend) runs.
+- "Check for updates" is off: updates are Kobo-only (the updater installs
+  the Kobo ARM build), so rebuild from source instead.
+
+### Install gideon.app
+
+**From a release:** every GitHub release has a
+`gideon-desktop-macos-arm64-v<version>.dmg` (Apple Silicon). Open it and
+drag `gideon` onto the `Applications` link beside it, then eject the disk
+image.
+
+The app is ad-hoc signed but **not notarized** (no Apple Developer ID), so
+Gatekeeper blocks the first launch of a downloaded copy. Either right-click
+`gideon` in Applications > Open > Open (once; later launches are normal), or
+run:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/gideon.app
+```
+
+**From source:**
+
+```sh
+scripts/install-macos.sh          # build, then install to /Applications
+scripts/install-macos.sh --user   # install to ~/Applications (no admin needed)
+```
+
+It builds `gideon.app` (`scripts/package-macos.sh`), quits a gideon running
+from the install location, swaps the new copy in (staged beside the old one,
+then moved into place), clears the quarantine flag and prints how to launch
+it. Without `--user` it uses `/Applications` when you can write to it and
+falls back to `~/Applications` otherwise; it never runs `sudo`.
+`--no-build` reuses `dist/gideon.app`, `--app path/to/gideon.app` installs a
+given bundle, and `--prefix DIR` installs into any folder.
+
+**Packaging only:**
+
+```sh
+scripts/package-macos.sh   # -> dist/gideon.app, dist/gideon-desktop-macos-arm64.zip
+                           #    and dist/gideon-desktop-macos-arm64.dmg
+```
+
+builds the release binary and wraps it in a double-clickable `gideon.app`
+(arm64, icon drawn at build time by `scripts/make-icon.py`), a zip of it,
+and a compressed drag-to-install disk image (`scripts/make-dmg.sh`: volume
+`gideon` with `gideon.app` and an `Applications` link). CI uploads the zip
+and the .dmg as the `gideon-desktop-macos-arm64` and
+`gideon-desktop-macos-arm64-dmg` artifacts.
+
+**Smoke-tested every release.** `ci/desktop-smoke.sh path/to/gideon.dmg`
+checks a .dmg the way a user installs it: `hdiutil verify`, mount read-only,
+the `gideon.app` + `Applications` layout, copy the app out, `codesign
+--verify --deep --strict` and the Info.plist, a headless first frame
+(1264x1680, not blank) and every `ci/desktop-e2e` script on the bundled
+binary, then a real `open` launch under a scratch HOME that must log its
+start, create the default library and quit cleanly. CI runs it on every
+build; the release workflow runs it on the release's .dmg and publishes the
+release only if it passes (failure output is uploaded as an artifact).
+
+Opened from Finder (no arguments), or with `browse` and no `--library`, it
+browses a library folder, the first of:
+
+1. `GIDEON_LIBRARY`, if set;
+2. the folder used on an earlier launch, stored in
+   `~/Library/Application Support/gideon/desktop-library` (one path; edit
+   or delete the file to change it), if it still exists;
+3. `~/Documents/Manga`, if it exists;
+4. otherwise `~/Documents/gideon/Manga`, created (with `Books/` beside it,
+   as on the Kobo) and stored as in 2.
+
+It never asks for a folder. Downloads from Discover and the sources land in
+that library; drop `.cbz` files into it from Finder to add your own.
+
+Output goes to `~/Library/Logs/gideon/gideon.log` (rotated at 1 MB to
+`gideon.log.1`). With arguments the binary is the usual CLI, e.g.
+`open gideon.app --args browse --library ~/Manga --eink`, or run
+`gideon.app/Contents/MacOS/gideon` directly from a terminal.
+
 ## Workspace layout
 
 | Crate | What it does |
@@ -130,7 +267,7 @@ KOReader, does this).
 | `gideon-core` | CBZ parsing, ComicInfo metadata, library scanning, reading progress |
 | `gideon-render` | Scale/grayscale/dither pipeline producing framebuffer-ready pages |
 | `gideon-sources` | Aidoku/bobo-compatible source lists, source resolution, chapter→CBZ downloads |
-| `gideon-device` | `Display` abstraction: in-memory backend for tests, Kobo mxcfb backend for hardware |
+| `gideon-device` | `Display` abstraction: in-memory backend for tests, Kobo mxcfb backend for hardware, desktop window backend |
 | `gideon-app` | The `gideon` binary: CLI + reader session (page turns, refresh policy, resume) |
 
 ## Development

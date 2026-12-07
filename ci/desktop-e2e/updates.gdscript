@@ -1,0 +1,24 @@
+# Discover's "Check for updates" card: the desktop build can't update
+# itself (the updater installs the Kobo ARM binary), so the card says so
+# and tapping it only explains, without checking or installing anything.
+
+tap 790 1625
+wait-frame
+expect-pixel 790 1675 #a85f38 8
+shot discover.png
+
+# The refusal: a message screen (no nav bar, so no tab underline) with a
+# Back button at the bottom left.
+tap 320 765
+wait-frame
+expect-changed
+expect-pixel 790 1675 #ffffff
+shot refusal.png
+
+# Back returns to Discover: nothing ran in between.
+tap 90 1625
+wait-frame
+expect-changed
+expect-pixel 790 1675 #a85f38 8
+shot discover-again.png
+quit

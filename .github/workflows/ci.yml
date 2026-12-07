@@ -47,6 +47,9 @@ jobs:
               - 'Cargo.lock'
               - 'Cross.toml'
               - 'ci/**'
+              - 'scripts/package-macos.sh'
+              - 'scripts/make-dmg.sh'
+              - 'scripts/make-icon.py'
               - '.github/workflows/**'
             shell:
               - 'installer/**'
@@ -132,6 +135,84 @@ jobs:
           ./target/debug/gideon library /tmp/manga
           printf 'n\nq\n' | ./target/debug/gideon read "/tmp/manga/Sample Manga/vol1.cbz"
           ./target/debug/gideon library /tmp/manga | grep -F "(page 2/3)"
+
+  # The macOS desktop window build (`desktop` feature): fast UI iteration on
+  # a Mac. Lints and tests the two crates the feature touches (gideon-app and
+  # gideon-device, whose gesture tests now run here too; the rest of the
+  # workspace is platform-neutral and covered by the Linux jobs), packages
+  # gideon.app and the .dmg, smoke-tests the .dmg the way the release
+  # workflow does (ci/desktop-smoke.sh), and uploads the ad-hoc signed arm64
+  # zip and .dmg. It exercises none of the Kobo device paths.
+  desktop:
+    name: macOS desktop build
+    runs-on: macos-latest
+    timeout-minutes: 25
+    needs: changes
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs.code == 'true'
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.code == 'true'
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.code == 'true'
+      - name: Clippy (desktop feature)
+        if: needs.changes.outputs.code == 'true'
+        run: cargo clippy -p gideon-app -p gideon-device --all-targets --features gideon-app/desktop -- -D warnings
+      - name: Run tests (desktop feature)
+        if: needs.changes.outputs.code == 'true'
+        run: cargo test -p gideon-device -p gideon-app --features gideon-app/desktop
+      - name: Build release binary
+        if: needs.changes.outputs.code == 'true'
+        run: cargo build -p gideon-app --features desktop --release
+      # No --library and nothing known: the managed default library is
+      # created (and stored) without a prompt, under a scratch HOME.
+      - name: Default library (no --library)
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          home="$RUNNER_TEMP/home"
+          mkdir -p "$home"
+          HOME="$home" GIDEON_DATA_DIR="$RUNNER_TEMP/data-default" ./target/release/gideon browse \
+            --screen library --screenshot "$RUNNER_TEMP/default-library.png"
+          test -d "$home/Documents/gideon/Manga"
+          test -d "$home/Documents/gideon/Books"
+          grep -qx "$home/Documents/gideon/Manga" "$RUNNER_TEMP/data-default/desktop-library"
+      # gideon.app, its zip and the drag-to-install .dmg (the binary is
+      # already built above, so this is packaging only).
+      - name: Package gideon.app and the .dmg
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          scripts/package-macos.sh "$RUNNER_TEMP/dist"
+          unzip -l "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.zip"
+      # The same smoke test every release's .dmg must pass
+      # (ci/desktop-smoke.sh): verify and mount the image, copy the app out,
+      # codesign/plist checks, the headless first frame (1264x1680, not
+      # blank) and every ci/desktop-e2e script on the BUNDLED binary, then a
+      # real `open` launch under a scratch HOME. The first-frame and e2e
+      # checks used to run on target/release/gideon; the bundle holds the
+      # same build, so they run once, here, against what users get.
+      - name: Smoke-test the .dmg
+        if: needs.changes.outputs.code == 'true'
+        run: ci/desktop-smoke.sh "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.dmg" "$RUNNER_TEMP/desktop-smoke"
+      - uses: actions/upload-artifact@v4
+        if: failure() && needs.changes.outputs.code == 'true'
+        with:
+          name: desktop-smoke
+          path: ${{ runner.temp }}/desktop-smoke
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          name: gideon-desktop-macos-arm64
+          path: ${{ runner.temp }}/dist/gideon-desktop-macos-arm64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          name: gideon-desktop-macos-arm64-dmg
+          path: ${{ runner.temp }}/dist/gideon-desktop-macos-arm64.dmg
+          if-no-files-found: error
 
   installer:
     name: Installer tests

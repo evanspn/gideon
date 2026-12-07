@@ -68,6 +68,11 @@ pub enum UiEvent {
     /// acts on it when the orientation is unlocked ("auto"); a locked
     /// orientation ignores it. Face-up / face-down report no rotation.
     Rotate { rotation: u32 },
+    /// The display changed size (the desktop window was resized, or moved
+    /// to a screen with a different scale factor): the UI resizes the
+    /// display to `width` x `height` and lays itself out again. Never sent
+    /// on a Kobo, whose panel is fixed.
+    Resize { width: u32, height: u32 },
 }
 
 /// A blocking source of UI events.
@@ -141,6 +146,10 @@ pub struct FakeInput {
     /// How many `poll_event` calls report a timeout (no event) before the
     /// script continues. Lets tests exercise idle-timeout behavior.
     pub idle_timeouts: usize,
+    /// How many `poll_event` calls report a timeout AFTER the script runs
+    /// out, before it errors. Lets tests exercise what happens when input
+    /// stops (an idle wait following the last event).
+    pub idle_after: usize,
 }
 
 impl FakeInput {
@@ -153,7 +162,16 @@ impl FakeInput {
             resync: None,
             bluetooth: false,
             idle_timeouts: 0,
+            idle_after: 0,
         }
+    }
+
+    /// Once the script is exhausted, make the next `count` calls to
+    /// `poll_event` time out (report no event) before it errors — simulates
+    /// the user stopping after the last scripted event.
+    pub fn with_idle_after(mut self, count: usize) -> Self {
+        self.idle_after = count;
+        self
     }
 
     /// Make the first `count` calls to `poll_event` time out (report no
@@ -192,10 +210,14 @@ impl InputSource for FakeInput {
             self.idle_timeouts -= 1;
             return Ok(None);
         }
-        self.events
-            .next()
-            .map(Some)
-            .ok_or_else(|| crate::Error::Display("fake input exhausted".to_string()))
+        match self.events.next() {
+            Some(event) => Ok(Some(event)),
+            None if self.idle_after > 0 => {
+                self.idle_after -= 1;
+                Ok(None)
+            }
+            None => Err(crate::Error::Display("fake input exhausted".to_string())),
+        }
     }
 
     fn refresh_devices(&mut self) {
