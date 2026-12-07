@@ -56,11 +56,13 @@ use gideon_device::desktop::{
     frame_offset, input_channel, window_to_frame, window_to_frame_clamped, window_to_screen,
     DesktopDisplay, DesktopInput, DeviceProfile, Frame, FrameSink, PointerEvent, PointerSender,
 };
-use gideon_device::{gesture, LightControl, RefreshMode};
+use gideon_device::{gesture, DeskKey, LightControl, Mods, RefreshMode};
 use gideon_render::FitMode;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, StartCause, WindowEvent};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
@@ -102,6 +104,21 @@ pub struct DesktopArgs {
     /// Run `--script` without a window.
     #[arg(long, requires = "script")]
     pub headless: bool,
+    /// Which layout to draw: `desktop` (sidebar, toolbar, library manager)
+    /// or `kobo` (the e-reader's screens, as on the device). Default:
+    /// `kobo` when a Kobo panel is emulated (`--device`, `--scale`, and
+    /// scripted runs without `--size`), `desktop` otherwise.
+    #[arg(long, value_name = "desktop|kobo")]
+    pub layout: Option<String>,
+}
+
+/// Which arrangement of the UI a desktop run draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// The Kobo's own screens, as on the device.
+    Kobo,
+    /// The Mac library-manager layout (`UiApp::with_desktop_layout`).
+    Desktop,
 }
 
 impl DesktopArgs {
@@ -128,6 +145,23 @@ impl DesktopArgs {
             });
         }
         Ok((scripted || self.scale.is_some()).then_some(DeviceProfile::LIBRA_COLOUR))
+    }
+
+    /// The layout to draw: `--layout`, else Kobo for an emulated Kobo panel
+    /// and desktop for a native window or a `--size` render.
+    fn layout(&self) -> Result<Layout> {
+        match self.layout.as_deref().map(str::trim) {
+            Some("desktop") => Ok(Layout::Desktop),
+            Some("kobo") => Ok(Layout::Kobo),
+            Some(other) => Err(anyhow!(
+                "unknown --layout {other:?}: expected desktop or kobo"
+            )),
+            None if self.device.is_some() || self.scale.is_some() => Ok(Layout::Kobo),
+            None if self.size.is_some() => Ok(Layout::Desktop),
+            // A scripted run without --size emulates the Libra Colour.
+            None if self.script.is_some() || self.headless => Ok(Layout::Kobo),
+            None => Ok(Layout::Desktop),
+        }
     }
 }
 
@@ -167,6 +201,13 @@ pub fn browse(
 ) -> Result<()> {
     let scripted = args.script.is_some() || args.headless || screenshot.is_some();
     let panel = args.panel(scripted)?;
+    // A --screenshot without --size emulates the Kobo, as scripts do.
+    let layout = match args.layout()? {
+        Layout::Desktop if args.layout.is_none() && screenshot.is_some() && args.size.is_none() => {
+            Layout::Kobo
+        }
+        layout => layout,
+    };
     let start = screen.map(crate::parse_start_screen).transpose()?;
     let script = args
         .script
@@ -190,10 +231,10 @@ pub fn browse(
     let fixed = || panel.context("a scripted run needs a fixed panel size");
     match (script, screenshot) {
         (Some(job), screenshot) if args.headless || screenshot.is_some() => {
-            run_script_headless(library, fixed()?, start, job, screenshot.as_deref())
+            run_script_headless(library, fixed()?, start, layout, job, screenshot.as_deref())
         }
-        (None, Some(out)) => screenshot_first_frame(library, fixed()?, start, &out),
-        (script, _) => run_window(library, panel, start, args, script),
+        (None, Some(out)) => screenshot_first_frame(library, fixed()?, start, layout, &out),
+        (script, _) => run_window(library, panel, start, layout, args, script),
     }
 }
 
@@ -393,6 +434,7 @@ fn run_script_headless(
     library: PathBuf,
     profile: DeviceProfile,
     start: Option<ui::StartScreen>,
+    layout: Layout,
     job: ScriptJob,
     first_frame: Option<&Path>,
 ) -> Result<()> {
@@ -412,6 +454,7 @@ fn run_script_headless(
                     &library,
                     (profile.width, profile.height),
                     start,
+                    AppLayout::fixed(layout),
                     sink,
                     input,
                 )
@@ -493,14 +536,65 @@ fn run_app(
     library: &Path,
     (width, height): (u32, u32),
     start: Option<ui::StartScreen>,
+    layout: AppLayout,
     sink: FrameSink,
     input: DesktopInput,
 ) -> Result<()> {
     let data_dir = data_dir();
     let display = DesktopDisplay::new(width, height, sink);
     run_until_closed(display, input, |display, input| {
-        build_app(display, input, library, start, &data_dir)
+        let app = build_app(display, input, library, start, &data_dir);
+        match layout.layout {
+            Layout::Kobo => app,
+            Layout::Desktop => {
+                let scale = layout.scale.clone();
+                app.with_desktop_layout(true)
+                    .with_desktop_scale(Box::new(move || scale.get()))
+            }
+        }
     })
+}
+
+/// The layout a run draws, and (for the desktop layout) the window's scale
+/// factor, which the window updates as it moves between screens.
+#[derive(Debug, Clone)]
+struct AppLayout {
+    layout: Layout,
+    scale: SharedScale,
+}
+
+impl AppLayout {
+    /// A run with no window: one pixel per point.
+    fn fixed(layout: Layout) -> Self {
+        Self {
+            layout,
+            scale: SharedScale::default(),
+        }
+    }
+}
+
+/// A scale factor shared between the window (which writes it) and the app
+/// thread (which lays out by it).
+#[derive(Debug, Clone)]
+struct SharedScale(Arc<std::sync::atomic::AtomicU32>);
+
+impl Default for SharedScale {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits())))
+    }
+}
+
+impl SharedScale {
+    fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn set(&self, scale: f64) {
+        self.0.store(
+            (scale as f32).to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 }
 
 /// The desktop app, configured from the saved settings.
@@ -612,6 +706,7 @@ fn screenshot_first_frame(
     library: PathBuf,
     profile: DeviceProfile,
     start: Option<ui::StartScreen>,
+    layout: Layout,
     out: &Path,
 ) -> Result<()> {
     let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
@@ -625,6 +720,7 @@ fn screenshot_first_frame(
                 &library,
                 (profile.width, profile.height),
                 start,
+                AppLayout::fixed(layout),
                 sink,
                 input,
             )
@@ -659,9 +755,12 @@ fn run_window(
     library: PathBuf,
     panel: Option<DeviceProfile>,
     start: Option<ui::StartScreen>,
+    layout: Layout,
     args: DesktopArgs,
     script: Option<ScriptJob>,
 ) -> Result<()> {
+    let app_layout = AppLayout::fixed(layout);
+    let scale = app_layout.scale.clone();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     {
         // Don't yank focus from the terminal that launched us.
@@ -707,7 +806,7 @@ fn run_window(
                     }
                     let _ = frame_proxy.send_event(UserEvent::Frame);
                 });
-                run_app(&library, size, start, sink, input)
+                run_app(&library, size, start, app_layout, sink, input)
             },
             move || {
                 let _ = exit_proxy.send_event(UserEvent::AppExited);
@@ -768,6 +867,8 @@ fn run_window(
         geometry_dir: (panel.is_none() && script.is_none()).then(data_dir),
         test_sizes: test_sizes.into(),
         next_test_size: None,
+        desktop: layout == Layout::Desktop,
+        ui_scale: scale,
         _proxy: proxy,
     };
     event_loop.run_app(&mut window_app)?;
@@ -821,7 +922,11 @@ const WINDOW_GEOMETRY_FILE: &str = "desktop-window";
 /// The framebuffer for a native window whose content area is `window`
 /// physical pixels: all of it, except that a window wider than
 /// [`NATIVE_MAX_ASPECT`] gets a frame of that aspect at full height.
-fn native_frame((width, height): (u32, u32)) -> (u32, u32) {
+fn native_frame((width, height): (u32, u32), desktop: bool) -> (u32, u32) {
+    if desktop {
+        // The desktop layout is made for the whole window.
+        return (width.max(1), height.max(1));
+    }
     let widest = (f64::from(height) * NATIVE_MAX_ASPECT).round() as u32;
     (width.min(widest).max(1), height.max(1))
 }
@@ -1052,6 +1157,11 @@ struct WindowApp {
     /// `GIDEON_DESKTOP_WINDOW` sizes still to apply (points).
     test_sizes: std::collections::VecDeque<(f64, f64)>,
     next_test_size: Option<Instant>,
+    /// The desktop layout: the frame is the whole window, and the mouse
+    /// wheel, hover, right button and keyboard reach the app as themselves.
+    desktop: bool,
+    /// The window's scale factor, for the desktop layout's points.
+    ui_scale: SharedScale,
     _proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -1119,6 +1229,66 @@ fn remote_key(code: KeyCode) -> Option<u16> {
         KeyCode::Enter => gesture::KEY_ENTER,
         _ => return None,
     })
+}
+
+/// A desktop-layout key. Named keys by their physical code; characters by
+/// the text the keyboard layout typed, except under ⌘ (whose shortcuts are
+/// matched by key position, as AppKit's menus are for these letters).
+fn desk_key(code: KeyCode, text: Option<&str>, mods: Mods) -> Option<DeskKey> {
+    Some(match code {
+        KeyCode::ArrowUp => DeskKey::Up,
+        KeyCode::ArrowDown => DeskKey::Down,
+        KeyCode::ArrowLeft => DeskKey::Left,
+        KeyCode::ArrowRight => DeskKey::Right,
+        KeyCode::Enter | KeyCode::NumpadEnter => DeskKey::Enter,
+        KeyCode::Escape => DeskKey::Escape,
+        KeyCode::Tab => DeskKey::Tab,
+        KeyCode::Backspace | KeyCode::Delete => DeskKey::Backspace,
+        KeyCode::Space => DeskKey::Space,
+        KeyCode::PageUp => DeskKey::PageUp,
+        KeyCode::PageDown => DeskKey::PageDown,
+        KeyCode::Home => DeskKey::Home,
+        KeyCode::End => DeskKey::End,
+        _ if mods.cmd || mods.ctrl => DeskKey::Char(code_char(code)?),
+        _ => {
+            let mut chars = text?.chars().filter(|c| !c.is_control());
+            let c = chars.next()?;
+            DeskKey::Char(c)
+        }
+    })
+}
+
+/// The unshifted US character a key position stands for.
+fn code_char(code: KeyCode) -> Option<char> {
+    let s = format!("{code:?}");
+    if let Some(l) = s.strip_prefix("Key") {
+        return l.chars().next().map(|c| c.to_ascii_lowercase());
+    }
+    if let Some(d) = s.strip_prefix("Digit") {
+        return d.chars().next();
+    }
+    Some(match code {
+        KeyCode::Comma => ',',
+        KeyCode::Period => '.',
+        KeyCode::Slash => '/',
+        KeyCode::BracketLeft => '[',
+        KeyCode::BracketRight => ']',
+        KeyCode::Minus => '-',
+        KeyCode::Equal => '=',
+        KeyCode::Semicolon => ';',
+        KeyCode::Quote => '\'',
+        KeyCode::Backslash => '\\',
+        _ => return None,
+    })
+}
+
+/// A wheel or trackpad scroll in frame pixels; positive reveals what is
+/// below. A mouse wheel notch is 40 points (AppKit's line scroll).
+fn wheel_pixels(delta: MouseScrollDelta, scale: f64) -> i32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => (-y as f64 * 40.0 * scale).round() as i32,
+        MouseScrollDelta::PixelDelta(p) => (-p.y).round() as i32,
+    }
 }
 
 /// What a left-button change means to the app. `contact` is the finger
@@ -1268,7 +1438,8 @@ impl WindowApp {
             return;
         }
         let now = Instant::now();
-        self.resize.note(native_frame(self.window_size()), now);
+        self.resize
+            .note(native_frame(self.window_size(), self.desktop), now);
         self.flush_resize(now);
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -1440,12 +1611,14 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                 return;
             }
         }
+        self.ui_scale.set(window.scale_factor());
         self.window = Some(window.clone());
         if self.panel.is_none() {
             // The app's first size: the window's, at once.
             let PhysicalSize { width, height } = window.inner_size();
             let now = Instant::now();
-            self.resize.note(native_frame((width, height)), now);
+            self.resize
+                .note(native_frame((width, height), self.desktop), now);
             self.flush_resize(now + RESIZE_MAX_WAIT);
         }
         window.request_redraw();
@@ -1526,6 +1699,9 @@ impl ApplicationHandler<UserEvent> for WindowApp {
             // A move to a screen with another scale factor changes the
             // physical size too (a Resized follows): re-render sharp.
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(w) = &self.window {
+                    self.ui_scale.set(w.scale_factor());
+                }
                 self.window_resized(event_loop)
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -1535,6 +1711,39 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                     if let Some((x, y)) = self.frame_point(true) {
                         self.contact = Some((x, y));
                         self.send(PointerEvent::Move { x, y });
+                    }
+                } else if self.desktop {
+                    if let Some((x, y)) = self.frame_point(false) {
+                        self.send(PointerEvent::Hover { x, y });
+                    }
+                }
+            }
+            // The desktop layout: a right-click (or a control-click) is a
+            // context click, the wheel and trackpad scroll.
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if self.desktop => {
+                if let Some((x, y)) = self.frame_point(false) {
+                    self.send(PointerEvent::Secondary { x, y });
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if self.desktop && self.modifiers.control_key() => {
+                if let Some((x, y)) = self.frame_point(false) {
+                    self.send(PointerEvent::Secondary { x, y });
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.desktop => {
+                if let Some((x, y)) = self.frame_point(false) {
+                    let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                    let dy = wheel_pixels(delta, scale);
+                    if dy != 0 {
+                        self.send(PointerEvent::Wheel { x, y, dy });
                     }
                 }
             }
@@ -1550,6 +1759,30 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                     for event in left_button(&mut self.contact, state, at) {
                         self.send(event);
                     }
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state: ElementState::Pressed,
+                        text,
+                        ..
+                    },
+                ..
+            } if self.desktop => {
+                let m = self.modifiers;
+                let mods = Mods {
+                    cmd: m.super_key(),
+                    shift: m.shift_key(),
+                    alt: m.alt_key(),
+                    ctrl: m.control_key(),
+                };
+                // ⌘W and ⌘Q close; Esc is the app's Back and never quits.
+                if mods.cmd && matches!(code, KeyCode::KeyW | KeyCode::KeyQ) {
+                    self.close(event_loop);
+                } else if let Some(key) = desk_key(code, text.as_deref(), mods) {
+                    self.send(PointerEvent::DeskKey { key, mods });
                 }
             }
             WindowEvent::KeyboardInput {
@@ -1931,16 +2164,27 @@ mod tests {
         assert!(parse_window_sizes("600x800,huge").is_err());
     }
 
+    fn native_frame_kobo(size: (u32, u32)) -> (u32, u32) {
+        native_frame(size, false)
+    }
+
+    #[test]
+    fn the_desktop_layout_frame_is_the_whole_window() {
+        assert_eq!(native_frame((2560, 1600), true), (2560, 1600));
+        assert_eq!(native_frame((1440, 900), true), (1440, 900));
+        assert_eq!(native_frame((0, 0), true), (1, 1));
+    }
+
     #[test]
     fn the_native_frame_is_the_window_up_to_a_portrait_aspect() {
         // Portrait and square-ish-but-narrow windows: all of it, 1:1.
-        assert_eq!(native_frame((1200, 1600)), (1200, 1600));
-        assert_eq!(native_frame((1000, 1600)), (1000, 1600));
-        assert_eq!(native_frame((840, 1120)), (840, 1120));
+        assert_eq!(native_frame_kobo((1200, 1600)), (1200, 1600));
+        assert_eq!(native_frame_kobo((1000, 1600)), (1000, 1600));
+        assert_eq!(native_frame_kobo((840, 1120)), (840, 1120));
         // Wider than 3:4: the portrait layout at full height, centred.
-        assert_eq!(native_frame((2560, 1600)), (1200, 1600));
-        assert_eq!(native_frame((1600, 1600)), (1200, 1600));
-        assert_eq!(native_frame((0, 0)), (1, 1));
+        assert_eq!(native_frame_kobo((2560, 1600)), (1200, 1600));
+        assert_eq!(native_frame_kobo((1600, 1600)), (1200, 1600));
+        assert_eq!(native_frame_kobo((0, 0)), (1, 1));
     }
 
     #[test]
@@ -1950,9 +2194,12 @@ mod tests {
         assert_eq!(to_physical((601.5, 800.25), 1.5), (902, 1200));
         // The same window moved to a 1x screen: half the pixels, laid out
         // again rather than scaled.
-        assert_eq!(native_frame(to_physical((900.0, 1200.0), 1.0)), (900, 1200));
         assert_eq!(
-            native_frame(to_physical((900.0, 1200.0), 2.0)),
+            native_frame_kobo(to_physical((900.0, 1200.0), 1.0)),
+            (900, 1200)
+        );
+        assert_eq!(
+            native_frame_kobo(to_physical((900.0, 1200.0), 2.0)),
             (1800, 2400)
         );
     }

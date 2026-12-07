@@ -24,7 +24,7 @@ pub mod light;
 pub mod network;
 pub mod power;
 
-pub use input::{FakeInput, InputSource, TouchTransform, UiEvent};
+pub use input::{DeskKey, FakeInput, InputSource, Mods, TouchTransform, UiEvent};
 pub use light::{CoalescedLight, KoboFrontlight, LightControl, SystemClock};
 
 #[derive(Debug, thiserror::Error)]

@@ -14,6 +14,11 @@
 //! swipe X1 Y1 X2 Y2 [ms]      # a drag (default 300 ms)
 //! hold X Y [ms]               # a long-press (default 1000 ms)
 //! key left|right|up|down|pageup|pagedown|space|enter|esc
+//! rclick X Y                  # desktop layout: a right-click
+//! hover X Y                   # desktop layout: the pointer moves here
+//! scroll X Y DY               # desktop layout: wheel, DY px (+ = down)
+//! dkey [cmd+][alt+][shift+][ctrl+]NAME  # desktop layout: a key, e.g.
+//!                             # cmd+1, down, enter, esc, a, cmd+alt+s
 //! wait MS
 //! wait-frame [timeout_ms]     # the next flush since the last input (default 5000)
 //! shot NAME.png               # save the newest frame to the output dir
@@ -37,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gideon_device::desktop::{Frame, PointerEvent, PointerSender};
-use gideon_device::{gesture, RefreshMode};
+use gideon_device::{gesture, DeskKey, Mods, RefreshMode};
 
 /// How long a `tap` keeps the button down.
 const TAP_MS: u64 = 60;
@@ -96,6 +101,66 @@ pub enum Command {
     },
     ExpectChanged,
     Quit,
+    RightClick {
+        x: u32,
+        y: u32,
+    },
+    Hover {
+        x: u32,
+        y: u32,
+    },
+    Scroll {
+        x: u32,
+        y: u32,
+        dy: i32,
+    },
+    DeskKey(DeskKey, Mods),
+}
+
+/// `[cmd+][alt+][shift+][ctrl+]NAME` for `dkey`.
+fn parse_desk_key(spec: &str) -> std::result::Result<(DeskKey, Mods), String> {
+    let mut mods = Mods::default();
+    let mut parts: Vec<&str> = spec.split('+').collect();
+    // "cmd++" is ⌘ and the plus key.
+    let name = if spec.ends_with("++") {
+        parts.truncate(parts.len().saturating_sub(2));
+        "+"
+    } else {
+        parts.pop().unwrap_or_default()
+    };
+    for m in parts {
+        match m {
+            "cmd" => mods.cmd = true,
+            "alt" | "opt" => mods.alt = true,
+            "shift" => mods.shift = true,
+            "ctrl" => mods.ctrl = true,
+            other => return Err(format!("dkey: unknown modifier {other:?}")),
+        }
+    }
+    let key = match name {
+        "up" => DeskKey::Up,
+        "down" => DeskKey::Down,
+        "left" => DeskKey::Left,
+        "right" => DeskKey::Right,
+        "enter" | "return" => DeskKey::Enter,
+        "esc" | "escape" => DeskKey::Escape,
+        "tab" => DeskKey::Tab,
+        "backspace" => DeskKey::Backspace,
+        "space" => DeskKey::Space,
+        "pageup" => DeskKey::PageUp,
+        "pagedown" => DeskKey::PageDown,
+        "home" => DeskKey::Home,
+        "end" => DeskKey::End,
+        "comma" => DeskKey::Char(','),
+        other => {
+            let mut chars = other.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => DeskKey::Char(c),
+                _ => return Err(format!("dkey: unknown key {other:?}")),
+            }
+        }
+    };
+    Ok((key, mods))
 }
 
 /// A command and the (1-based) line it came from.
@@ -198,6 +263,35 @@ fn parse_command(text: &str) -> std::result::Result<Command, String> {
                 y: coord(1, "y")?,
                 ms: optional(2, "duration", HOLD_MS)?,
             }
+        }
+        "rclick" => {
+            arity(2, 2)?;
+            Command::RightClick {
+                x: coord(0, "x")?,
+                y: coord(1, "y")?,
+            }
+        }
+        "hover" => {
+            arity(2, 2)?;
+            Command::Hover {
+                x: coord(0, "x")?,
+                y: coord(1, "y")?,
+            }
+        }
+        "scroll" => {
+            arity(3, 3)?;
+            Command::Scroll {
+                x: coord(0, "x")?,
+                y: coord(1, "y")?,
+                dy: args[2]
+                    .parse()
+                    .map_err(|_| format!("scroll: bad dy {:?}", args[2]))?,
+            }
+        }
+        "dkey" => {
+            arity(1, 1)?;
+            let (key, mods) = parse_desk_key(args[0])?;
+            Command::DeskKey(key, mods)
         }
         "key" => {
             arity(1, 1)?;
@@ -482,6 +576,25 @@ impl<'a> Runner<'a> {
                 self.send(PointerEvent::Key(code))?;
             }
             Command::Key(Key::Esc) | Command::Quit => return Ok(true),
+            Command::RightClick { x, y } => {
+                self.check_point(x, y)?;
+                self.input_begins();
+                self.send(PointerEvent::Secondary { x, y })?;
+            }
+            Command::Hover { x, y } => {
+                self.check_point(x, y)?;
+                self.input_begins();
+                self.send(PointerEvent::Hover { x, y })?;
+            }
+            Command::Scroll { x, y, dy } => {
+                self.check_point(x, y)?;
+                self.input_begins();
+                self.send(PointerEvent::Wheel { x, y, dy })?;
+            }
+            Command::DeskKey(key, mods) => {
+                self.input_begins();
+                self.send(PointerEvent::DeskKey { key, mods })?;
+            }
             Command::Wait(ms) => std::thread::sleep(Duration::from_millis(ms)),
             Command::WaitFrame(ms) => {
                 self.seen = self
@@ -691,6 +804,35 @@ mod tests {
         );
         assert_eq!(one("expect-changed"), Command::ExpectChanged);
         assert_eq!(one("quit"), Command::Quit);
+        assert_eq!(one("rclick 5 6"), Command::RightClick { x: 5, y: 6 });
+        assert_eq!(one("hover 5 6"), Command::Hover { x: 5, y: 6 });
+        assert_eq!(
+            one("scroll 5 6 -120"),
+            Command::Scroll {
+                x: 5,
+                y: 6,
+                dy: -120
+            }
+        );
+        assert_eq!(
+            one("dkey down"),
+            Command::DeskKey(DeskKey::Down, Mods::NONE)
+        );
+        assert_eq!(
+            one("dkey cmd+1"),
+            Command::DeskKey(DeskKey::Char('1'), Mods::CMD)
+        );
+        assert_eq!(
+            one("dkey cmd+alt+s"),
+            Command::DeskKey(
+                DeskKey::Char('s'),
+                Mods {
+                    cmd: true,
+                    alt: true,
+                    ..Mods::NONE
+                }
+            )
+        );
     }
 
     #[test]

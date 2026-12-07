@@ -29,7 +29,7 @@ use gideon_render::{GrayPage, RgbPage};
 use crate::gesture::{
     classify_gesture, classify_hold, classify_motion, queue, remote_key_to_page, LONG_PRESS_MS,
 };
-use crate::input::{InputSource, UiEvent};
+use crate::input::{DeskKey, InputSource, Mods, UiEvent};
 use crate::{blit_into, blit_rgb_into, overlay_into, Display, Error, RefreshMode, Result};
 
 /// A Kobo model the desktop window can impersonate: its panel resolution.
@@ -143,6 +143,16 @@ pub enum PointerEvent {
     /// pixels). Delivered to the app as [`UiEvent::Resize`]; never lost to
     /// a drain, and only the newest of several pending ones is kept.
     Resize { width: u32, height: u32 },
+    /// Desktop layout: the mouse moved with no button down.
+    Hover { x: u32, y: u32 },
+    /// Desktop layout: a secondary click (right button, Control-click).
+    Secondary { x: u32, y: u32 },
+    /// Desktop layout: a scroll of `dy` frame pixels over (x, y);
+    /// positive reveals what is below.
+    Wheel { x: u32, y: u32, dy: i32 },
+    /// Desktop layout: a key with its modifiers, passed through as
+    /// [`UiEvent::Key`] rather than the remote table.
+    DeskKey { key: DeskKey, mods: Mods },
 }
 
 /// The window's end of the input channel. Cheap to clone; dropping every
@@ -227,6 +237,26 @@ impl DesktopInput {
                 if let Some(event) = remote_key_to_page(code) {
                     queue(&mut self.pending, event);
                 }
+            }
+            PointerEvent::Hover { x, y } => {
+                // Only where the pointer is now matters.
+                self.pending.retain(|e| !matches!(e, UiEvent::Hover { .. }));
+                self.pending.push_back(UiEvent::Hover { x, y });
+            }
+            PointerEvent::Secondary { x, y } => {
+                self.pending.push_back(UiEvent::ContextClick { x, y });
+            }
+            PointerEvent::Wheel { x, y, dy } => {
+                // A trackpad reports a scroll as dozens of small deltas: add
+                // them up, so a slow repaint scrolls further, not later.
+                if let Some(UiEvent::Scroll { dy: pending, .. }) = self.pending.back_mut() {
+                    *pending = pending.saturating_add(dy);
+                } else {
+                    self.pending.push_back(UiEvent::Scroll { x, y, dy });
+                }
+            }
+            PointerEvent::DeskKey { key, mods } => {
+                self.pending.push_back(UiEvent::Key { key, mods });
             }
             PointerEvent::Resize { width, height } => {
                 // The newest size replaces any still waiting: the app lays
@@ -801,5 +831,63 @@ mod tests {
         assert_eq!(frames[1].pixels, vec![0xFF0000, 0x404040]);
         assert_eq!(frames[1].to_rgb8(), vec![255, 0, 0, 0x40, 0x40, 0x40]);
         assert_eq!(frames[1].mode, RefreshMode::Partial);
+    }
+
+    #[test]
+    fn desktop_layout_pointer_events_pass_through_and_coalesce() {
+        let got = feed(&[
+            (PointerEvent::Hover { x: 1, y: 1 }, 0),
+            (PointerEvent::Hover { x: 5, y: 9 }, 5),
+            (
+                PointerEvent::Wheel {
+                    x: 10,
+                    y: 20,
+                    dy: 12,
+                },
+                10,
+            ),
+            (
+                PointerEvent::Wheel {
+                    x: 10,
+                    y: 21,
+                    dy: 30,
+                },
+                12,
+            ),
+            (PointerEvent::Secondary { x: 7, y: 8 }, 20),
+            (
+                PointerEvent::DeskKey {
+                    key: DeskKey::Char('2'),
+                    mods: Mods::CMD,
+                },
+                30,
+            ),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                // Only the newest hover survives; the two wheel deltas add up.
+                UiEvent::Hover { x: 5, y: 9 },
+                UiEvent::Scroll {
+                    x: 10,
+                    y: 20,
+                    dy: 42
+                },
+                UiEvent::ContextClick { x: 7, y: 8 },
+                UiEvent::Key {
+                    key: DeskKey::Char('2'),
+                    mods: Mods::CMD
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn desk_keys_page_the_way_the_remote_does() {
+        assert_eq!(DeskKey::Down.page_direction(), Some(true));
+        assert_eq!(DeskKey::Space.page_direction(), Some(true));
+        assert_eq!(DeskKey::Up.page_direction(), Some(false));
+        assert_eq!(DeskKey::PageUp.page_direction(), Some(false));
+        assert_eq!(DeskKey::Enter.page_direction(), None);
     }
 }
