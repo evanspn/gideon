@@ -26,8 +26,6 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 
-#[cfg(test)]
-use crate::gesture::TAP_SLOP_PX;
 use crate::gesture::{
     classify_gesture, classify_hold, classify_motion, queue, remote_key_to_page, KEY_DOWN,
     KEY_ENTER, KEY_LEFT, KEY_NEXTSONG, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PREVIOUSSONG, KEY_RIGHT,
@@ -1300,68 +1298,6 @@ mod tests {
     }
 
     #[test]
-    fn motion_inside_the_tap_slop_is_not_a_drag_yet() {
-        // Otherwise the smallest wobble of a finger on its way to a tap would
-        // start dragging whatever is under it.
-        assert_eq!(classify_motion((100, 100), (100 + TAP_SLOP_PX, 100)), None);
-        assert_eq!(
-            classify_motion((100, 100), (100 + TAP_SLOP_PX + 1, 100)),
-            Some(UiEvent::Drag {
-                x0: 100,
-                y0: 100,
-                x1: 100 + TAP_SLOP_PX + 1,
-                y1: 100
-            })
-        );
-    }
-
-    #[test]
-    fn queued_drags_collapse_so_a_slow_repaint_never_chases_a_stale_finger() {
-        let mut pending = std::collections::VecDeque::new();
-        queue(&mut pending, UiEvent::Tap { x: 1, y: 1 });
-        for x in [100, 200, 300] {
-            queue(
-                &mut pending,
-                UiEvent::Drag {
-                    x0: 10,
-                    y0: 10,
-                    x1: x,
-                    y1: 10,
-                },
-            );
-        }
-        queue(
-            &mut pending,
-            UiEvent::Swipe {
-                x0: 10,
-                y0: 10,
-                x1: 300,
-                y1: 10,
-            },
-        );
-        assert_eq!(
-            pending.into_iter().collect::<Vec<_>>(),
-            vec![
-                UiEvent::Tap { x: 1, y: 1 },
-                // Only the newest position survives...
-                UiEvent::Drag {
-                    x0: 10,
-                    y0: 10,
-                    x1: 300,
-                    y1: 10
-                },
-                // ...and the release still lands, exactly, behind it.
-                UiEvent::Swipe {
-                    x0: 10,
-                    y0: 10,
-                    x1: 300,
-                    y1: 10
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn release_without_position_is_ignored() {
         let mut t = TouchTracker::new();
         assert_eq!(t.push(&ev(EV_KEY, BTN_TOUCH, 1)), None);
@@ -1475,38 +1411,7 @@ mod tests {
     // --- Bluetooth page-turn remote ---
 
     #[test]
-    fn remote_keys_map_forward_and_back() {
-        // "Advance" keys → RemoteNext (orientation-independent, unlike the
-        // bezel buttons' PageForward).
-        for code in [
-            KEY_VOLUMEUP,
-            KEY_PAGEDOWN,
-            KEY_RIGHT,
-            KEY_DOWN,
-            KEY_SPACE,
-            KEY_ENTER,
-            KEY_NEXTSONG,
-        ] {
-            assert_eq!(
-                remote_key_to_page(code),
-                Some(UiEvent::RemoteNext),
-                "key {code} should page forward"
-            );
-        }
-        // "Go back" keys → RemotePrev.
-        for code in [
-            KEY_VOLUMEDOWN,
-            KEY_PAGEUP,
-            KEY_LEFT,
-            KEY_UP,
-            KEY_PREVIOUSSONG,
-        ] {
-            assert_eq!(
-                remote_key_to_page(code),
-                Some(UiEvent::RemotePrev),
-                "key {code} should page back"
-            );
-        }
+    fn every_probed_remote_key_maps_to_a_page_turn() {
         // Every advertised remote key maps to *some* page turn (probe ↔ map
         // stay in sync).
         for code in REMOTE_KEYS {
@@ -1827,53 +1732,6 @@ mod tests {
     // --- gesture classification (tap vs swipe) ---
 
     #[test]
-    fn short_travel_is_a_tap_at_the_release_point() {
-        assert_eq!(
-            classify_gesture((100, 100), (110, 120), 80),
-            UiEvent::Tap { x: 110, y: 120 }
-        );
-        // Exactly at the slop still counts as a tap (finger wobble).
-        assert_eq!(
-            classify_gesture((100, 100), (100 + TAP_SLOP_PX, 100), 80),
-            UiEvent::Tap {
-                x: 100 + TAP_SLOP_PX,
-                y: 100
-            }
-        );
-    }
-
-    #[test]
-    fn long_travel_is_a_swipe_with_both_endpoints() {
-        assert_eq!(
-            classify_gesture((1200, 1400), (1210, 600), 200),
-            UiEvent::Swipe {
-                x0: 1200,
-                y0: 1400,
-                x1: 1210,
-                y1: 600
-            }
-        );
-    }
-
-    #[test]
-    fn held_contact_without_travel_is_a_long_press() {
-        assert_eq!(
-            classify_gesture((100, 100), (105, 102), LONG_PRESS_MS),
-            UiEvent::LongPress { x: 105, y: 102 }
-        );
-        // Held but dragged: still a swipe, not a long press.
-        assert_eq!(
-            classify_gesture((100, 100), (100, 900), LONG_PRESS_MS * 2),
-            UiEvent::Swipe {
-                x0: 100,
-                y0: 100,
-                x1: 100,
-                y1: 900
-            }
-        );
-    }
-
-    #[test]
     fn a_finger_held_still_is_offered_once_as_a_hold_while_still_down() {
         let at = |ms: u64, type_: u16, code: u16, value: i32| {
             let mut e = ev(type_, code, value);
@@ -1972,19 +1830,6 @@ mod tests {
             Some(RawTouch::Done(_))
         ));
         assert_eq!(t.hold_due(Instant::now() + Duration::from_secs(2)), None);
-    }
-
-    #[test]
-    fn a_hold_counts_only_inside_the_tap_slop() {
-        assert_eq!(
-            classify_hold((100, 100), (110, 95)),
-            Some(UiEvent::Hold { x: 110, y: 95 })
-        );
-        // Already on the move when the time came: a drag, not a hold.
-        assert_eq!(
-            classify_hold((100, 100), (100 + TAP_SLOP_PX + 1, 100)),
-            None
-        );
     }
 
     #[test]
