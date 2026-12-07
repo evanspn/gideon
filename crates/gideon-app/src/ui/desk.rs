@@ -91,11 +91,6 @@ impl Rect {
     pub fn is_empty(&self) -> bool {
         self.w == 0 || self.h == 0
     }
-
-    /// The same rectangle moved by (`dx`, `dy`).
-    fn offset(&self, dx: u32, dy: u32) -> Self {
-        Self::new(self.x + dx, self.y + dy, self.w, self.h)
-    }
 }
 
 /// How the sidebar is shown at the current width.
@@ -565,8 +560,6 @@ pub(super) enum Routed {
 
 /// The inspector's layout for one entry, shared by drawing and hit testing.
 struct InspectorLayout {
-    /// The pane, in content coordinates.
-    pane: Rect,
     cover: Rect,
     text_x: u32,
     buttons: Vec<(Rect, String, bool, Button)>,
@@ -1676,7 +1669,6 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let section_y = by + bh + g.px(18.0);
         let rows_y = section_y + g.px(32.0);
         InspectorLayout {
-            pane,
             cover,
             text_x,
             buttons,
