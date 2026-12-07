@@ -154,7 +154,9 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
   from a script instead of the mouse — `tap X Y`, `swipe X1 Y1 X2 Y2 [ms]`,
   `hold X Y [ms]`, `key left|right|pageup|pagedown|space|enter|esc`,
   `wait MS`, `wait-frame [timeout_ms]`, `shot NAME.png`,
-  `expect-flush full|partial`, `expect-pixel X Y #rrggbb [tol]`,
+  `expect-flush full|partial` (the newest flush), `expect-flushes
+  full|partial` (every flush since the last input),
+  `expect-pixel X Y #rrggbb [tol]`,
   `expect-changed`, `quit` (coordinates in panel pixels). The first failed
   expectation saves `fail.png`, prints `FAIL line N: ...` and exits
   non-zero. Works headless and in the live window, without OS-level mouse

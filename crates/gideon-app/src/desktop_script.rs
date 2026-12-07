@@ -18,6 +18,7 @@
 //! wait-frame [timeout_ms]     # the next flush since the last input (default 5000)
 //! shot NAME.png               # save the newest frame to the output dir
 //! expect-flush full|partial   # the newest flush's RefreshMode
+//! expect-flushes full|partial # every flush since the last input began
 //! expect-pixel X Y #rrggbb [tol]
 //! expect-changed              # the newest frame differs from the last shot
 //! quit
@@ -85,6 +86,7 @@ pub enum Command {
     WaitFrame(u64),
     Shot(String),
     ExpectFlush(RefreshMode),
+    ExpectFlushes(RefreshMode),
     ExpectPixel {
         x: u32,
         y: u32,
@@ -235,6 +237,14 @@ fn parse_command(text: &str) -> std::result::Result<Command, String> {
                 other => return Err(format!("expect-flush: {other:?} is not full or partial")),
             })
         }
+        "expect-flushes" => {
+            arity(1, 1)?;
+            Command::ExpectFlushes(match args[0] {
+                "full" => RefreshMode::Full,
+                "partial" => RefreshMode::Partial,
+                other => return Err(format!("expect-flushes: {other:?} is not full or partial")),
+            })
+        }
         "expect-pixel" => {
             arity(3, 4)?;
             let hex = args[2]
@@ -273,6 +283,8 @@ pub struct FrameWatch {
 #[derive(Default)]
 struct WatchState {
     latest: Option<Frame>,
+    /// The mode of every flush, in order (`flushes` long).
+    modes: Vec<RefreshMode>,
     flushes: u64,
     last_flush: Option<Instant>,
 }
@@ -281,6 +293,7 @@ impl FrameWatch {
     /// Record a flushed frame (called from the app's display sink).
     pub fn record(&self, frame: Frame) {
         let mut s = self.state.lock().unwrap();
+        s.modes.push(frame.mode);
         s.latest = Some(frame);
         s.flushes += 1;
         s.last_flush = Some(Instant::now());
@@ -289,6 +302,12 @@ impl FrameWatch {
 
     fn flushes(&self) -> u64 {
         self.state.lock().unwrap().flushes
+    }
+
+    /// The modes of the flushes after the first `since`.
+    fn modes_since(&self, since: u64) -> Vec<RefreshMode> {
+        let s = self.state.lock().unwrap();
+        s.modes.get(since as usize..).unwrap_or_default().to_vec()
     }
 
     fn latest(&self) -> Option<Frame> {
@@ -336,6 +355,8 @@ pub struct Runner<'a> {
     panel: (u32, u32),
     /// Flushes already accounted for: `wait-frame` waits for a newer one.
     seen: u64,
+    /// The flush count when the last input began (`expect-flushes`).
+    input_mark: u64,
     /// Pixels of the last `shot` (or of the settled first frame).
     reference: Option<Vec<u32>>,
 }
@@ -353,6 +374,7 @@ impl<'a> Runner<'a> {
             out_dir,
             panel,
             seen: 0,
+            input_mark: 0,
             reference: None,
         }
     }
@@ -409,6 +431,7 @@ impl<'a> Runner<'a> {
     /// after this point.
     fn input_begins(&mut self) {
         self.seen = self.watch.flushes();
+        self.input_mark = self.seen;
     }
 
     fn frame(&self) -> std::result::Result<Frame, String> {
@@ -477,6 +500,22 @@ impl<'a> Runner<'a> {
                 if got != want {
                     return Err(format!("expected a {want:?} flush, got {got:?}"));
                 }
+            }
+            Command::ExpectFlushes(want) => {
+                let modes = self.watch.modes_since(self.input_mark);
+                if modes.is_empty() {
+                    return Err("no flush since the last input".into());
+                }
+                if let Some(i) = modes.iter().position(|&m| m != want) {
+                    return Err(format!(
+                        "expected only {want:?} flushes since the last input, \
+                         but flush {} of {} was {:?} ({modes:?})",
+                        i + 1,
+                        modes.len(),
+                        modes[i]
+                    ));
+                }
+                println!("  {} {want:?} flushes since the last input", modes.len());
             }
             Command::ExpectPixel { x, y, rgb, tol } => {
                 self.check_point(x, y)?;
@@ -628,6 +667,10 @@ mod tests {
             Command::ExpectFlush(RefreshMode::Partial)
         );
         assert_eq!(
+            one("expect-flushes partial"),
+            Command::ExpectFlushes(RefreshMode::Partial)
+        );
+        assert_eq!(
             one("expect-pixel 1 2 #FF8000"),
             Command::ExpectPixel {
                 x: 1,
@@ -679,6 +722,7 @@ mod tests {
         assert!(error("swipe 1 2 3").contains("expected 4 to 5"));
         assert!(error("key home").contains("unknown key"));
         assert!(error("expect-flush medium").contains("not full or partial"));
+        assert!(error("expect-flushes medium").contains("not full or partial"));
         assert!(error("expect-pixel 1 2 red").contains("#rrggbb"));
         assert!(error("expect-pixel 1 2 #fff").contains("#rrggbb"));
         assert!(error("expect-pixel 1 2 #ffffff 300").contains("0-255"));
@@ -756,5 +800,43 @@ mod tests {
             .run(&script)
             .unwrap_err();
         assert!(err.message.contains("unchanged"), "{}", err.message);
+    }
+
+    #[test]
+    fn expect_flushes_checks_every_flush_since_the_input() {
+        let watch = FrameWatch::default();
+        watch.record(frame(vec![0], RefreshMode::Full));
+        let (sender, mut input) = gideon_device::desktop::input_channel();
+        let out = tempfile::tempdir().unwrap();
+        let script = parse(
+            "swipe 0 0 1 0 50\n\
+             wait-frame 2000\n\
+             expect-flushes partial\n\
+             tap 0 0\n\
+             wait-frame 2000\n\
+             expect-flushes partial\n",
+        )
+        .unwrap();
+        std::thread::scope(|s| {
+            let runner = Runner::new(sender, &watch, out.path().to_path_buf(), (2, 1));
+            let run = s.spawn(|| runner.run(&script));
+            use gideon_device::InputSource;
+            // The swipe: two Partial repaints (the Full landing frame came
+            // before it and doesn't count).
+            input.next_event().unwrap();
+            watch.record(frame(vec![1], RefreshMode::Partial));
+            watch.record(frame(vec![2], RefreshMode::Partial));
+            // The tap: a Partial, then a Full.
+            input.next_event().unwrap();
+            watch.record(frame(vec![3], RefreshMode::Partial));
+            watch.record(frame(vec![4], RefreshMode::Full));
+            let err = run.join().unwrap().unwrap_err();
+            assert_eq!(err.line, 6);
+            assert!(
+                err.message.contains("flush 2 of 2 was Full"),
+                "{}",
+                err.message
+            );
+        });
     }
 }
