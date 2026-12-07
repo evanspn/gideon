@@ -16,6 +16,7 @@
 //! key left|right|up|down|pageup|pagedown|space|enter|esc
 //! rclick X Y                  # desktop layout: a right-click
 //! hover X Y                   # desktop layout: the pointer moves here
+//! appearance dark|light       # desktop: macOS switches appearance
 //! scroll X Y DY               # desktop layout: wheel, DY px (+ = down)
 //! dkey [cmd+][alt+][shift+][ctrl+]NAME  # desktop layout: a key, e.g.
 //!                             # cmd+1, down, enter, esc, a, cmd+alt+s
@@ -115,6 +116,9 @@ pub enum Command {
         dy: i32,
     },
     DeskKey(DeskKey, Mods),
+    /// macOS switches to dark (`true`) or light appearance, as the
+    /// window's `ThemeChanged` reports it.
+    Appearance(bool),
 }
 
 /// `[cmd+][alt+][shift+][ctrl+]NAME` for `dkey`.
@@ -287,6 +291,14 @@ fn parse_command(text: &str) -> std::result::Result<Command, String> {
                     .parse()
                     .map_err(|_| format!("scroll: bad dy {:?}", args[2]))?,
             }
+        }
+        "appearance" => {
+            arity(1, 1)?;
+            Command::Appearance(match args[0] {
+                "dark" => true,
+                "light" => false,
+                other => return Err(format!("appearance: {other:?} is not dark or light")),
+            })
         }
         "dkey" => {
             arity(1, 1)?;
@@ -595,6 +607,10 @@ impl<'a> Runner<'a> {
                 self.input_begins();
                 self.send(PointerEvent::DeskKey { key, mods })?;
             }
+            Command::Appearance(dark) => {
+                self.input_begins();
+                self.send(PointerEvent::Appearance { dark })?;
+            }
             Command::Wait(ms) => std::thread::sleep(Duration::from_millis(ms)),
             Command::WaitFrame(ms) => {
                 self.seen = self
@@ -806,6 +822,8 @@ mod tests {
         assert_eq!(one("quit"), Command::Quit);
         assert_eq!(one("rclick 5 6"), Command::RightClick { x: 5, y: 6 });
         assert_eq!(one("hover 5 6"), Command::Hover { x: 5, y: 6 });
+        assert_eq!(one("appearance dark"), Command::Appearance(true));
+        assert_eq!(one("appearance light"), Command::Appearance(false));
         assert_eq!(
             one("scroll 5 6 -120"),
             Command::Scroll {

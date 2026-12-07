@@ -143,6 +143,10 @@ pub enum PointerEvent {
     /// pixels). Delivered to the app as [`UiEvent::Resize`]; never lost to
     /// a drain, and only the newest of several pending ones is kept.
     Resize { width: u32, height: u32 },
+    /// The window's light/dark appearance (macOS), at start and on change.
+    /// Delivered as [`UiEvent::Appearance`]; like a resize, never lost to a
+    /// drain.
+    Appearance { dark: bool },
     /// Desktop layout: the mouse moved with no button down.
     Hover { x: u32, y: u32 },
     /// Desktop layout: a secondary click (right button, Control-click).
@@ -265,6 +269,11 @@ impl DesktopInput {
                     .retain(|e| !matches!(e, UiEvent::Resize { .. }));
                 self.pending.push_back(UiEvent::Resize { width, height });
             }
+            PointerEvent::Appearance { dark } => {
+                self.pending
+                    .retain(|e| !matches!(e, UiEvent::Appearance { .. }));
+                self.pending.push_back(UiEvent::Appearance { dark });
+            }
         }
     }
 
@@ -334,14 +343,27 @@ impl DesktopInput {
             .rev()
             .find(|e| matches!(e, UiEvent::Resize { .. }))
             .copied();
+        let mut appearance = self
+            .pending
+            .iter()
+            .rev()
+            .find(|e| matches!(e, UiEvent::Appearance { .. }))
+            .copied();
         while let Ok(event) = self.rx.try_recv() {
-            if let PointerEvent::Resize { width, height } = event {
-                resize = Some(UiEvent::Resize { width, height });
+            match event {
+                PointerEvent::Resize { width, height } => {
+                    resize = Some(UiEvent::Resize { width, height });
+                }
+                PointerEvent::Appearance { dark } => {
+                    appearance = Some(UiEvent::Appearance { dark });
+                }
+                _ => {}
             }
         }
         self.contact = None;
         self.pending.clear();
         self.pending.extend(resize);
+        self.pending.extend(appearance);
     }
 }
 
