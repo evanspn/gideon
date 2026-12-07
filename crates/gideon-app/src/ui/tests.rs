@@ -8966,6 +8966,260 @@ fn a_slider_scrubs_from_wherever_the_finger_lands_and_goes_both_ways() {
     assert_eq!(levels.borrow().1, 0, "warmth was never touched");
 }
 
+// --- frontlight write coalescing ---
+
+/// A clock that moves on by `step` every time it is read, so a scripted run
+/// of the event loop spends time without sleeping.
+#[derive(Clone)]
+struct SteppingClock {
+    now: std::rc::Rc<std::cell::Cell<std::time::Instant>>,
+    start: std::time::Instant,
+    step: std::time::Duration,
+}
+
+impl SteppingClock {
+    fn new(step_ms: u64) -> Self {
+        let start = std::time::Instant::now();
+        Self {
+            now: std::rc::Rc::new(std::cell::Cell::new(start)),
+            start,
+            step: std::time::Duration::from_millis(step_ms),
+        }
+    }
+    fn elapsed(&self) -> std::time::Duration {
+        self.now.get() - self.start
+    }
+}
+
+impl gideon_device::light::Clock for SteppingClock {
+    fn now(&self) -> std::time::Instant {
+        let t = self.now.get();
+        self.now.set(t + self.step);
+        t
+    }
+}
+
+type SharedSaves = std::rc::Rc<RefCell<Vec<(u8, u8)>>>;
+
+/// The device's lamp stack: a `CoalescedLight` over a fake backend whose log
+/// is the hardware writes, with every settings save recorded.
+fn coalesced_lights(
+    step_ms: u64,
+) -> (SharedLog, SharedSaves, SteppingClock, Box<dyn LightControl>) {
+    let (_, log, backend) = lights_recording_raw();
+    let saves = SharedSaves::default();
+    let clock = SteppingClock::new(step_ms);
+    let s = saves.clone();
+    let light = gideon_device::CoalescedLight::new(
+        backend,
+        Box::new(clock.clone()),
+        Box::new(move |b, w| s.borrow_mut().push((b, w))),
+    );
+    (log, saves, clock, Box::new(light))
+}
+
+fn lights_recording_raw() -> (SharedLevels, SharedLog, FakeLights) {
+    let levels = std::rc::Rc::new(RefCell::new((20u8, 0u8)));
+    let log = SharedLog::default();
+    (levels.clone(), log.clone(), FakeLights { levels, log })
+}
+
+/// Geometry of the open quick-settings sheet's sliders: (x for a percent,
+/// y of slider row `i`).
+fn quick_slider_geometry(
+    app: &UiApp<MemoryDisplay, FakeInput, FakeGateway>,
+) -> (impl Fn(u32) -> u32, impl Fn(u32) -> u32) {
+    let l = layout();
+    let sheet_top = app.sheet_bounds().expect("a sheet is open").0;
+    let title_h = (l.text_px * 1.6) as u32;
+    let track = l.width - l.pad * 2;
+    let (pad, row_h) = (l.pad, l.row_h);
+    (
+        move |percent: u32| pad + track * percent / 100,
+        move |i: u32| {
+            sheet_top
+                + title_h
+                + super::SETTINGS_GAP
+                + i * (row_h + super::SETTINGS_GAP)
+                + row_h / 2
+        },
+    )
+}
+
+#[test]
+fn a_slider_drag_throttles_lamp_writes_and_saves_once_at_touch_up() {
+    // The slider's fill follows every increment, but the lamp gets the newest
+    // level at most every 100 ms, the final level at touch-up, and
+    // settings.json one save — not one sysfs write and one save per step.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_cbz(&lib.join("Berserk/vol1.cbz"), 2);
+    let (log, saves, clock, lights) = coalesced_lights(5);
+    let mut app = app(&lib, FakeGateway::default(), vec![])
+        .with_lights(lights)
+        .with_settings_dir(dir.path().join("d"));
+    app.run().unwrap();
+    app.open_quick_settings().unwrap();
+    let (at, row) = quick_slider_geometry(&app);
+    let y = row(0);
+
+    // One drag from 10% to 90%, a report per percent, then the lift.
+    let mut events: Vec<UiEvent> = (11..=90)
+        .map(|p| UiEvent::Drag {
+            x0: at(10),
+            y0: y,
+            x1: at(p),
+            y1: y,
+        })
+        .collect();
+    events.push(UiEvent::Swipe {
+        x0: at(10),
+        y0: y,
+        x1: at(90),
+        y1: y,
+    });
+    app.input = FakeInput::new(events);
+    let before = app.display().flushes.len();
+    let t0 = clock.elapsed();
+    app.run().unwrap();
+    let elapsed = clock.elapsed() - t0;
+
+    let shown = app.quick_sliders()[0].1;
+    assert_eq!(shown, 90, "the slider followed the finger to the end");
+    let writes = log.borrow().clone();
+    let bound = (elapsed.as_millis() as usize).div_ceil(100) + 1;
+    assert!(
+        writes.len() <= bound,
+        "{} lamp writes in {elapsed:?} (bound {bound}): {writes:?}",
+        writes.len()
+    );
+    assert!(
+        writes.len() < 80 / 2,
+        "80 increments must not mean 80 writes: {writes:?}"
+    );
+    assert_eq!(
+        writes.last(),
+        Some(&Lamp::Brightness(90)),
+        "final level lands"
+    );
+    assert_eq!(
+        *saves.borrow(),
+        [(90, 0)],
+        "settings saved once, at touch-up"
+    );
+
+    // Every increment still repainted the slider, as a bounded Partial (the
+    // first flush is this run's opening paint).
+    let flushes = &app.display().flushes[before + 1..];
+    assert_eq!(flushes.len(), 80, "one repaint per increment");
+    assert!(
+        flushes.iter().all(|m| *m == RefreshMode::Partial),
+        "a slider value change must never flash: {flushes:?}"
+    );
+
+    // After the lift nothing more goes to the lamp or the disk.
+    let lights = app.lights.as_mut().unwrap();
+    assert_eq!(lights.due_in(), None, "nothing pending after touch-up");
+    for _ in 0..100 {
+        lights.tick();
+    }
+    assert_eq!(log.borrow().len(), writes.len(), "no write after touch-up");
+    assert_eq!(saves.borrow().len(), 1, "no second save");
+}
+
+#[test]
+fn repeated_slider_taps_coalesce_and_land_after_a_short_idle() {
+    // Taps have no lift that ends the adjustment: the final level reaches
+    // the lamp, and settings.json, once the taps stop — via the event loop's
+    // own wait, with no further input.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_cbz(&lib.join("Berserk/vol1.cbz"), 2);
+    let (log, saves, _clock, lights) = coalesced_lights(5);
+    let mut app = app(&lib, FakeGateway::default(), vec![])
+        .with_lights(lights)
+        .with_settings_dir(dir.path().join("d"));
+    app.run().unwrap();
+    app.open_quick_settings().unwrap();
+    let (at, row) = quick_slider_geometry(&app);
+    let y = row(1);
+
+    let taps = [30, 40, 50, 60, 70]
+        .into_iter()
+        .map(|p| UiEvent::Tap { x: at(p), y })
+        .collect();
+    // Plenty of idle waits after the last tap; the loop stops waiting on
+    // the lamp (and the script errors out) once it has settled.
+    app.input = FakeInput::new(taps).with_idle_after(1000);
+    app.run().unwrap();
+
+    assert_eq!(
+        app.quick_sliders()[1].1,
+        70,
+        "the slider shows the last tap"
+    );
+    let writes = log.borrow().clone();
+    assert!(writes.len() < 5, "five quick taps coalesce: {writes:?}");
+    assert_eq!(
+        writes.first(),
+        Some(&Lamp::Warmth(30)),
+        "first tap is immediate"
+    );
+    assert_eq!(
+        writes.last(),
+        Some(&Lamp::Warmth(70)),
+        "last tap lands after idle"
+    );
+    assert_eq!(
+        *saves.borrow(),
+        [(20, 70)],
+        "saved once, after the taps stop"
+    );
+    assert!(
+        app.input.idle_after > 0,
+        "settled within the scripted idle, not at exit"
+    );
+}
+
+#[test]
+fn a_reader_edge_slide_throttles_lamp_writes_and_saves_once_at_lift() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("Manga");
+    make_cbz(&lib.join("Sample/vol1.cbz"), 3);
+    let (log, saves, _clock, lights) = coalesced_lights(5);
+
+    // Up the right edge a percent at a time (H / 100 px per percent), +50.
+    let step = |n: u32| H - 100 - n * H / 100;
+    let mut events = vec![tap_nav(0), tap_shelf_cell0()];
+    events.extend((1..=50).map(|n| UiEvent::Drag {
+        x0: W - 5,
+        y0: H - 100,
+        x1: W - 5,
+        y1: step(n),
+    }));
+    events.push(UiEvent::Swipe {
+        x0: W - 5,
+        y0: H - 100,
+        x1: W - 5,
+        y1: step(50),
+    });
+    events.push(reader_tap_back());
+    let mut app = app(&lib, FakeGateway::default(), events).with_lights(lights);
+    app.run().unwrap();
+
+    let writes = log.borrow().clone();
+    assert!(
+        writes.len() < 25,
+        "50 increments, far fewer writes: {writes:?}"
+    );
+    assert_eq!(
+        writes.last(),
+        Some(&Lamp::Brightness(70)),
+        "lands on 20 + 50"
+    );
+    assert_eq!(*saves.borrow(), [(70, 0)], "saved once, at the lift");
+}
+
 #[test]
 fn a_drag_that_starts_off_the_sliders_leaves_the_sheet_alone() {
     // Dismissal is a TAP outside the sheet. A drag that begins on a tile, on

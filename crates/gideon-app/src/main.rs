@@ -752,17 +752,21 @@ fn cmd_browse(library: PathBuf, screenshot: Option<PathBuf>, screen: &str) -> Re
     // TODO: `saved.auto_check_updates` is persisted by the Settings screen
     // but nothing acts on it yet. When wiring it up, run the check on an
     // idle Home repaint — a network call here would delay the first paint.
-    // Frontlight: restore the saved levels, persist every change from the
-    // reader's edge slides.
+    // Frontlight: restore the saved levels. Changes from the sliders and
+    // edge slides are coalesced: the lamp gets the newest level at most
+    // every 100 ms while a finger moves, and the final level (plus one
+    // settings save) when input stops.
     let mut frontlight = gideon_device::KoboFrontlight::new(
         saved.frontlight_brightness.min(100) as u8,
         saved.frontlight_warmth.min(100) as u8,
     );
     frontlight.apply();
-    let lights = Box::new(PersistedLights {
-        inner: frontlight,
-        data_dir: data_dir.clone(),
-    });
+    let lights_dir = data_dir.clone();
+    let lights = Box::new(gideon_device::CoalescedLight::new(
+        frontlight,
+        Box::new(gideon_device::SystemClock),
+        Box::new(move |b, w| persist_frontlight(&lights_dir, b, w)),
+    ));
     // Power button / sleep cover: suspend to RAM via the Nickel/KOReader
     // sysfs dance. The call blocks until the device wakes up.
     let sleeper: ui::SleepFn = Box::new(|| {
@@ -892,45 +896,15 @@ fn should_reboot_past_stale_launcher(
     marker && (platform.is_some_and(|p| p.starts_with("mt")) || wmt_wifi_node)
 }
 
-/// Frontlight wrapper that writes every change through to settings.json,
-/// so brightness and warmth survive restarts.
+/// Save the frontlight levels to settings.json, so brightness and warmth
+/// survive restarts. Called once per settled adjustment, not per step.
 #[cfg(feature = "kobo")]
-struct PersistedLights {
-    inner: gideon_device::KoboFrontlight,
-    data_dir: PathBuf,
-}
-
-#[cfg(feature = "kobo")]
-impl PersistedLights {
-    fn persist(&self) {
-        use gideon_device::LightControl as _;
-        let mut settings = gideon_core::Settings::load(&self.data_dir).unwrap_or_default();
-        settings.frontlight_brightness = u32::from(self.inner.brightness());
-        settings.frontlight_warmth = u32::from(self.inner.warmth());
-        if let Err(e) = settings.save(&self.data_dir) {
-            eprintln!("gideon: couldn't persist frontlight settings: {e}");
-        }
-    }
-}
-
-#[cfg(feature = "kobo")]
-impl gideon_device::LightControl for PersistedLights {
-    fn brightness(&self) -> u8 {
-        self.inner.brightness()
-    }
-
-    fn set_brightness(&mut self, percent: u8) {
-        self.inner.set_brightness(percent);
-        self.persist();
-    }
-
-    fn warmth(&self) -> u8 {
-        self.inner.warmth()
-    }
-
-    fn set_warmth(&mut self, percent: u8) {
-        self.inner.set_warmth(percent);
-        self.persist();
+fn persist_frontlight(data_dir: &std::path::Path, brightness: u8, warmth: u8) {
+    let mut settings = gideon_core::Settings::load(data_dir).unwrap_or_default();
+    settings.frontlight_brightness = u32::from(brightness);
+    settings.frontlight_warmth = u32::from(warmth);
+    if let Err(e) = settings.save(data_dir) {
+        eprintln!("gideon: couldn't persist frontlight settings: {e}");
     }
 }
 
