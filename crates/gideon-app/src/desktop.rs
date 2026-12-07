@@ -438,6 +438,7 @@ fn run_script_headless(
     job: ScriptJob,
     first_frame: Option<&Path>,
 ) -> Result<()> {
+    let script_library = library.clone();
     let watch = Arc::new(desktop_script::FrameWatch::default());
     let first: Arc<Mutex<Option<Frame>>> = Arc::default();
     let (sender, input) = input_channel();
@@ -463,8 +464,9 @@ fn run_script_headless(
         )?
     };
     let panel = (profile.width, profile.height);
-    let result =
-        desktop_script::Runner::new(sender, &watch, job.out_dir.clone(), panel).run(&job.lines);
+    let result = desktop_script::Runner::new(sender, &watch, job.out_dir.clone(), panel)
+        .with_library(script_library)
+        .run(&job.lines);
     // The runner dropped the only sender: the app is winding down.
     let app = join_within(worker, CLOSE_GRACE);
     if let (Some(out), Some(frame)) = (first_frame, first.lock().unwrap().take()) {
@@ -777,6 +779,8 @@ fn run_window(
         launch_update_check: true,
         ..AppLayout::fixed(layout)
     };
+    // The app thread takes `library`; the window and a script import into it.
+    let window_library = library.clone();
     let scale = app_layout.scale.clone();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     {
@@ -841,12 +845,14 @@ fn run_window(
             let out_dir = job.out_dir.clone();
             let panel = (profile.width, profile.height);
             let done = proxy.clone();
+            let script_library = window_library.clone();
             Some(
                 std::thread::Builder::new()
                     .name("gideon-script".into())
                     .spawn(move || {
-                        let result =
-                            desktop_script::Runner::new(sender, &watch, out_dir, panel).run(&lines);
+                        let result = desktop_script::Runner::new(sender, &watch, out_dir, panel)
+                            .with_library(script_library)
+                            .run(&lines);
                         let _ = done.send_event(UserEvent::ScriptDone);
                         result
                     })?,
@@ -886,6 +892,8 @@ fn run_window(
         next_test_size: None,
         desktop: layout == Layout::Desktop,
         ui_scale: scale,
+        library: window_library,
+        dropped: Vec::new(),
         _proxy: proxy,
     };
     event_loop.run_app(&mut window_app)?;
@@ -943,6 +951,18 @@ const TEST_SIZE_INTERVAL: Duration = Duration::from_millis(1500);
 /// File in the data dir with the native window's last frame: `x y w h`,
 /// the outer position in physical pixels and the inner size in points.
 const WINDOW_GEOMETRY_FILE: &str = "desktop-window";
+/// The same for the desktop (Library) layout. A layout keeps its own size:
+/// the Library wants a wide window, the native Kobo layout a portrait one,
+/// and switching between them should not hand either the other's shape.
+const DESK_WINDOW_GEOMETRY_FILE: &str = "desktop-window-library";
+
+fn geometry_file(desktop: bool) -> &'static str {
+    if desktop {
+        DESK_WINDOW_GEOMETRY_FILE
+    } else {
+        WINDOW_GEOMETRY_FILE
+    }
+}
 
 /// The framebuffer for a native window whose content area is `window`
 /// physical pixels: all of it, except that a window wider than
@@ -987,8 +1007,18 @@ struct WindowGeometry {
     height: f64,
 }
 
-fn read_window_geometry(dir: &Path) -> Option<WindowGeometry> {
-    let text = std::fs::read_to_string(dir.join(WINDOW_GEOMETRY_FILE)).ok()?;
+fn read_window_geometry(dir: &Path, desktop: bool) -> Option<WindowGeometry> {
+    // Before the layouts kept separate frames there was only the one file,
+    // and the app (the desktop layout) wrote it: start from that.
+    let text = std::fs::read_to_string(dir.join(geometry_file(desktop)))
+        .or_else(|e| {
+            if desktop {
+                std::fs::read_to_string(dir.join(WINDOW_GEOMETRY_FILE))
+            } else {
+                Err(e)
+            }
+        })
+        .ok()?;
     let mut it = text.split_whitespace();
     let geometry = WindowGeometry {
         x: it.next()?.parse().ok()?,
@@ -999,10 +1029,10 @@ fn read_window_geometry(dir: &Path) -> Option<WindowGeometry> {
     (geometry.width.is_finite() && geometry.height.is_finite()).then_some(geometry)
 }
 
-fn store_window_geometry(dir: &Path, g: WindowGeometry) -> Result<()> {
+fn store_window_geometry(dir: &Path, desktop: bool, g: WindowGeometry) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(
-        dir.join(WINDOW_GEOMETRY_FILE),
+        dir.join(geometry_file(desktop)),
         format!("{} {} {:.0} {:.0}\n", g.x, g.y, g.width, g.height),
     )?;
     Ok(())
@@ -1125,6 +1155,20 @@ impl ResizeDebounce {
     }
 }
 
+/// Copy dropped files into the library and say what arrived, as the app
+/// hears it. Shared by the window and the `drop` script command.
+pub(crate) fn import_dropped(files: &[PathBuf], library: &Path) -> PointerEvent {
+    let books = ui::books_dir_for(library);
+    let got = crate::import::import_files(files, library, &books);
+    for (file, why) in &got.skipped {
+        eprintln!("gideon: not imported: {} ({why})", file.display());
+    }
+    PointerEvent::Imported {
+        manga: u32::try_from(got.manga).unwrap_or(u32::MAX),
+        books: u32::try_from(got.books).unwrap_or(u32::MAX),
+    }
+}
+
 /// What the app thread tells the window.
 #[derive(Debug)]
 enum UserEvent {
@@ -1189,6 +1233,11 @@ struct WindowApp {
     desktop: bool,
     /// The window's scale factor, for the desktop layout's points.
     ui_scale: SharedScale,
+    /// The manga library, where dropped files are copied.
+    library: PathBuf,
+    /// Files dropped since the event loop last went idle: one drag of
+    /// several files is one import.
+    dropped: Vec<PathBuf>,
     _proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -1452,7 +1501,7 @@ impl WindowApp {
             width: size.width,
             height: size.height,
         };
-        if let Err(e) = store_window_geometry(&dir, geometry) {
+        if let Err(e) = store_window_geometry(&dir, self.desktop, geometry) {
             eprintln!("gideon: couldn't save the window size: {e:#}");
         }
     }
@@ -1588,7 +1637,11 @@ impl WindowApp {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) -> winit::window::WindowAttributes {
-        let stored = self.geometry_dir.as_deref().and_then(read_window_geometry);
+        let desktop = self.desktop;
+        let stored = self
+            .geometry_dir
+            .as_deref()
+            .and_then(|dir| read_window_geometry(dir, desktop));
         let requested = self.test_sizes.pop_front();
         let screens: Vec<ScreenRect> = event_loop
             .available_monitors()
@@ -1706,6 +1759,23 @@ impl ApplicationHandler<UserEvent> for WindowApp {
         }
     }
 
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.dropped.is_empty() {
+            return;
+        }
+        let files = std::mem::take(&mut self.dropped);
+        let Some(sender) = self.sender.clone() else {
+            return;
+        };
+        let library = self.library.clone();
+        // Copying a large archive must not stall the window.
+        let _ = std::thread::Builder::new()
+            .name("gideon-import".into())
+            .spawn(move || {
+                sender.send(import_dropped(&files, &library));
+            });
+    }
+
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached { .. } = cause {
             if let Some(since) = self.closing_since {
@@ -1754,6 +1824,7 @@ impl ApplicationHandler<UserEvent> for WindowApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => self.close(event_loop),
+            WindowEvent::DroppedFile(path) if self.desktop => self.dropped.push(path),
             WindowEvent::RedrawRequested => self.redraw(),
             // A move to a screen with another scale factor changes the
             // physical size too (a Resized follows): re-render sharp.
@@ -2422,17 +2493,28 @@ mod tests {
     #[test]
     fn window_geometry_round_trips() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_window_geometry(dir.path()), None);
+        assert_eq!(read_window_geometry(dir.path(), false), None);
         let g = WindowGeometry {
             x: -1200,
             y: 64,
             width: 720.0,
             height: 960.0,
         };
-        store_window_geometry(dir.path(), g).unwrap();
-        assert_eq!(read_window_geometry(dir.path()), Some(g));
+        store_window_geometry(dir.path(), false, g).unwrap();
+        assert_eq!(read_window_geometry(dir.path(), false), Some(g));
+        // The desktop layout starts from the old shared file…
+        assert_eq!(read_window_geometry(dir.path(), true), Some(g));
+        let wide = WindowGeometry {
+            width: 1440.0,
+            height: 900.0,
+            ..g
+        };
+        store_window_geometry(dir.path(), true, wide).unwrap();
+        // …then each layout keeps its own frame.
+        assert_eq!(read_window_geometry(dir.path(), true), Some(wide));
+        assert_eq!(read_window_geometry(dir.path(), false), Some(g));
         std::fs::write(dir.path().join(WINDOW_GEOMETRY_FILE), "garbage").unwrap();
-        assert_eq!(read_window_geometry(dir.path()), None);
+        assert_eq!(read_window_geometry(dir.path(), false), None);
     }
 
     #[test]

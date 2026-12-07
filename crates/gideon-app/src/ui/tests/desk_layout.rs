@@ -347,10 +347,12 @@ fn a_right_click_opens_the_kobo_long_press_actions_at_the_pointer() {
         app.sheet = None;
     }
     assert_eq!(labels[0], "Open");
+    // Then the Kobo sheet's rows, then the desktop's own (Show in Finder…).
     assert_eq!(
-        labels[1..],
+        labels[1..=kobo.len()],
         kobo.iter().map(String::as_str).collect::<Vec<_>>()[..]
     );
+    assert_eq!(labels[kobo.len() + 1], "Show in Finder");
     assert!(matches!(menu.rows[3].2, MenuAction::SeriesSheet(2)));
 
     // "Delete this chapter" asks first, as the Kobo sheet does.

@@ -340,3 +340,41 @@ fn aa_opens_the_text_settings_over_the_page() {
         "Esc closed the sheet, not the book"
     );
 }
+
+#[test]
+fn cmd_close_bracket_returns_to_where_back_came_from() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = desk_app(tmp.path(), (1280, 800), StartScreen::Library);
+    let card = app
+        .desk_entries()
+        .into_iter()
+        .find_map(|e| match e {
+            desk::Entry::Series(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    app.desk_open_chapters(&card).unwrap();
+    let chapters = std::mem::discriminant(app.screen());
+    assert!(!app.desk_library_active());
+    let cmd = |c| UiEvent::Key {
+        key: DeskKey::Char(c),
+        mods: Mods::CMD,
+    };
+    let _ = app.desk_event(cmd('['));
+    assert!(app.desk_library_active());
+    let _ = app.desk_event(cmd(']'));
+    assert_eq!(
+        std::mem::discriminant(app.screen()),
+        chapters,
+        "forward again"
+    );
+    // Nothing further forward: ⌘] does nothing.
+    let _ = app.desk_event(cmd(']'));
+    assert_eq!(std::mem::discriminant(app.screen()), chapters);
+    // Going somewhere new forgets the forward history.
+    let _ = app.desk_event(cmd('['));
+    let _ = app.desk_event(cmd('4'));
+    let _ = app.desk_event(cmd('2'));
+    let _ = app.desk_event(cmd(']'));
+    assert!(app.desk_library_active());
+}
