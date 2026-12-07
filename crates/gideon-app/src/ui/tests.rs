@@ -80,6 +80,13 @@ struct FakeGateway {
     dmg_offline: bool,
     /// How many .dmg downloads were requested.
     dmg_downloads: std::cell::Cell<usize>,
+    /// The .dmg job reports this much received (and of what size) at once.
+    dmg_progress: Option<(u64, Option<u64>)>,
+    /// While set, the .dmg job waits (as a slow download), until it is
+    /// cleared or the download is cancelled.
+    dmg_hold: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The .dmg job saw its cancel and stopped.
+    dmg_saw_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// How many cover downloads were requested.
     covers: std::cell::Cell<usize>,
     /// Source ids passed to `uninstall_source`, in order.
@@ -113,6 +120,9 @@ impl Default for FakeGateway {
             dmg_latest: None,
             dmg_offline: false,
             dmg_downloads: std::cell::Cell::new(0),
+            dmg_progress: None,
+            dmg_hold: None,
+            dmg_saw_cancel: std::sync::Arc::default(),
             covers: std::cell::Cell::new(0),
             uninstalled: RefCell::new(Vec::new()),
             catalogs: Vec::new(),
@@ -224,6 +234,34 @@ impl SourceGateway for FakeGateway {
             v.to_string(),
             PathBuf::from("/home/me/Downloads").join(name),
         ))
+    }
+
+    fn dmg_update_job(&self) -> super::gateway::DmgJob {
+        use std::sync::atomic::Ordering;
+        self.dmg_downloads.set(self.dmg_downloads.get() + 1);
+        let latest = self.dmg_latest;
+        let progress = self.dmg_progress;
+        let hold = self.dmg_hold.clone();
+        let saw_cancel = std::sync::Arc::clone(&self.dmg_saw_cancel);
+        Box::new(move |transfer| {
+            if let Some((received, total)) = progress {
+                transfer.begin(total);
+                transfer.advance(received);
+            }
+            while hold.as_ref().is_some_and(|h| h.load(Ordering::SeqCst)) {
+                if transfer.is_cancelled() {
+                    saw_cancel.store(true, Ordering::SeqCst);
+                    return Err(gideon_sources::Error::Cancelled.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let v = latest.ok_or_else(|| anyhow!("no newer release to download"))?;
+            let name = format!("gideon-desktop-macos-arm64-v{v}.dmg");
+            Ok((
+                v.to_string(),
+                PathBuf::from("/home/me/Downloads").join(name),
+            ))
+        })
     }
 
     fn book_catalogs(&self) -> Vec<gideon_core::BookCatalog> {

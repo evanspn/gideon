@@ -44,6 +44,7 @@ pub(super) mod reader;
 pub(super) mod scroll;
 pub(super) mod sheets;
 pub(super) mod today;
+pub(super) mod update;
 pub(super) mod window;
 
 /// The modifiers the menu bar's "Check for Updates…" sends with `u`: every
@@ -600,6 +601,8 @@ pub(super) struct DeskState {
     pub running_screen_menu: bool,
     /// Covers being fetched for the source lists (`covers`).
     pub covers: covers::CoverFetch,
+    /// The update being downloaded behind its progress sheet (`update`).
+    pub update: Option<update::UpdateDownload>,
     /// How far Discover is scrolled, in pixels.
     pub discover_scroll: u32,
     /// Manga series and books, for the sidebar counts.
@@ -674,6 +677,7 @@ impl DeskState {
             menu_screen: None,
             running_screen_menu: false,
             covers: covers::CoverFetch::default(),
+            update: None,
             discover_scroll: 0,
             counts: (0, 0),
             pending_key: None,

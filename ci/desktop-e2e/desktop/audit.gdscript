@@ -1,10 +1,11 @@
 # fixture: --long --book-searches
-# The last Kobo-styled screens at 1440x900: the update prompt and messages
-# are alert sheets under the toolbar over the dimmed window, their default
-# button in the accent (no black button); a chapter's ⋮ menu opens at the
-# click; the Internet Archive's search is a sheet with its recent searches.
-# Ink & Rust accent #a85f38. (Removing a source and the source lists with
-# covers need installed sources, so they are unit-tested: desk_audit.rs.)
+# The last Kobo-styled screens at 1440x900: the update prompt, its
+# download's progress and messages are sheets under the toolbar over the
+# dimmed window, their default button in the accent (no black button); a
+# chapter's ⋮ menu opens at the click; the Internet Archive's search is a
+# sheet with its recent searches. Ink & Rust accent #a85f38. (Removing a
+# source and the source lists with covers need installed sources, so they
+# are unit-tested: desk_audit.rs.)
 
 # The menu bar's "Check for Updates..." against the local feed (a v99.0.0).
 dkey cmd+alt+shift+ctrl+u
@@ -20,6 +21,27 @@ wait-frame
 expect-changed
 expect-pixel 100 600 #ffffff 8
 expect-pixel 830 130 #ffffff 8
+
+# Download shows its progress in the sheet, not a blank page: the bar
+# (the feed's .dmg is unreachable, so no size is known and a segment slides
+# along it) and Cancel alone, the window still dimmed behind. Esc cancels
+# it: the window is back and no failure follows.
+dkey cmd+alt+shift+ctrl+u
+wait-frame 10000
+dkey enter
+wait-frame
+shot update-progress.png
+expect-pixel 540 99 #a85f38 8
+expect-pixel 890 99 #e4e4e4 8
+expect-pixel 830 160 #ffffff 8
+expect-pixel 100 600 #999999 8
+dkey esc
+wait-frame
+shot update-cancelled.png
+expect-pixel 100 600 #ffffff 8
+wait 3000
+expect-pixel 100 600 #ffffff 8
+expect-pixel 540 99 #ffffff 8
 
 # Again, and Return downloads: the feed's .dmg is unreachable, and the
 # failure is a message, an alert sheet of its own with an accent OK.

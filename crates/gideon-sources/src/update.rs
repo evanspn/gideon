@@ -389,6 +389,13 @@ pub fn download_dmg(
     downloads_dir: &Path,
 ) -> Result<PathBuf> {
     let bytes = fetcher.get(&release.asset_url)?;
+    save_dmg(release, &bytes, downloads_dir)
+}
+
+/// The second half of [`download_dmg`], for bytes fetched some other way
+/// (with progress, see [`crate::UreqFetcher::get_with_transfer`]): check
+/// they are a whole disk image, then save them under the release's name.
+pub fn save_dmg(release: &ReleaseInfo, bytes: &[u8], downloads_dir: &Path) -> Result<PathBuf> {
     let trailer = bytes.len().checked_sub(512).map(|at| &bytes[at..at + 4]);
     if trailer != Some(b"koly".as_slice()) {
         return Err(Error::Fetch {
@@ -399,7 +406,7 @@ pub fn download_dmg(
     std::fs::create_dir_all(downloads_dir)?;
     let name = UpdateAsset::MacDmg.file_name(&release.version);
     let part = downloads_dir.join(format!(".{name}.part"));
-    std::fs::write(&part, &bytes)?;
+    std::fs::write(&part, bytes)?;
     let path = downloads_dir.join(name);
     std::fs::rename(&part, &path)?;
     Ok(path)

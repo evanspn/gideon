@@ -5,6 +5,8 @@
 //! canned responses and no network.
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use url::Url;
@@ -53,6 +55,55 @@ fn with_retry<T>(
         }
     }
     Err(last)
+}
+
+/// A download in progress, shared with whoever shows it: the bytes received
+/// so far, the size the server announced, and a switch that cancels it.
+///
+/// [`UreqFetcher::get_with_transfer`] fills it in from its own thread; the
+/// UI reads it and may call [`Transfer::cancel`] at any time.
+#[derive(Debug, Default)]
+pub struct Transfer {
+    received: AtomicU64,
+    /// The announced size; 0 when the server sent none.
+    total: AtomicU64,
+    cancelled: AtomicBool,
+}
+
+impl Transfer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bytes received so far, and the whole size when the server said it.
+    pub fn progress(&self) -> (u64, Option<u64>) {
+        let total = self.total.load(Ordering::Relaxed);
+        (
+            self.received.load(Ordering::Relaxed),
+            (total > 0).then_some(total),
+        )
+    }
+
+    /// Stop the download: the fetch gives up at its next chunk (or retry)
+    /// with [`Error::Cancelled`].
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// A (new) response began: nothing received yet, of `total` bytes.
+    pub fn begin(&self, total: Option<u64>) {
+        self.received.store(0, Ordering::Relaxed);
+        self.total.store(total.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// `bytes` more arrived.
+    pub fn advance(&self, bytes: u64) {
+        self.received.fetch_add(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Minimal HTTP GET abstraction.
@@ -160,6 +211,16 @@ impl UreqFetcher {
     /// is transient → [`Error::Offline`] once retries are exhausted; an HTTP
     /// status error is permanent and keeps its detail.
     fn fetch_once(&self, url: &Url) -> std::result::Result<Vec<u8>, Attempt> {
+        self.fetch_once_with(url, None)
+    }
+
+    /// [`Self::fetch_once`], reporting into `transfer` (when given) as the
+    /// body arrives and giving up as soon as it is cancelled.
+    fn fetch_once_with(
+        &self,
+        url: &Url,
+        transfer: Option<&Transfer>,
+    ) -> std::result::Result<Vec<u8>, Attempt> {
         let mut request = self.agent.get(url.as_str());
         // Authenticate GitHub API requests when a token is provided —
         // required for OTA update checks against private repositories.
@@ -182,12 +243,58 @@ impl UreqFetcher {
             }
         };
 
-        let mut buf = Vec::new();
-        match response.into_reader().read_to_end(&mut buf) {
-            Ok(_) => Ok(buf),
-            // The connection dropped mid-body: a retry usually completes.
-            Err(_) => Err(Attempt::Transient(Error::Offline)),
+        let Some(transfer) = transfer else {
+            let mut buf = Vec::new();
+            return match response.into_reader().read_to_end(&mut buf) {
+                Ok(_) => Ok(buf),
+                // The connection dropped mid-body: a retry usually completes.
+                Err(_) => Err(Attempt::Transient(Error::Offline)),
+            };
+        };
+        let total = response
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        transfer.begin(total);
+        // Never trust the announced size for more than a hint.
+        let mut buf = Vec::with_capacity(total.unwrap_or(0).min(256 << 20) as usize);
+        let mut reader = response.into_reader();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            if transfer.is_cancelled() {
+                return Err(Attempt::Permanent(Error::Cancelled));
+            }
+            match reader.read(&mut chunk) {
+                Ok(0) => return Ok(buf),
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    transfer.advance(n as u64);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(Attempt::Transient(Error::Offline)),
+            }
         }
+    }
+
+    /// GET `url` as [`Fetcher::get`] does (same retries), reporting the
+    /// body's progress into `transfer` and stopping with
+    /// [`Error::Cancelled`] once it is cancelled — between chunks, and
+    /// during the pause before a retry.
+    pub fn get_with_transfer(&self, url: &Url, transfer: &Transfer) -> Result<Vec<u8>> {
+        let pause = |d: Duration| {
+            let step = Duration::from_millis(50);
+            let mut left = d;
+            while !left.is_zero() && !transfer.is_cancelled() {
+                let nap = left.min(step);
+                std::thread::sleep(nap);
+                left -= nap;
+            }
+        };
+        with_retry(pause, self.policy.attempts, |_| {
+            if transfer.is_cancelled() {
+                return Err(Attempt::Permanent(Error::Cancelled));
+            }
+            self.fetch_once_with(url, Some(transfer))
+        })
     }
 }
 
@@ -372,5 +479,65 @@ mod tests {
         assert_eq!(backoff(3), Duration::from_millis(2000));
         // Saturates rather than overflowing for absurd attempt counts.
         assert_eq!(backoff(99), Duration::from_millis(500 * 16));
+    }
+
+    /// A one-shot HTTP server on localhost: it announces `len` bytes and
+    /// sends `send` of them in 8 KB pieces, `gap` apart, then holds the
+    /// connection open until the client hangs up.
+    fn slow_server(len: usize, send: usize, gap: Duration) -> Url {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/a.dmg", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = conn.read(&mut req);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+            if conn.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            let mut sent = 0;
+            while sent < send {
+                let n = (send - sent).min(8192);
+                if conn.write_all(&vec![7u8; n]).is_err() {
+                    return;
+                }
+                sent += n;
+                std::thread::sleep(gap);
+            }
+            let _ = conn.read(&mut req);
+        });
+        url
+    }
+
+    #[test]
+    fn a_transfer_reports_the_bytes_and_the_announced_size() {
+        let url = slow_server(40_000, 40_000, Duration::ZERO);
+        let transfer = Transfer::new();
+        let body = UreqFetcher::new()
+            .get_with_transfer(&url, &transfer)
+            .unwrap();
+        assert_eq!(body.len(), 40_000);
+        assert_eq!(transfer.progress(), (40_000, Some(40_000)));
+    }
+
+    #[test]
+    fn a_cancelled_transfer_stops_mid_body() {
+        // A body that would take minutes: it is cancelled after a few pieces.
+        let url = slow_server(10_000_000, 10_000_000, Duration::from_millis(20));
+        let transfer = std::sync::Arc::new(Transfer::new());
+        let shared = std::sync::Arc::clone(&transfer);
+        let started = std::time::Instant::now();
+        let job = std::thread::spawn(move || UreqFetcher::new().get_with_transfer(&url, &shared));
+        while transfer.progress().0 < 16_384 {
+            assert!(started.elapsed() < Duration::from_secs(10), "bytes arrive");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(transfer.progress().1, Some(10_000_000));
+        transfer.cancel();
+        let out = job.join().unwrap();
+        assert!(matches!(out, Err(Error::Cancelled)), "{out:?}");
+        assert!(transfer.progress().0 < 10_000_000);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }
