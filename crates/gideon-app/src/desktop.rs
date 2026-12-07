@@ -1649,6 +1649,11 @@ impl ApplicationHandler<UserEvent> for WindowApp {
             }
         }
         self.ui_scale.set(window.scale_factor());
+        if self.desktop {
+            // Appearance → System follows macOS from the first frame.
+            let dark = window.theme() == Some(winit::window::Theme::Dark);
+            self.send(PointerEvent::Appearance { dark });
+        }
         self.window = Some(window.clone());
         if self.panel.is_none() {
             // The app's first size: the window's, at once.
@@ -1740,6 +1745,12 @@ impl ApplicationHandler<UserEvent> for WindowApp {
                     self.ui_scale.set(w.scale_factor());
                 }
                 self.window_resized(event_loop)
+            }
+            // macOS switched light/dark: Appearance → System repaints.
+            WindowEvent::ThemeChanged(theme) if self.desktop => {
+                self.send(PointerEvent::Appearance {
+                    dark: theme == winit::window::Theme::Dark,
+                });
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {

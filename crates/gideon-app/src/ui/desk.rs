@@ -31,6 +31,7 @@ use gideon_render::text::{draw_text, measure_text};
 
 use super::*;
 
+pub(super) mod appearance;
 mod book;
 pub(super) mod reader;
 pub(super) mod today;
@@ -540,6 +541,11 @@ pub(super) struct DeskState {
     pub opening_book: bool,
     /// `DeskPrefs::book_columns == "two"`, read once.
     pub book_two: std::cell::Cell<Option<bool>>,
+    /// macOS is in dark mode (the window's theme; false headless).
+    pub system_dark: bool,
+    /// Whether frames are drawn dark, from Appearance and `system_dark`;
+    /// cleared whenever either changes.
+    pub dark: std::cell::Cell<Option<bool>>,
 }
 
 impl DeskState {
@@ -565,6 +571,8 @@ impl DeskState {
             pending_key: None,
             opening_book: false,
             book_two: std::cell::Cell::new(None),
+            system_dark: false,
+            dark: std::cell::Cell::new(None),
         }
     }
 
@@ -590,6 +598,8 @@ pub(super) struct DeskPrefs {
     pub rtl_series: std::collections::BTreeMap<String, bool>,
     /// Books: "two" columns when the window is wide, or "one".
     pub book_columns: String,
+    /// "system" (follow macOS), "light" or "dark".
+    pub appearance: String,
 }
 
 impl Default for DeskPrefs {
@@ -599,6 +609,7 @@ impl Default for DeskPrefs {
             direction: "ltr".to_string(),
             rtl_series: Default::default(),
             book_columns: "two".to_string(),
+            appearance: "system".to_string(),
         }
     }
 }
@@ -916,6 +927,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if let Some(menu) = self.desk.as_ref().and_then(|d| d.menu.clone()) {
             self.draw_desk_menu(&mut frame, &g, &menu);
         }
+        if self.desk_dark() {
+            appearance::to_dark(&mut frame);
+        }
         self.display.blit_rgb(&frame, 0)?;
         self.display.flush(mode)?;
         Ok(())
@@ -964,6 +978,45 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             fill_rect_rgb(&mut canvas, 0, l.nav_top(), l.width, l.nav_h, WHITE);
         }
         Ok(canvas)
+    }
+
+    /// Whether the desktop draws dark now: Appearance, or macOS's own
+    /// appearance under "system". Never on a Kobo (`desk` is `None`).
+    pub(super) fn desk_dark(&self) -> bool {
+        let Some(desk) = self.desk.as_ref() else {
+            return false;
+        };
+        if let Some(dark) = desk.dark.get() {
+            return dark;
+        }
+        let dark = appearance::is_dark(&self.desk_prefs().appearance, desk.system_dark);
+        desk.dark.set(Some(dark));
+        dark
+    }
+
+    /// macOS changed appearance (or the window just opened): repaint at
+    /// once if that changes what the window shows.
+    pub(super) fn desk_system_appearance(&mut self, dark: bool) -> Result<Flow> {
+        let before = self.desk_dark();
+        if let Some(desk) = self.desk.as_mut() {
+            desk.system_dark = dark;
+            desk.dark.set(None);
+        }
+        if self.desk_dark() != before {
+            self.render_current(RefreshMode::Full)?;
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Settings → Appearance: System → Light → Dark, saved to
+    /// `desktop.json`, and the window repainted in it.
+    pub(super) fn desk_cycle_appearance(&mut self) {
+        let mut prefs = self.desk_prefs();
+        prefs.appearance = appearance::next_appearance(&prefs.appearance).to_string();
+        prefs.save(self.settings_dir.as_deref());
+        if let Some(desk) = self.desk.as_ref() {
+            desk.dark.set(None);
+        }
     }
 
     fn desk_theme(&self) -> widgets::Theme {
@@ -1737,7 +1790,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // one flat colour (a blank or a solid test page) is no cover either.
         if image.width() > 4 && !is_flat(&image) {
             fill_rect_rgb(page, r.x, r.y, r.w, r.h, COVER_BLANK);
-            blit_fill(page, &image, r);
+            blit_fill(page, &image, r, self.desk_dark());
         } else {
             draw_cover_placeholder(page, r, &entry.title());
         }
@@ -2251,6 +2304,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
             }
             UiEvent::Hover { x, y } => Routed::Done(self.desk_hover(&g, x, y)),
+            UiEvent::Appearance { dark } => Routed::Done(self.desk_system_appearance(dark)),
             UiEvent::Scroll { x, y, dy } => Routed::Done(self.desk_scroll_by(&g, x, y, dy)),
             UiEvent::Key { key, mods } => Routed::Done(self.desk_key(key, mods)),
             other => Routed::Pass(other),
@@ -3296,9 +3350,12 @@ fn draw_dest_icon(canvas: &mut RgbPage, dest: Dest, r: Rect, g: &Geom) {
 }
 
 /// Fill `r` with `image`, scaled to cover it and cropped to its aspect.
-fn blit_fill(dst: &mut RgbPage, image: &image::DynamicImage, r: Rect) {
+/// When `dark`, the picture is drawn pre-flipped so the frame's dark mapping
+/// restores it (see [`appearance`]).
+fn blit_fill(dst: &mut RgbPage, image: &image::DynamicImage, r: Rect, dark: bool) {
     let filled = image.resize_to_fill(r.w, r.h, image::imageops::FilterType::Triangle);
-    let rgb = filled.to_rgb8();
+    let mut rgb = filled.to_rgb8();
+    appearance::protect_rgb(&mut rgb, dark);
     for row in 0..rgb.height().min(r.h) {
         let y = r.y + row;
         if y >= dst.height {

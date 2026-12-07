@@ -395,6 +395,8 @@ enum SettingAction {
     OpenWifi,
     OpenStorage,
     OpenAccount,
+    /// Desktop only: System / Light / Dark.
+    Appearance,
 }
 
 /// One library shelf card: a series directory grouping every downloaded
@@ -2195,7 +2197,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     UiEvent::Hover { .. }
                     | UiEvent::ContextClick { .. }
                     | UiEvent::Scroll { .. }
-                    | UiEvent::Key { .. },
+                    | UiEvent::Key { .. }
+                    | UiEvent::Appearance { .. },
                 ) => {}
             }
             if !in_motion {
@@ -3502,7 +3505,27 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let avail = l
             .nav_top()
             .saturating_sub(l.content_top() + l.pad / 2 + l.pad);
-        let groups = settings_groups(&self.load_settings());
+        let mut groups = settings_groups(&self.load_settings());
+        if self.desk.is_some() {
+            // The desktop's window can be light or dark; a Kobo's e-ink is
+            // always light, so the row exists only here.
+            let value = match self.desk_prefs().appearance.as_str() {
+                "light" => "Light",
+                "dark" => "Dark",
+                _ => "System",
+            };
+            if let Some((_, rows)) = groups.first_mut() {
+                rows.insert(
+                    0,
+                    (
+                        "Appearance".to_string(),
+                        value.to_string(),
+                        "light, dark, or as macOS is".to_string(),
+                        SettingAction::Appearance,
+                    ),
+                );
+            }
+        }
         let mut pages = paginate_settings(
             groups.clone(),
             head_h,
@@ -5178,6 +5201,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             SettingAction::OpenWifi => return self.open_wifi(),
             SettingAction::OpenStorage => return self.open_storage(),
             SettingAction::OpenAccount => return self.push(Screen::AccountMenu),
+            SettingAction::Appearance => {
+                self.desk_cycle_appearance();
+                // The whole window changes colour.
+                return self.render_current(RefreshMode::Full);
+            }
             SettingAction::ReaderFit => {
                 settings.reader_fit = match FitMode::from_setting(&settings.reader_fit) {
                     FitMode::FitWidth => "contain".into(),
@@ -6869,7 +6897,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         // sheet on the first report of a swipe would repaint
                         // twice for one gesture. The release below closes it.
                         // Nor is a mouse merely passing over the window.
-                        Ok(UiEvent::Drag { .. } | UiEvent::Hover { .. }) => continue,
+                        Ok(
+                            UiEvent::Drag { .. }
+                            | UiEvent::Hover { .. }
+                            | UiEvent::Appearance { .. },
+                        ) => continue,
                         Ok(UiEvent::Tap { x, y }) | Ok(UiEvent::LongPress { x, y }) => {
                             let (_, my) =
                                 layout::map_reader_tap(*x, *y, panel.width, panel.height, rotation);
@@ -7253,7 +7285,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         UiEvent::Key { .. }
                         | UiEvent::Hover { .. }
                         | UiEvent::ContextClick { .. }
-                        | UiEvent::Scroll { .. },
+                        | UiEvent::Scroll { .. }
+                        | UiEvent::Appearance { .. },
                     ) => {}
                     Ok(UiEvent::LongPress { x, y }) => {
                         if reader.panel_zoom_active() {
@@ -8407,7 +8440,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 let cover_h = row_h.saturating_sub(inset * 2);
                 let cover_w = cover_h * 2 / 3;
                 let thumb = app.shelf_cover(card.cover_entry(), (cover_w, cover_h), per_page);
-                blit_thumb(&mut canvas, &thumb, inset, y + inset, cover_w, cover_h);
+                blit_thumb(
+                    &mut canvas,
+                    &thumb,
+                    (inset, y + inset, cover_w, cover_h),
+                    app.desk_dark(),
+                );
 
                 let text_x = inset + cover_w + inset;
                 widgets::draw_library_row(
@@ -10024,6 +10062,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                                 image::imageops::FilterType::Triangle,
                             )
                             .into_luma8();
+                        // Pre-flipped for a dark desktop frame, which flips
+                        // it back (desk::appearance); untouched on a Kobo.
+                        let mut gray = gray;
+                        desk::appearance::protect_gray(&mut gray, self.desk_dark());
                         for (dx, dy, p) in gray.enumerate_pixels() {
                             plot(&mut canvas, (x + dx) as i32, (y + dy) as i32, p.0[0]);
                         }
@@ -12053,12 +12095,19 @@ fn copy_into(dst: &mut GrayPage, src: &GrayPage, off_x: u32, off_y: u32) {
 /// Draw a decoded cover into an RGB canvas, scaled to fit its box and centred
 /// in it, clipped to the canvas. Covers keep their colour — this is the one
 /// place on the panel where Kaleido earns its keep.
-fn blit_thumb(dst: &mut RgbPage, img: &image::DynamicImage, x: u32, y: u32, w: u32, h: u32) {
+/// `dark` draws it pre-flipped for a dark desktop frame (desk::appearance).
+fn blit_thumb(
+    dst: &mut RgbPage,
+    img: &image::DynamicImage,
+    (x, y, w, h): (u32, u32, u32, u32),
+    dark: bool,
+) {
     if w == 0 || h == 0 || x >= dst.width || y >= dst.height {
         return;
     }
     let scaled = img.resize(w, h, image::imageops::FilterType::Triangle);
-    let rgb = scaled.to_rgb8();
+    let mut rgb = scaled.to_rgb8();
+    desk::appearance::protect_rgb(&mut rgb, dark);
     let (iw, ih) = (rgb.width(), rgb.height());
     // Centre whatever the aspect-preserving resize produced, so a square page
     // and a tall cover both sit in the middle of their box.

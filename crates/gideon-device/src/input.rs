@@ -73,6 +73,9 @@ pub enum UiEvent {
     /// display to `width` x `height` and lays itself out again. Never sent
     /// on a Kobo, whose panel is fixed.
     Resize { width: u32, height: u32 },
+    /// Desktop only: macOS switched between light and dark appearance (and
+    /// once when the window opens). Never sent on a Kobo.
+    Appearance { dark: bool },
     /// Desktop layout only: the mouse moved with no button held, to (x, y).
     /// Drives hover highlights. Never sent on a Kobo (a finger cannot hover),
     /// and only the newest of several pending ones is kept.
