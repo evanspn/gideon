@@ -60,6 +60,7 @@ REAGL is exactly where residue shows.
 | Library view toggle (shelf ⇄ list) | Full | the entire content area is replaced |
 | Status overlay ("Downloading… page 3/20") | Partial | a transient line |
 | Opening a MyAnimeList entry that is not on the device (its sheet) | **Partial** | a sheet over a Library that does not move; Cancel is a sheet dismissal, so Full |
+| Desktop: opening a MyAnimeList entry (its source search) | Full | a new screen (the search results), as any search; the status line while it searches is Partial |
 | A sync brings a new MyAnimeList list while the Library is shown | Full, only when the shown entries changed | rows are added, removed or move: a whole-list change. An unchanged list repaints nothing; a sheet or deeper screen waits for the next rebuild |
 
 ## Rules that are not negotiable

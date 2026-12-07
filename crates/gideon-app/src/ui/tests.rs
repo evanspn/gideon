@@ -16,6 +16,7 @@ use super::*;
 mod desk_dark;
 mod desk_extras;
 mod desk_layout;
+mod desk_mal;
 mod desk_phase2;
 mod desk_text;
 mod kobo_frames;
@@ -6852,6 +6853,7 @@ fn widen_never_uninstalls_a_source_the_user_already_had() {
         )],
         tried: vec!["src".into()],
         page: 0,
+        mal: None,
     });
     app.widen_search().unwrap();
 
@@ -14134,6 +14136,7 @@ mod all_screens {
                 results,
                 tried: vec!["harbour".into()],
                 page: 0,
+                mal: None,
             },
             None,
         );

@@ -1,32 +1,40 @@
-# The Library lists the whole MyAnimeList list (fixture: make_fixture.py
-# --mal, no network). Series on the device show as themselves; the rest
-# follow them, marked "not downloaded" with MAL's progress, and opening one
-# offers the download in the inspector without downloading anything.
+# The Library is one whole library: every series on the MyAnimeList list
+# (fixture: make_fixture.py --mal, no network), downloaded or not. Series on
+# this Mac show as themselves, with MAL's status and count; the rest follow,
+# marked "not downloaded" with MAL's progress. Opening one searches the
+# installed sources for it (the fixture has none, so only the source it was
+# downloaded from before is listed, marked); nothing downloads by itself.
 dkey cmd+2
 wait-frame
-# The toolbar counts both.
 shot mal-list-light.png
 # Tidewater Saga (MAL 12 of 40, source known): its row sits after the
-# eight local series. A click selects it; the inspector offers chapter 13.
+# eight local series. A click selects it; the inspector offers the search
+# first and chapter 13 second.
 tap 600 800
 wait-frame
 expect-flush partial
 expect-changed
-# "Download chapter 13" is the accent button.
+# "Find on your sources" is the accent button.
 expect-pixel 1135 258 #a85f38 12
 shot mal-inspector-light.png
-# Enter opens it: still only the offer, nothing downloads.
-dkey enter
-wait-frame
-expect-pixel 1135 258 #a85f38 12
-# Right-click: the sheet's rows as a menu.
+# Right-click: open (the search), then the direct download.
 rclick 600 800
 wait-frame
 expect-flush partial
 shot mal-menu-light.png
 dkey esc
 wait-frame
-# Moth and Lantern rests on a flagged match: the only offer is the search.
+# Enter opens it: the search results, a new screen (Full). Nothing downloads.
+dkey enter
+wait-frame
+expect-flush full
+shot mal-search-light.png
+# Back to the Library.
+dkey esc
+wait-frame
+expect-flush full
+# Moth and Lantern rests on a flagged match: the same search, marked for
+# checking.
 tap 600 870
 wait-frame
 expect-pixel 1135 258 #a85f38 12
@@ -39,6 +47,11 @@ shot mal-flagged-dark.png
 tap 600 800
 wait-frame
 shot mal-inspector-dark.png
+dkey enter
+wait-frame
+shot mal-search-dark.png
+dkey esc
+wait-frame
 dkey cmd+g
 wait-frame
 shot mal-grid-dark.png

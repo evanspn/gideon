@@ -584,6 +584,11 @@ pub struct LibraryRow<'a> {
     /// an outlined track with a hatched run — "progress from MAL, nothing
     /// here".
     pub remote: bool,
+    /// MyAnimeList's progress for a series that IS on this device ("MAL ·
+    /// Reading · Ch 8 of 30"): an outlined chip after the status, so every
+    /// row of a signed-in Library says where MAL has it. `None` draws the
+    /// row exactly as before.
+    pub mal: Option<&'a str>,
 }
 
 /// One row of the library list: title and recency on the first line,
@@ -719,6 +724,24 @@ pub fn draw_library_row(
                 t.status_tint,
             )
         };
+        if used > 0 {
+            cx += used + gap / 2;
+        }
+    }
+    if let (Some(mal), false) = (row.mal, row.remote) {
+        // MAL's progress on a series that is here: outlined, so it reads as
+        // "from MyAnimeList" beside the filled status chip, on any panel.
+        let used = draw_outline_chip(
+            canvas,
+            &mut layer,
+            &clip,
+            cx,
+            chip_y,
+            chips_right.saturating_sub(cx),
+            chip_h,
+            mal,
+            small,
+        );
         if used > 0 {
             cx += used + gap / 2;
         }
@@ -1358,6 +1381,7 @@ mod tests {
             next: "Ch. 105",
             finished: false,
             remote: false,
+            mal: None,
         }
     }
 

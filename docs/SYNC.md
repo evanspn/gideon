@@ -240,6 +240,27 @@ desktop caches MAL's cover art (`.gideon/mal_covers/`, only from
 `cdn.myanimelist.net`, at most 60 per sync); the Kobo never fetches it and
 draws a framed title card.
 
+On the desktop the Library reads as one library, what's been read plus what
+can be read: every row, downloaded or not, carries MAL's status and "Ch N of
+M" (a downloaded series MAL lists gets an outlined "MAL · Reading · Ch 8 of
+30" chip). Opening (double-click, Enter, or the inspector's "Find on your
+sources") an entry that isn't on the Mac searches the installed sources at
+once: MAL's title, then its English title and synonyms (`alt_titles`, pulled
+with the list) one at a time until something is found. The source a device
+got it from before leads the results, marked "used before" ("check the
+match" when that match is low-confidence), and is listed even when the
+search misses it. Choosing a result downloads MAL's chapter from it, opens
+it, and pins the series to the entry. "Download chapter N" stays in the
+inspector and the right-click menu for entries with a known source. The Kobo
+keeps its sheet.
+
+The web dashboard shows the same list (it asks `GET /api/mal-progress`
+whenever signed in): read series carry MAL's count, the rest follow under
+"On your MyAnimeList" with status, "Ch N of M", a hatched bar and MAL's
+cover. Tapping one shows its progress and any chapters a device shared
+(`chapter_pages` of the folders that map to it), which open in the web
+reader. The web can't reach sources, so it never searches.
+
 ### Matching series to MAL
 
 Matches are kept per account in `mal_matches` (migration 0008) and come with

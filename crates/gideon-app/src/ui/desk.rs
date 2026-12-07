@@ -40,6 +40,9 @@ pub(super) mod today;
 
 /// Toolbar height, in points.
 const TOOLBAR_PT: f32 = 44.0;
+/// Opening a MyAnimeList entry that isn't on this Mac: the inspector's
+/// first button and the menu's first row.
+const MAL_SEARCH_LABEL: &str = "Find on your sources";
 /// Full sidebar width.
 const SIDEBAR_PT: f32 = 210.0;
 /// Icon-rail sidebar width (below [`FULL_SIDEBAR_MIN_PT`]).
@@ -458,8 +461,8 @@ pub(super) enum MenuAction {
     MarkSeriesRead,
     /// Fetch the next N chapters past the furthest one downloaded.
     DownloadNext(usize),
-    /// Row `i` of a MyAnimeList entry's sheet (`mal_sheet_rows`).
-    Mal(usize),
+    /// An action on a MyAnimeList entry not on this device.
+    Mal(mal_library::MalAction),
 }
 
 /// An open context menu: the Kobo long-press sheet's actions at the
@@ -707,6 +710,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.desk = on.then(DeskState::new);
         if on {
             self.reader_rotation = 0;
+            // The start screen's Library was scanned before this: read the
+            // MAL progress its rows show now.
+            *self.mal_local.borrow_mut() = crate::sync::mal_local_progress(&self.library_dir);
             self.desk_refresh_counts();
         }
         self.rebuild_layout();
@@ -1760,7 +1766,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let book_text;
         let row = match entry {
             Entry::Series(card) => {
-                row_text = self.series_row_text(card, store, index);
+                row_text = SeriesRowText {
+                    mal: self.mal_local_label(card.series.as_deref()),
+                    ..self.series_row_text(card, store, index)
+                };
                 row_text.row()
             }
             Entry::Book(card) => {
@@ -1874,13 +1883,21 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let cover = Rect::new(pane.x + pad_x, pane.y + pad_y, g.px(120.0), g.px(170.0));
         let text_x = cover.right() + g.px(14.0);
         let mut buttons = Vec::new();
-        let by = cover.bottom() + g.px(14.0);
+        let mut by = cover.bottom() + g.px(14.0);
         let bh = g.px(28.0);
         let mut bx = pane.x + pad_x;
         let bpx = g.pxf(12.5);
+        // A button that doesn't fit beside the last starts a second line
+        // (a MAL entry's two have long labels); one too wide for a line of
+        // its own is left out.
         let mut push = |label: String, accent: bool, action: Button| {
             let bw = measure_text(bpx, &label, true) + g.px(24.0);
             let max = pane.right().saturating_sub(pad_x);
+            let left = pane.x + pad_x;
+            if bx + bw > max && bx > left && left + bw <= max {
+                bx = left;
+                by += bh + g.px(8.0);
+            }
             if bx + bw <= max {
                 buttons.push((Rect::new(bx, by, bw, bh), label, accent, action));
                 bx += bw + g.px(8.0);
@@ -1938,22 +1955,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             }
             Entry::Mal(entry) => {
                 use mal_library::MalAction;
-                if entry.needs_pick() {
-                    push(
-                        "Find a source\u{2026}".to_string(),
-                        true,
-                        Button::Mal(MalAction::FindSource),
-                    );
-                } else {
+                // Opening it searches the sources (what a double-click
+                // does); a known source can also fetch MAL's chapter
+                // directly.
+                push(
+                    MAL_SEARCH_LABEL.to_string(),
+                    true,
+                    Button::Mal(MalAction::Search),
+                );
+                if !entry.needs_pick() {
                     push(
                         format!("Download chapter {}", entry.start_chapter()),
-                        true,
-                        Button::Mal(MalAction::Download),
-                    );
-                    push(
-                        "All chapters".to_string(),
                         false,
-                        Button::Mal(MalAction::AllChapters),
+                        Button::Mal(MalAction::Download),
                     );
                 }
             }
@@ -2211,7 +2225,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 let source = match &entry.origin {
                     Some(o) if !entry.needs_pick() => o.source_name.clone(),
                     Some(o) => format!("{} (check the match)", o.source_name),
-                    None => "none matched yet".to_string(),
+                    None => "none yet".to_string(),
                 };
                 let rows = [
                     ("Status", entry.status_label().to_string()),
@@ -2224,8 +2238,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             format!("Chapter {}", entry.start_chapter())
                         },
                     ),
-                    ("Source", source),
-                    ("On this device", "nothing downloaded".to_string()),
+                    ("Last source", source),
+                    ("On this Mac", "nothing downloaded".to_string()),
                 ];
                 for (i, (k, v)) in rows.iter().enumerate() {
                     let r = Rect::new(
@@ -2253,15 +2267,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     );
                 }
                 let px = g.pxf(11.5);
-                let note = if entry.needs_pick() {
-                    "Search opens with this title; what you download is linked to this entry."
-                        .to_string()
-                } else {
-                    format!(
-                        "Only chapter {} downloads; earlier chapters count as read from MyAnimeList.",
-                        entry.start_chapter()
-                    )
-                };
+                let note = format!(
+                    "Opening it searches your sources for this title. What you pick opens at chapter {} and is linked to this MyAnimeList entry; earlier chapters count as read.",
+                    entry.start_chapter()
+                );
                 let ny = lay.rows_y + rows.len() as u32 * lay.row_h + g.px(10.0);
                 for (i, line) in wrap_text(px, &note, inner.w).iter().take(3).enumerate() {
                     text(
@@ -2833,14 +2842,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// Open an entry: a series resumes in the reader; an EPUB opens in the
     /// book reader; anything else raises its sheet.
-    fn desk_open(&mut self, entry: &Entry) -> Result<Flow> {
+    pub(super) fn desk_open(&mut self, entry: &Entry) -> Result<Flow> {
         if let Some(desk) = self.desk.as_mut() {
             desk.menu = None;
             desk.hover = None;
         }
         match entry {
             Entry::Series(card) => self.open_series_card(card),
-            Entry::Mal(mal) => self.desk_open_mal(mal),
+            Entry::Mal(mal) => self.mal_search(mal),
             Entry::Book(card) => {
                 let Some(book) = card.books.first().cloned() else {
                     return Ok(Flow::Continue);
@@ -2899,7 +2908,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// The context menu's rows for an entry: Open, then exactly the rows of
     /// the Kobo long-press sheet (less its Close: the menu closes by itself).
     pub(super) fn desk_menu_rows(&self, entry: &Entry) -> Vec<(String, String, MenuAction)> {
-        let mut rows = vec![("Open".to_string(), "\u{21B5}".to_string(), MenuAction::Open)];
+        let open = match entry {
+            Entry::Mal(_) => MAL_SEARCH_LABEL,
+            _ => "Open",
+        };
+        let mut rows = vec![(open.to_string(), "\u{21B5}".to_string(), MenuAction::Open)];
         match entry {
             Entry::Series(card) => {
                 // The Kobo sheet's own rows, from the Kobo sheet's own code.
@@ -2913,12 +2926,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
             }
             Entry::Mal(mal) => {
-                for (i, (label, value, dismiss)) in
-                    mal_library::mal_sheet_rows(mal).into_iter().enumerate()
-                {
-                    if !dismiss {
-                        rows.push((label, value, MenuAction::Mal(i)));
-                    }
+                // A known source: MAL's chapter, or the whole list, from it.
+                if let (Some(origin), false) = (&mal.origin, mal.needs_pick()) {
+                    use mal_library::MalAction;
+                    rows.push((
+                        format!("Download chapter {}", mal.start_chapter()),
+                        origin.source_name.clone(),
+                        MenuAction::Mal(MalAction::Download),
+                    ));
+                    rows.push((
+                        "All chapters".to_string(),
+                        "\u{203A}".to_string(),
+                        MenuAction::Mal(MalAction::AllChapters),
+                    ));
                 }
             }
             Entry::Book(card) => {
@@ -3031,9 +3051,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             (MenuAction::ShowInFinder, _) => self.desk_show_in_finder(&entry),
             (MenuAction::MarkSeriesRead, Entry::Series(card)) => self.desk_mark_series_read(card),
             (MenuAction::DownloadNext(n), Entry::Series(card)) => self.desk_download_next(card, n),
-            (MenuAction::Mal(index), Entry::Mal(mal)) => {
-                self.run_mal_action(mal_library::mal_action(mal, index), mal)
-            }
+            (MenuAction::Mal(action), Entry::Mal(mal)) => self.run_mal_action(action, mal),
             _ => self
                 .render_current(RefreshMode::Partial)
                 .map(|_| Flow::Continue),
@@ -3352,6 +3370,7 @@ fn book_row_text(card: &BookCard, places: &gideon_core::BookPlaces) -> SeriesRow
     };
     SeriesRowText {
         remote: false,
+        mal: None,
         title: card.title.clone(),
         score: None,
         status: None,

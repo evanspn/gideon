@@ -299,6 +299,8 @@ MAL_ENTRIES = [
     (9106, "Left Behind", 2, 10, "dropped", None),
 ]
 LOCAL_MAL_IDS = {"Harbor Lights": 9001, "Iron Orchard": 9002}
+# MAL's English title and synonyms, which a source search falls back to.
+MAL_ALT_TITLES = {9101: ["The Tide Saga"]}
 
 
 def mal(out_dir: str) -> None:
@@ -314,7 +316,7 @@ def mal(out_dir: str) -> None:
         json.dump(index, f)
     entries = [
         {"mal_id": i, "title": t, "chapters_read": r, "status": st, "score": 0,
-         "num_chapters": n}
+         "num_chapters": n, "alt_titles": MAL_ALT_TITLES.get(i, [])}
         for i, t, r, n, st, _ in MAL_ENTRIES
     ]
     with open(os.path.join(gideon, "mal_list.json"), "w") as f:

@@ -8,7 +8,12 @@
 //! sync that brings a new list refreshes them. A series leaving MAL loses
 //! its row; nothing on the device is ever deleted for it.
 //!
-//! Opening one never downloads by itself. It offers:
+//! Opening one never downloads by itself. On the desktop, opening it
+//! searches the installed sources at once ([`UiApp::mal_search`]): MAL's
+//! title, then its English title and synonyms if that finds nothing, with
+//! the source a device got it from before first and marked. Choosing a
+//! result downloads MAL's chapter from it, reads it, and ties the series to
+//! the MAL entry. On the Kobo it offers:
 //!
 //! - **Download chapter N** from the source some device got the series
 //!   from (MAL's next chapter; a completed series' last one), then reads
@@ -56,6 +61,8 @@ pub(super) fn mal_sheet_rows(entry: &MalItem) -> Vec<(String, String, bool)> {
 /// What a sheet row does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MalAction {
+    /// Search the installed sources for it (the desktop's "open").
+    Search,
     Download,
     AllChapters,
     FindSource,
@@ -70,6 +77,56 @@ pub(super) fn mal_action(entry: &MalItem, index: usize) -> MalAction {
         (false, 2) | (true, 0) => MalAction::FindSource,
         _ => MalAction::Cancel,
     }
+}
+
+/// What a MAL entry's source search is for: the results screen opens the
+/// entry at MAL's chapter instead of the usual chapter list.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct MalSearch {
+    pub entry: MalItem,
+    /// The first result is the source a device got the series from before.
+    pub pinned: bool,
+}
+
+impl MalSearch {
+    /// The results screen's title: what was searched and where it opens.
+    pub(super) fn title(&self, query: &str) -> String {
+        format!(
+            "\"{query}\" \u{00B7} opens at chapter {}",
+            self.entry.start_chapter()
+        )
+    }
+
+    /// The marker on the pinned result.
+    pub(super) fn pin_label(&self) -> &'static str {
+        if self.entry.flagged {
+            "check the match"
+        } else {
+            "used before"
+        }
+    }
+}
+
+/// A MAL entry's search results with its known source first: the search's
+/// own hit from that source moves to the top (keeping the source's current
+/// title), or the remembered one is added there when the search missed it.
+/// `true` when a result was pinned.
+pub(super) fn mal_search_results(
+    entry: &MalItem,
+    mut found: Vec<(SourceEntry, MangaEntry)>,
+) -> (Vec<(SourceEntry, MangaEntry)>, bool) {
+    let Some((source, manga)) = mal_origin_parts(entry) else {
+        return (found, false);
+    };
+    let pinned = match found
+        .iter()
+        .position(|(s, m)| s.id == source.id && m.id == manga.id)
+    {
+        Some(i) => found.remove(i),
+        None => (source, manga),
+    };
+    found.insert(0, pinned);
+    (found, true)
 }
 
 /// The chapter a download for `entry` starts at: MAL's chapter number when
@@ -95,7 +152,24 @@ pub(super) fn mal_start_chapter(chapters: &[ChapterEntry], target: u32) -> Optio
 impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// The MyAnimeList entries not on this device, for the Library.
     pub(super) fn scan_mal_shelf(&self) -> Vec<MalItem> {
+        // The desktop's rows also show MAL's progress for the series that
+        // are here; read it with the same list, once per scan.
+        if self.desk.is_some() {
+            *self.mal_local.borrow_mut() = crate::sync::mal_local_progress(&self.library_dir);
+        }
         crate::sync::mal_shelf(&self.library_dir)
+    }
+
+    /// "MAL · Reading · Ch 8 of 30" for a series on this device that MAL
+    /// lists (desktop rows); `None` otherwise.
+    pub(super) fn mal_local_label(&self, series_dir: Option<&str>) -> Option<String> {
+        let map = self.mal_local.borrow();
+        let e = map.get(series_dir?)?;
+        Some(format!(
+            "MAL \u{00B7} {} \u{00B7} {}",
+            e.status_label(),
+            e.progress_label()
+        ))
     }
 
     /// Open a MAL entry's sheet over the Library. Partial: the list behind
@@ -133,6 +207,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 Ok(Flow::Continue)
             }
             MalAction::FindSource => self.mal_find_source(entry),
+            MalAction::Search => self.mal_search(entry),
             MalAction::Cancel => {
                 // Closing reveals what the sheet covered: Full, as every
                 // sheet dismissal.
@@ -159,6 +234,18 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let Some((source, manga)) = mal_origin_parts(entry) else {
             return self.mal_find_source(entry);
         };
+        self.mal_read_from(entry, source, manga)
+    }
+
+    /// Download MAL's chapter of `entry` from `source`'s `manga`, read it,
+    /// and tie the series to the entry. Back from the reader lands on the
+    /// Library, where it is now a series on this device.
+    fn mal_read_from(
+        &mut self,
+        entry: &MalItem,
+        source: SourceEntry,
+        manga: MangaEntry,
+    ) -> Result<Flow> {
         self.ensure_online()?;
         self.show_status(&[&format!("Loading chapters of {}…", manga.title)])?;
         let chapters = match self.gateway.chapters(&source.id, &manga.id) {
@@ -191,10 +278,79 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.mal_link = Some(entry.mal_id);
         let flow = self.download_and_read(&source, &manga, &chapter, &chapters);
         self.mal_link = None;
-        // Back to a Library that now has the series on the device.
+        // Back to a Library that now has the series on the device (from a
+        // search, the results go too: the pick is made).
+        if self.stack.len() > 1 && matches!(self.stack[0], Screen::Library { .. }) {
+            self.stack.truncate(1);
+        }
         self.refresh_library_in_place()?;
         self.render_current(RefreshMode::Full)?;
         flow
+    }
+
+    /// Search the installed sources for a MAL entry: its title first, then
+    /// (nothing found) its English title and synonyms, one at a time. The
+    /// source a device got it from before leads the results, marked; it is
+    /// listed even when the search finds nothing (offline, a renamed
+    /// series). Choosing a result reads MAL's chapter from it
+    /// ([`Self::tap_mal_result`]). Nothing downloads here.
+    pub(super) fn mal_search(&mut self, entry: &MalItem) -> Result<Flow> {
+        self.mal_link = Some(entry.mal_id);
+        if let Err(e) = self.ensure_online() {
+            self.mal_link = None;
+            self.show_error(&e)?;
+            return Ok(Flow::Continue);
+        }
+        let titles = entry.search_titles();
+        let sources = match self.gateway.installed_sources() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("gideon: couldn't list sources: {e:#}");
+                Vec::new()
+            }
+        };
+        let mut found = Vec::new();
+        let mut used = titles.first().cloned().unwrap_or_default();
+        let mut tried: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
+        tried.dedup();
+        'titles: for title in &titles {
+            for (i, source) in sources.iter().enumerate() {
+                self.show_status(&[
+                    &format!("Searching for \"{title}\"\u{2026}"),
+                    &format!("{}/{}: {}\u{2026}", i + 1, sources.len(), source.name),
+                ])?;
+                match self.gateway.search_manga(&source.id, title) {
+                    Ok(mangas) => found.extend(mangas.into_iter().map(|m| (source.clone(), m))),
+                    Err(e) => eprintln!("gideon: search on {} failed: {e:#}", source.name),
+                }
+            }
+            if !found.is_empty() {
+                used = title.clone();
+                break 'titles;
+            }
+        }
+        let (results, pinned) = mal_search_results(entry, found);
+        self.push(Screen::SearchResults {
+            query: used,
+            results,
+            tried,
+            page: 0,
+            mal: Some(Box::new(MalSearch {
+                entry: entry.clone(),
+                pinned,
+            })),
+        })?;
+        Ok(Flow::Continue)
+    }
+
+    /// A result picked from a MAL entry's search: read MAL's chapter from it.
+    pub(super) fn tap_mal_result(
+        &mut self,
+        entry: &MalItem,
+        source: SourceEntry,
+        manga: MangaEntry,
+    ) -> Result<Flow> {
+        self.mal_read_from(entry, source, manga)
     }
 
     /// A chapter just downloaded while a MAL entry was being opened: pin the
@@ -363,6 +519,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             next: entry.next_label(),
             finished: false,
             remote: true,
+            mal: None,
         }
     }
 
@@ -501,7 +658,57 @@ mod tests {
                 cover_url: None,
             }),
             flagged,
+            alt_titles: Vec::new(),
         }
+    }
+
+    fn hit(source: &str, manga: &str) -> (SourceEntry, MangaEntry) {
+        (
+            SourceEntry {
+                id: source.into(),
+                name: source.to_uppercase(),
+            },
+            MangaEntry {
+                id: manga.into(),
+                title: format!("{manga} title"),
+                cover_url: None,
+            },
+        )
+    }
+
+    #[test]
+    fn the_known_source_leads_the_search_marked() {
+        // The search found it on the known source, third: it moves to the
+        // top, keeping the title the source gives it now.
+        let found = vec![hit("a", "x"), hit("b", "y"), hit("s", "m")];
+        let (results, pinned) = mal_search_results(&entry(true, false), found);
+        assert!(pinned);
+        let ids: Vec<_> = results
+            .iter()
+            .map(|(s, m)| (s.id.as_str(), m.id.as_str()))
+            .collect();
+        assert_eq!(ids, [("s", "m"), ("a", "x"), ("b", "y")]);
+        assert_eq!(results[0].1.title, "m title");
+        // The search missed it (offline, renamed): it is listed anyway.
+        let (results, pinned) = mal_search_results(&entry(true, false), vec![hit("a", "x")]);
+        assert!(pinned);
+        assert_eq!(results[0].0.name, "S");
+        assert_eq!(results.len(), 2);
+        // No source known: the results as found, nothing marked.
+        let (results, pinned) = mal_search_results(&entry(false, false), vec![hit("a", "x")]);
+        assert!(!pinned);
+        assert_eq!(results.len(), 1);
+        // The marker says what the pin rests on.
+        let search = |flagged| MalSearch {
+            entry: entry(true, flagged),
+            pinned: true,
+        };
+        assert_eq!(search(false).pin_label(), "used before");
+        assert_eq!(search(true).pin_label(), "check the match");
+        assert_eq!(
+            search(false).title("T"),
+            "\"T\" \u{00B7} opens at chapter 13"
+        );
     }
 
     #[test]

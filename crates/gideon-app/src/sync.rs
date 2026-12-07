@@ -358,6 +358,16 @@ pub fn mal_shelf(library_dir: &Path) -> Vec<gideon_sync::mal_shelf::ShelfEntry> 
         .unwrap_or_default()
 }
 
+/// MyAnimeList's progress for the series on this device, by series folder
+/// (status and "Ch N of M" on their Library rows). Empty without a list.
+pub fn mal_local_progress(
+    library_dir: &Path,
+) -> std::collections::BTreeMap<String, gideon_sync::mal_shelf::ShelfEntry> {
+    account(library_dir)
+        .and_then(|a| a.mal_local_progress())
+        .unwrap_or_default()
+}
+
 /// Where a MyAnimeList entry's cover is cached for this profile.
 pub fn mal_cover_path(library_dir: &Path, mal_id: u32) -> Option<PathBuf> {
     account(library_dir).map(|a| a.mal_cover_path(mal_id))

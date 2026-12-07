@@ -530,6 +530,9 @@ struct SeriesRowText {
     /// A MyAnimeList entry not on this device (drawn by form, see
     /// [`widgets::LibraryRow::remote`]).
     remote: bool,
+    /// MyAnimeList's progress for a series on this device
+    /// ([`widgets::LibraryRow::mal`]); desktop only.
+    mal: Option<String>,
 }
 
 impl SeriesRowText {
@@ -546,6 +549,7 @@ impl SeriesRowText {
             next: &self.next,
             finished: self.finished,
             remote: self.remote,
+            mal: self.mal.as_deref(),
         }
     }
 }
@@ -555,7 +559,7 @@ impl SeriesRowText {
 #[derive(Debug, Clone)]
 enum LibraryCell {
     Series(SeriesCard),
-    Mal(MalItem),
+    Mal(Box<MalItem>),
 }
 
 /// Group scanned library entries into shelf cards: one per top-level
@@ -759,6 +763,9 @@ enum Screen {
         results: Vec<(SourceEntry, MangaEntry)>,
         tried: Vec<String>,
         page: usize,
+        /// Set for a MyAnimeList entry's search (`mal_library`): a result
+        /// opens at MAL's chapter and is tied to the entry.
+        mal: Option<Box<mal_library::MalSearch>>,
     },
     /// MyAnimeList "Popular manga" tab (Home entry). Catalogue titles, not
     /// tied to any source; tapping one runs a global search for its title so
@@ -1490,6 +1497,9 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// (`sync::mal_list_generation`), so a sync that brings a new list
     /// refreshes it.
     mal_list_seen: u64,
+    /// MyAnimeList's progress for the series on this device, by folder,
+    /// as of the last Library scan (desktop rows show it).
+    mal_local: std::cell::RefCell<std::collections::BTreeMap<String, MalItem>>,
     /// The library ROOT passed at startup; profile dirs hang off it (the
     /// "default" profile IS the root).
     base_library: PathBuf,
@@ -1738,6 +1748,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             lookahead: None,
             recent_searches: Vec::new(),
             mal_link: None,
+            mal_local: std::cell::RefCell::new(Default::default()),
             mal_list_seen: crate::sync::mal_list_generation(),
             updates: true,
             dmg_updates: false,
@@ -2692,7 +2703,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 let card = match self.library_cell_at(&items, &mal, page, x, y) {
                     None => return Ok(Flow::Continue),
                     // A MAL entry not on the device has one menu: its own.
-                    Some(LibraryCell::Mal(entry)) => return self.open_mal_sheet(entry),
+                    Some(LibraryCell::Mal(entry)) => return self.open_mal_sheet(*entry),
                     Some(LibraryCell::Series(card)) => card,
                 };
                 // The menu targets the chapter a tap would open (the
@@ -4560,9 +4571,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 Ok(Flow::Continue)
             }
-            Screen::SearchResults { results, page, .. } => {
+            Screen::SearchResults {
+                results, page, mal, ..
+            } => {
                 let index = page * self.layout.rows_per_page() + row;
                 match results.get(index).cloned() {
+                    // A MyAnimeList entry's search: open it at MAL's chapter.
+                    Some((source, manga)) if mal.is_some() => {
+                        let entry = mal.expect("checked").entry;
+                        return self.tap_mal_result(&entry, source, manga);
+                    }
                     Some((source, manga)) => self.open_chapter_list(&source, &manga)?,
                     // The slot just past the last result is the "Search more
                     // sources" row — widen to not-yet-installed sources.
@@ -5871,6 +5889,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 results: recent.results,
                 tried: recent.tried,
                 page: 0,
+                mal: None,
             });
         }
         self.run_global_search(query)
@@ -5968,6 +5987,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             results,
             tried,
             page: 0,
+            mal: None,
         })
     }
 
@@ -5980,11 +6000,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             query,
             results,
             tried,
+            mal,
             ..
         }) = self.stack.last()
         else {
             return Ok(());
         };
+        let mal = mal.clone();
         let query = query.clone();
         let mut results = results.clone();
         let mut tried = tried.clone();
@@ -6070,6 +6092,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 results,
                 tried,
                 page: 0,
+                mal,
             };
         }
         if found == 0 {
@@ -6728,7 +6751,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let cell = |i: usize| -> Option<LibraryCell> {
             match items.get(i) {
                 Some(card) => Some(LibraryCell::Series(card.clone())),
-                None => mal.get(i - items.len()).cloned().map(LibraryCell::Mal),
+                None => mal
+                    .get(i - items.len())
+                    .map(|e| LibraryCell::Mal(Box::new(e.clone()))),
             }
         };
         if self.load_settings().library_view == "list" {
@@ -6770,7 +6795,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         match self.library_cell_at(items, mal, page, x, y) {
             None => Ok(Flow::Continue),
             Some(LibraryCell::Series(card)) => self.open_series_card(&card),
-            Some(LibraryCell::Mal(entry)) => self.open_mal_sheet(entry),
+            Some(LibraryCell::Mal(entry)) => self.open_mal_sheet(*entry),
         }
     }
 
@@ -8705,6 +8730,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             },
             finished: finished > 0 && finished >= total,
             remote: false,
+            mal: None,
         }
     }
 
@@ -9254,21 +9280,35 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 query,
                 results,
                 page,
+                mal,
                 ..
             } => {
                 // Results, plus a trailing "Search more sources" row, paged
                 // together so the widen row is reachable on the last page.
+                // A MAL entry's known source leads, marked.
+                let pin = mal.as_ref().filter(|m| m.pinned).map(|m| m.pin_label());
                 let mut labels: Vec<(String, bool)> = results
                     .iter()
-                    .map(|(s, m)| (format!("{} — {}", m.title, s.name), true))
+                    .enumerate()
+                    .map(|(i, (s, m))| match pin {
+                        Some(pin) if i == 0 => {
+                            (format!("{} — {} \u{00B7} {pin}", m.title, s.name), true)
+                        }
+                        _ => (format!("{} — {}", m.title, s.name), true),
+                    })
                     .collect();
                 labels.push((SEARCH_MORE_ROW.to_string(), true));
                 let total = labels.len();
                 let rows = paged(&labels, *page, per_page).to_vec();
-                let title = if results.is_empty() {
-                    format!("\"{query}\" — none in your sources")
-                } else {
-                    format!("\"{query}\"")
+                let title = match mal {
+                    Some(m) if results.is_empty() => {
+                        format!("{} \u{00B7} none in your sources", m.title(query))
+                    }
+                    Some(m) => m.title(query),
+                    None if results.is_empty() => {
+                        format!("\"{query}\" — none in your sources")
+                    }
+                    None => format!("\"{query}\""),
                 };
                 compose_list(l, &title, &rows, *page, l.page_count(total))
             }
