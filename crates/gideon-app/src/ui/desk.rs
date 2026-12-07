@@ -31,7 +31,9 @@ use gideon_render::text::{draw_text, measure_text};
 
 use super::*;
 
+pub(super) mod appearance;
 mod book;
+pub(super) mod field;
 pub(super) mod reader;
 pub(super) mod today;
 
@@ -58,13 +60,9 @@ const GRID_CELL_MIN_PT: f32 = 130.0;
 /// Two clicks on the same item this close together open it.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
-const BLACK: [u8; 3] = [0, 0, 0];
-const WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
-const RULE: [u8; 3] = [0xCC, 0xCC, 0xCC];
-const ROW_RULE: [u8; 3] = [0xE3, 0xE3, 0xE3];
-const MUTED: [u8; 3] = [0x44, 0x44, 0x44];
-const GROUP: [u8; 3] = [0x55, 0x55, 0x55];
-const COVER_BLANK: [u8; 3] = [0x77, 0x77, 0x77];
+// The shell's greys are shared design tokens: the web dashboard's
+// `web/tokens.css` is generated from the same constants.
+use gideon_render::tokens::{BLACK, COVER_BLANK, GROUP, MUTED, ROW_RULE, RULE, WHITE};
 
 /// An axis-aligned rectangle in frame (or, where said, content) pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -540,6 +538,15 @@ pub(super) struct DeskState {
     pub opening_book: bool,
     /// `DeskPrefs::book_columns == "two"`, read once.
     pub book_two: std::cell::Cell<Option<bool>>,
+    /// macOS is in dark mode (the window's theme; false headless).
+    pub system_dark: bool,
+    /// Whether frames are drawn dark, from Appearance and `system_dark`;
+    /// cleared whenever either changes.
+    pub dark: std::cell::Cell<Option<bool>>,
+    /// The caret of the field that last had the keyboard.
+    pub field: Option<(field::FieldOwner, field::Caret)>,
+    /// ⌘C / ⌘X / ⌘V's pasteboard.
+    pub clipboard: Box<dyn field::Clipboard>,
 }
 
 impl DeskState {
@@ -565,6 +572,10 @@ impl DeskState {
             pending_key: None,
             opening_book: false,
             book_two: std::cell::Cell::new(None),
+            system_dark: false,
+            dark: std::cell::Cell::new(None),
+            field: None,
+            clipboard: Box::new(field::SystemClipboard),
         }
     }
 
@@ -590,6 +601,8 @@ pub(super) struct DeskPrefs {
     pub rtl_series: std::collections::BTreeMap<String, bool>,
     /// Books: "two" columns when the window is wide, or "one".
     pub book_columns: String,
+    /// "system" (follow macOS), "light" or "dark".
+    pub appearance: String,
 }
 
 impl Default for DeskPrefs {
@@ -599,6 +612,7 @@ impl Default for DeskPrefs {
             direction: "ltr".to_string(),
             rtl_series: Default::default(),
             book_columns: "two".to_string(),
+            appearance: "system".to_string(),
         }
     }
 }
@@ -916,6 +930,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if let Some(menu) = self.desk.as_ref().and_then(|d| d.menu.clone()) {
             self.draw_desk_menu(&mut frame, &g, &menu);
         }
+        if self.desk_dark() {
+            appearance::to_dark(&mut frame);
+        }
         self.display.blit_rgb(&frame, 0)?;
         self.display.flush(mode)?;
         Ok(())
@@ -964,6 +981,45 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             fill_rect_rgb(&mut canvas, 0, l.nav_top(), l.width, l.nav_h, WHITE);
         }
         Ok(canvas)
+    }
+
+    /// Whether the desktop draws dark now: Appearance, or macOS's own
+    /// appearance under "system". Never on a Kobo (`desk` is `None`).
+    pub(super) fn desk_dark(&self) -> bool {
+        let Some(desk) = self.desk.as_ref() else {
+            return false;
+        };
+        if let Some(dark) = desk.dark.get() {
+            return dark;
+        }
+        let dark = appearance::is_dark(&self.desk_prefs().appearance, desk.system_dark);
+        desk.dark.set(Some(dark));
+        dark
+    }
+
+    /// macOS changed appearance (or the window just opened): repaint at
+    /// once if that changes what the window shows.
+    pub(super) fn desk_system_appearance(&mut self, dark: bool) -> Result<Flow> {
+        let before = self.desk_dark();
+        if let Some(desk) = self.desk.as_mut() {
+            desk.system_dark = dark;
+            desk.dark.set(None);
+        }
+        if self.desk_dark() != before {
+            self.render_current(RefreshMode::Full)?;
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Settings → Appearance: System → Light → Dark, saved to
+    /// `desktop.json`, and the window repainted in it.
+    pub(super) fn desk_cycle_appearance(&mut self) {
+        let mut prefs = self.desk_prefs();
+        prefs.appearance = appearance::next_appearance(&prefs.appearance).to_string();
+        prefs.save(self.settings_dir.as_deref());
+        if let Some(desk) = self.desk.as_ref() {
+            desk.dark.set(None);
+        }
     }
 
     fn desk_theme(&self) -> widgets::Theme {
@@ -1113,10 +1169,23 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             MUTED,
                         );
                     } else {
-                        let w = text(frame, lx, ty, px, &filter, room, false, BLACK);
-                        if searching {
-                            fill_rect_rgb(frame, lx + w + 1, ty, stroke(g), px as u32 + 2, BLACK);
+                        let caret = self.desk_caret(field::FieldOwner::Filter, &filter);
+                        let view = field::filter_view(px, &filter, caret, room);
+                        if let Some((a, b)) = view.selection.filter(|_| searching) {
+                            let wash = t.accent_wash();
+                            fill_rect_rgb(frame, lx + a, ty, b - a, px as u32 + 2, wash);
                         }
+                        text(frame, lx, ty, px, &view.shown, room + 2, false, BLACK);
+                    }
+                    let caret_shown = searching
+                        && self
+                            .desk_caret(field::FieldOwner::Filter, &filter)
+                            .selection()
+                            .is_none();
+                    if caret_shown {
+                        let caret = self.desk_caret(field::FieldOwner::Filter, &filter);
+                        let at = field::filter_view(px, &filter, caret, room).caret_x;
+                        fill_rect_rgb(frame, lx + at, ty, stroke(g), px as u32 + 2, BLACK);
                     }
                     text(
                         frame,
@@ -1737,7 +1806,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // one flat colour (a blank or a solid test page) is no cover either.
         if image.width() > 4 && !is_flat(&image) {
             fill_rect_rgb(page, r.x, r.y, r.w, r.h, COVER_BLANK);
-            blit_fill(page, &image, r);
+            blit_fill(page, &image, r, self.desk_dark());
         } else {
             draw_cover_placeholder(page, r, &entry.title());
         }
@@ -2173,6 +2242,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 if self.desk.as_ref().is_some_and(|d| d.menu.is_some()) {
                     return Routed::Done(self.desk_tap_menu(x, y));
                 }
+                // A click anywhere but the toolbar takes the keyboard away
+                // from the Library search (the toolbar decides for itself).
+                if !g.toolbar.contains(x, y) && self.desk.as_ref().is_some_and(|d| d.searching) {
+                    if let Some(desk) = self.desk.as_mut() {
+                        desk.searching = false;
+                    }
+                    if let Err(e) = self.render_current(RefreshMode::Partial) {
+                        return Routed::Done(Err(e));
+                    }
+                }
                 if g.toolbar.contains(x, y) {
                     return Routed::Done(self.desk_tap_toolbar(&g, x, y));
                 }
@@ -2196,6 +2275,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 if self.sheet.is_none() && self.screen_has_nav() && ly >= self.layout.nav_top() {
                     return Routed::Done(Ok(Flow::Continue));
+                }
+                if self.sheet.is_none() {
+                    if let Some(result) = self.desk_tap_entry(lx, ly) {
+                        return Routed::Done(result);
+                    }
                 }
                 Routed::Pass(UiEvent::Tap { x: lx, y: ly })
             }
@@ -2251,8 +2335,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
             }
             UiEvent::Hover { x, y } => Routed::Done(self.desk_hover(&g, x, y)),
+            UiEvent::Appearance { dark } => Routed::Done(self.desk_system_appearance(dark)),
             UiEvent::Scroll { x, y, dy } => Routed::Done(self.desk_scroll_by(&g, x, y, dy)),
             UiEvent::Key { key, mods } => Routed::Done(self.desk_key(key, mods)),
+            UiEvent::Text { ch } => Routed::Done(self.desk_text(ch)),
             other => Routed::Pass(other),
         }
     }
@@ -2341,8 +2427,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 Ok(Flow::Continue)
             }
             Tool::Search => {
-                if let Some(desk) = self.desk.as_mut() {
-                    desk.searching = true;
+                // The caret goes where the click was, as in any Mac field.
+                if let Some((_, r)) = self
+                    .desk_toolbar_layout(g)
+                    .into_iter()
+                    .find(|(t, _)| *t == Tool::Search)
+                {
+                    let px = g.pxf(12.0);
+                    let lx = r.x + g.px(8.0) + g.px(9.0) + g.px(7.0);
+                    let kw = measure_text(g.pxf(11.0), "\u{2318}F", false);
+                    let room = r.w.saturating_sub(g.px(24.0) + kw);
+                    self.desk_click_filter(px, room, x.saturating_sub(lx));
                 }
                 self.render_current(RefreshMode::Partial)?;
                 Ok(Flow::Continue)
@@ -2862,6 +2957,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 _ => Ok(Flow::Continue),
             };
         }
+        // A text field has the keyboard: it takes every key but the ⌘
+        // shortcuts that are not its own (so letters, Space, the arrows
+        // and the page keys never navigate while typing).
+        if let Some(result) = self.desk_field_key(key, mods) {
+            return result;
+        }
         if mods.cmd {
             if let DeskKey::Char(c) = key {
                 let c = c.to_ascii_lowercase();
@@ -2884,8 +2985,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                                 };
                             self.desk_goto(dest)?;
                         }
+                        // As in Finder: the search, its text selected.
+                        self.desk_focus_filter();
                         if let Some(desk) = self.desk.as_mut() {
-                            desk.searching = true;
+                            desk.field = Some((
+                                field::FieldOwner::Filter,
+                                field::Caret {
+                                    pos: desk.filter.len(),
+                                    anchor: Some(0),
+                                },
+                            ));
                         }
                         self.render_current(RefreshMode::Partial)?;
                         return Ok(Flow::Continue);
@@ -2903,45 +3012,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if key == DeskKey::Enter && self.desk_today_active() && self.sheet.is_none() {
             return self.desk_resume();
         }
-        // Typing into the Library search.
-        if self.desk_library_active() && self.desk.as_ref().is_some_and(|d| d.searching) {
-            let mut changed = true;
-            match key {
-                DeskKey::Char(c) if !mods.ctrl => {
-                    let c = if mods.shift {
-                        c.to_ascii_uppercase()
-                    } else {
-                        c
-                    };
-                    if let Some(desk) = self.desk.as_mut() {
-                        desk.filter.push(c);
-                    }
-                }
-                DeskKey::Space => {
-                    if let Some(desk) = self.desk.as_mut() {
-                        desk.filter.push(' ');
-                    }
-                }
-                DeskKey::Backspace => {
-                    if let Some(desk) = self.desk.as_mut() {
-                        desk.filter.pop();
-                    }
-                }
-                DeskKey::Escape => return self.desk_back(),
-                DeskKey::Enter | DeskKey::Tab => {
-                    if let Some(desk) = self.desk.as_mut() {
-                        desk.searching = false;
-                    }
-                }
-                _ => changed = false,
-            }
-            if changed {
-                if let Some(desk) = self.desk.as_mut() {
-                    desk.manga_scroll = 0;
-                    desk.book_scroll = 0;
-                }
-                self.render_current(RefreshMode::Partial)?;
-                return Ok(Flow::Continue);
+        // Typing on the Library with nothing focused starts a search with
+        // that letter, as Finder's type-select does.
+        if let DeskKey::Char(c) = key {
+            if !mods.ctrl && self.desk_can_type_select() {
+                return self.desk_text(c);
             }
         }
         if key == DeskKey::Escape {
@@ -3296,9 +3371,12 @@ fn draw_dest_icon(canvas: &mut RgbPage, dest: Dest, r: Rect, g: &Geom) {
 }
 
 /// Fill `r` with `image`, scaled to cover it and cropped to its aspect.
-fn blit_fill(dst: &mut RgbPage, image: &image::DynamicImage, r: Rect) {
+/// When `dark`, the picture is drawn pre-flipped so the frame's dark mapping
+/// restores it (see [`appearance`]).
+fn blit_fill(dst: &mut RgbPage, image: &image::DynamicImage, r: Rect, dark: bool) {
     let filled = image.resize_to_fill(r.w, r.h, image::imageops::FilterType::Triangle);
-    let rgb = filled.to_rgb8();
+    let mut rgb = filled.to_rgb8();
+    appearance::protect_rgb(&mut rgb, dark);
     for row in 0..rgb.height().min(r.h) {
         let y = r.y + row;
         if y >= dst.height {

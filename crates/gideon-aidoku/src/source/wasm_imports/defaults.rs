@@ -1,9 +1,8 @@
 use anyhow::{Context, Result};
-use pared::sync::Parc;
 use wasm_macros::{aidoku_wasm_function, register_wasm_function};
 use wasmi::{Caller, Linker};
 
-use crate::source::wasm_store::{Value, WasmStore};
+use crate::source::wasm_store::{Value, ValueRef, WasmStore};
 
 pub fn register_defaults_imports(linker: &mut Linker<WasmStore>) -> Result<()> {
     register_wasm_function!(linker, "defaults", "get", get)?;
@@ -27,7 +26,7 @@ fn get(mut caller: Caller<'_, WasmStore>, key: Option<String>) -> Result<i32> {
             anyhow::bail!("invalid key {}", key)
         };
 
-        let pointer = wasm_store.store_std_value(Parc::from(Value::from(value)), None);
+        let pointer = wasm_store.store_std_value(ValueRef::from(Value::from(value)), None);
 
         return Ok(pointer as i32);
     }
@@ -47,7 +46,7 @@ fn get(mut caller: Caller<'_, WasmStore>, key: Option<String>) -> Result<i32> {
             .get(&key)
             .context("key not found in source settings")?;
 
-        Ok(wasm_store.store_std_value(Parc::from(Value::from(value)), None) as i32)
+        Ok(wasm_store.store_std_value(ValueRef::from(Value::from(value)), None) as i32)
     }
 }
 

@@ -1008,7 +1008,7 @@ test("an unrelated ?code link (no state) is left completely alone", async ({ pag
   });
   await page.goto("/?code=NOT_OURS&utm_source=x");
 
-  await expect(page.getByTestId("signout")).toBeVisible();
+  await expect(page.getByTestId("account")).toBeVisible();
   await page.getByTestId("tab-discover").click();
   await expect(page.getByTestId("mal-error")).toHaveCount(0); // no false claim
   expect(new URL(page.url()).search).toBe("?code=NOT_OURS&utm_source=x"); // untouched

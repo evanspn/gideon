@@ -395,6 +395,8 @@ enum SettingAction {
     OpenWifi,
     OpenStorage,
     OpenAccount,
+    /// Desktop only: System / Light / Dark.
+    Appearance,
 }
 
 /// One library shelf card: a series directory grouping every downloaded
@@ -2195,7 +2197,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     UiEvent::Hover { .. }
                     | UiEvent::ContextClick { .. }
                     | UiEvent::Scroll { .. }
-                    | UiEvent::Key { .. },
+                    | UiEvent::Key { .. }
+                    | UiEvent::Appearance { .. }
+                    | UiEvent::Text { .. },
                 ) => {}
             }
             if !in_motion {
@@ -3509,7 +3513,27 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let avail = l
             .nav_top()
             .saturating_sub(l.content_top() + l.pad / 2 + l.pad);
-        let groups = settings_groups(&self.load_settings());
+        let mut groups = settings_groups(&self.load_settings());
+        if self.desk.is_some() {
+            // The desktop's window can be light or dark; a Kobo's e-ink is
+            // always light, so the row exists only here.
+            let value = match self.desk_prefs().appearance.as_str() {
+                "light" => "Light",
+                "dark" => "Dark",
+                _ => "System",
+            };
+            if let Some((_, rows)) = groups.first_mut() {
+                rows.insert(
+                    0,
+                    (
+                        "Appearance".to_string(),
+                        value.to_string(),
+                        "light, dark, or as macOS is".to_string(),
+                        SettingAction::Appearance,
+                    ),
+                );
+            }
+        }
         let mut pages = paginate_settings(
             groups.clone(),
             head_h,
@@ -5186,6 +5210,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             SettingAction::OpenWifi => return self.open_wifi(),
             SettingAction::OpenStorage => return self.open_storage(),
             SettingAction::OpenAccount => return self.push(Screen::AccountMenu),
+            SettingAction::Appearance => {
+                self.desk_cycle_appearance();
+                // The whole window changes colour.
+                return self.render_current(RefreshMode::Full);
+            }
             SettingAction::ReaderFit => {
                 settings.reader_fit = match FitMode::from_setting(&settings.reader_fit) {
                     FitMode::FitWidth => "contain".into(),
@@ -6881,7 +6910,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         // sheet on the first report of a swipe would repaint
                         // twice for one gesture. The release below closes it.
                         // Nor is a mouse merely passing over the window.
-                        Ok(UiEvent::Drag { .. } | UiEvent::Hover { .. }) => continue,
+                        Ok(
+                            UiEvent::Drag { .. }
+                            | UiEvent::Hover { .. }
+                            | UiEvent::Appearance { .. },
+                        ) => continue,
                         Ok(UiEvent::Tap { x, y }) | Ok(UiEvent::LongPress { x, y }) => {
                             let (_, my) =
                                 layout::map_reader_tap(*x, *y, panel.width, panel.height, rotation);
@@ -7251,7 +7284,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     // (KOReader's panel zoom); holding again leaves zoom. While
                     // zoomed, taps step frames and a centre tap also exits.
                     // The manga reader acts on the LongPress at lift, as before.
-                    Ok(UiEvent::Hold { .. }) => {}
+                    Ok(UiEvent::Hold { .. } | UiEvent::Text { .. }) => {}
                     // Esc on the desktop keyboard leaves the manga, as the
                     // middle tap zone does.
                     Ok(UiEvent::Key {
@@ -7265,7 +7298,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         UiEvent::Key { .. }
                         | UiEvent::Hover { .. }
                         | UiEvent::ContextClick { .. }
-                        | UiEvent::Scroll { .. },
+                        | UiEvent::Scroll { .. }
+                        | UiEvent::Appearance { .. },
                     ) => {}
                     Ok(UiEvent::LongPress { x, y }) => {
                         if reader.panel_zoom_active() {
@@ -8420,7 +8454,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 let cover_h = row_h.saturating_sub(inset * 2);
                 let cover_w = cover_h * 2 / 3;
                 let thumb = app.shelf_cover(card.cover_entry(), (cover_w, cover_h), per_page);
-                blit_thumb(&mut canvas, &thumb, inset, y + inset, cover_w, cover_h);
+                blit_thumb(
+                    &mut canvas,
+                    &thumb,
+                    (inset, y + inset, cover_w, cover_h),
+                    app.desk_dark(),
+                );
 
                 let text_x = inset + cover_w + inset;
                 widgets::draw_library_row(
@@ -8883,9 +8922,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 compose_list(l, &format!("Remove \"{}\"?", source.name), &rows, 0, 1)
             }
             Screen::NewProfile { name } => {
-                compose_keyboard(l, "New profile", name, "Create", self.keyboard_shift)
+                self.compose_text_entry(l, "New profile", name, "Create", self.keyboard_shift)
             }
-            Screen::ConvertDefault { name } => compose_keyboard(
+            Screen::ConvertDefault { name } => self.compose_text_entry(
                 l,
                 "Name the default profile",
                 name,
@@ -8929,9 +8968,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 compose_list(l, "Sync account", &rows, 0, 1)
             }
             Screen::AccountEmail { email } => {
-                compose_keyboard(l, "Your email", email, "Next", self.keyboard_shift)
+                self.compose_text_entry(l, "Your email", email, "Next", self.keyboard_shift)
             }
-            Screen::AccountPassword { email, password } => compose_keyboard(
+            Screen::AccountPassword { email, password } => self.compose_text_entry(
                 l,
                 &format!("Password for {email}"),
                 password,
@@ -8985,7 +9024,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 // on; tapping it turns Wi-Fi off.
                 compose_wifi_list(l, title, &nets, true)
             }
-            Screen::WifiPassword { ssid, password } => compose_keyboard(
+            Screen::WifiPassword { ssid, password } => self.compose_text_entry(
                 l,
                 &format!("Password — {ssid}"),
                 password,
@@ -9042,7 +9081,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 compose_list(l, "Highlights", &rows, *page, l.page_count(entries.len()))
             }
             Screen::HighlightNote { note, .. } => {
-                compose_keyboard(l, "Note", note, "Save", self.keyboard_shift)
+                self.compose_text_entry(l, "Note", note, "Save", self.keyboard_shift)
             }
             Screen::Words {
                 entries,
@@ -9067,7 +9106,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             }
             Screen::Search { source, query } => {
                 let scope = source.as_ref().map_or("all sources", |s| s.name.as_str());
-                compose_search(l, scope, query, self.keyboard_shift)
+                self.compose_text_entry(
+                    l,
+                    &format!("Search {scope}"),
+                    query,
+                    "Search",
+                    self.keyboard_shift,
+                )
             }
             Screen::RecentSearches { recents } => {
                 let mut rows: Vec<(String, bool)> = vec![("New search…".to_string(), true)];
@@ -10042,6 +10087,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                                 image::imageops::FilterType::Triangle,
                             )
                             .into_luma8();
+                        // Pre-flipped for a dark desktop frame, which flips
+                        // it back (desk::appearance); untouched on a Kobo.
+                        let mut gray = gray;
+                        desk::appearance::protect_gray(&mut gray, self.desk_dark());
                         for (dx, dy, p) in gray.enumerate_pixels() {
                             plot(&mut canvas, (x + dx) as i32, (y + dy) as i32, p.0[0]);
                         }
@@ -11590,11 +11639,6 @@ fn apply_key_edit(buffer: &str, key: Key, shift: bool) -> Option<String> {
     }
 }
 
-/// The search screen: chrome + the query line + the on-screen keyboard.
-fn compose_search(l: &UiLayout, source_name: &str, query: &str, shift: bool) -> GrayPage {
-    compose_keyboard(l, &format!("Search {source_name}"), query, "Search", shift)
-}
-
 /// A keyboard screen: chrome + the edited line + the on-screen keyboard,
 /// with the action key labeled `action` ("Search", "Create"…).
 fn compose_keyboard(
@@ -12076,12 +12120,19 @@ fn copy_into(dst: &mut GrayPage, src: &GrayPage, off_x: u32, off_y: u32) {
 /// Draw a decoded cover into an RGB canvas, scaled to fit its box and centred
 /// in it, clipped to the canvas. Covers keep their colour — this is the one
 /// place on the panel where Kaleido earns its keep.
-fn blit_thumb(dst: &mut RgbPage, img: &image::DynamicImage, x: u32, y: u32, w: u32, h: u32) {
+/// `dark` draws it pre-flipped for a dark desktop frame (desk::appearance).
+fn blit_thumb(
+    dst: &mut RgbPage,
+    img: &image::DynamicImage,
+    (x, y, w, h): (u32, u32, u32, u32),
+    dark: bool,
+) {
     if w == 0 || h == 0 || x >= dst.width || y >= dst.height {
         return;
     }
     let scaled = img.resize(w, h, image::imageops::FilterType::Triangle);
-    let rgb = scaled.to_rgb8();
+    let mut rgb = scaled.to_rgb8();
+    desk::appearance::protect_rgb(&mut rgb, dark);
     let (iw, ih) = (rgb.width(), rgb.height());
     // Centre whatever the aspect-preserving resize produced, so a square page
     // and a tall cover both sit in the middle of their box.

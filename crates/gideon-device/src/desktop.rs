@@ -143,6 +143,10 @@ pub enum PointerEvent {
     /// pixels). Delivered to the app as [`UiEvent::Resize`]; never lost to
     /// a drain, and only the newest of several pending ones is kept.
     Resize { width: u32, height: u32 },
+    /// The window's light/dark appearance (macOS), at start and on change.
+    /// Delivered as [`UiEvent::Appearance`]; like a resize, never lost to a
+    /// drain.
+    Appearance { dark: bool },
     /// Desktop layout: the mouse moved with no button down.
     Hover { x: u32, y: u32 },
     /// Desktop layout: a secondary click (right button, Control-click).
@@ -153,6 +157,9 @@ pub enum PointerEvent {
     /// Desktop layout: a key with its modifiers, passed through as
     /// [`UiEvent::Key`] rather than the remote table.
     DeskKey { key: DeskKey, mods: Mods },
+    /// Desktop layout: a character of typed text (an input method's
+    /// commit), passed through as [`UiEvent::Text`].
+    Text(char),
 }
 
 /// The window's end of the input channel. Cheap to clone; dropping every
@@ -258,12 +265,20 @@ impl DesktopInput {
             PointerEvent::DeskKey { key, mods } => {
                 self.pending.push_back(UiEvent::Key { key, mods });
             }
+            PointerEvent::Text(ch) => {
+                self.pending.push_back(UiEvent::Text { ch });
+            }
             PointerEvent::Resize { width, height } => {
                 // The newest size replaces any still waiting: the app lays
                 // out once, for where the window ended up.
                 self.pending
                     .retain(|e| !matches!(e, UiEvent::Resize { .. }));
                 self.pending.push_back(UiEvent::Resize { width, height });
+            }
+            PointerEvent::Appearance { dark } => {
+                self.pending
+                    .retain(|e| !matches!(e, UiEvent::Appearance { .. }));
+                self.pending.push_back(UiEvent::Appearance { dark });
             }
         }
     }
@@ -334,14 +349,27 @@ impl DesktopInput {
             .rev()
             .find(|e| matches!(e, UiEvent::Resize { .. }))
             .copied();
+        let mut appearance = self
+            .pending
+            .iter()
+            .rev()
+            .find(|e| matches!(e, UiEvent::Appearance { .. }))
+            .copied();
         while let Ok(event) = self.rx.try_recv() {
-            if let PointerEvent::Resize { width, height } = event {
-                resize = Some(UiEvent::Resize { width, height });
+            match event {
+                PointerEvent::Resize { width, height } => {
+                    resize = Some(UiEvent::Resize { width, height });
+                }
+                PointerEvent::Appearance { dark } => {
+                    appearance = Some(UiEvent::Appearance { dark });
+                }
+                _ => {}
             }
         }
         self.contact = None;
         self.pending.clear();
         self.pending.extend(resize);
+        self.pending.extend(appearance);
     }
 }
 
@@ -878,6 +906,25 @@ mod tests {
                     key: DeskKey::Char('2'),
                     mods: Mods::CMD
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn typed_text_passes_through_in_order() {
+        // An input method's commit ("é" from a dead key, then a CJK word)
+        // arrives one character at a time, in order, and is never merged.
+        let got = feed(&[
+            (PointerEvent::Text('\u{e9}'), 0),
+            (PointerEvent::Text('\u{65e5}'), 1),
+            (PointerEvent::Text('\u{672c}'), 2),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                UiEvent::Text { ch: '\u{e9}' },
+                UiEvent::Text { ch: '\u{65e5}' },
+                UiEvent::Text { ch: '\u{672c}' },
             ]
         );
     }

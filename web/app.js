@@ -400,28 +400,38 @@ function normalizeCatalogUrl(raw) {
 }
 
 function catalogPanelHtml(catalogs) {
+  const host = (u) => {
+    try {
+      return new URL(u).host;
+    } catch {
+      return u;
+    }
+  };
   const list = catalogs.length
-    ? `<div class="sends">${catalogs
+    ? `<div class="list" style="margin-top:12px">${catalogs
         .map(
           (c) => `
-        <div class="send-row" data-testid="catalog-item">
-          <span class="send-title"><b>${esc(c.name || new URL(c.url).host)}</b> <span class="muted">${esc(c.url)}</span></span>
-          <button class="send-x" data-id="${esc(c.id)}" data-testid="catalog-remove" aria-label="remove">×</button>
+        <div class="srow" data-testid="catalog-item">
+          <span class="t ell"><b>${esc(c.name || host(c.url))}</b> <span class="muted">${esc(c.url)}</span></span>
+          <button class="ico" data-id="${esc(c.id)}" data-testid="catalog-remove" aria-label="Remove ${esc(c.name || host(c.url))}">${icon("close")}</button>
         </div>`
         )
         .join("")}</div>`
-    : `<p class="send-hint">Add a book catalogue and it appears under Books on your Kobo. A Calibre content server's address works as-is (its OPDS feed is at /opds). Project Gutenberg is there already.</p>`;
-  return `<section class="panel send-panel" data-testid="catalog-panel">
-    <div class="section-label">Book catalogues</div>
-    <form class="send-form catalog-form" id="catalog-form">
-      <input type="text" id="catalog-name" data-testid="catalog-name" placeholder="Name (e.g. Home)" maxlength="120" autocomplete="off" />
-      <input type="text" id="catalog-url" data-testid="catalog-url" placeholder="http://calibre.local:8080" maxlength="2048" autocomplete="off" inputmode="url" />
-      <button class="primary" type="submit" data-testid="catalog-add">Add</button>
+    : `<p class="hint">Add a book catalogue and it appears under Books on your Kobo. A Calibre content server's address works as-is (its OPDS feed is at /opds). Project Gutenberg is there already.</p>`;
+  return `<section class="sec" id="catalogues" data-testid="catalog-panel">
+    ${shHtml("Book catalogues", catalogs.length ? String(catalogs.length) : "")}
+    <form class="form" id="catalog-form">
+      <div class="inline">
+        <input class="input narrow" type="text" id="catalog-name" data-testid="catalog-name" placeholder="Name (e.g. Home)" aria-label="Catalogue name" maxlength="120" autocomplete="off" />
+        <input class="input" type="text" id="catalog-url" data-testid="catalog-url" placeholder="http://calibre.local:8080" aria-label="Catalogue address" maxlength="2048" autocomplete="off" inputmode="url" />
+        <button class="btn acc" type="submit" data-testid="catalog-add">Add</button>
+      </div>
+      <div class="note err" id="catalog-note" data-testid="catalog-note" role="status"></div>
     </form>
-    <div class="note send-note" id="catalog-note" data-testid="catalog-note"></div>
     ${list}
   </section>`;
 }
+
 async function enqueueSend(title, coverUrl) {
   const res = await authedFetch("send_queue", {
     method: "POST",
@@ -1142,13 +1152,14 @@ function wireRecSend(btn) {
       if (row) state.sends = [row, ...state.sends];
       btn.textContent = "Sent to Kobo ✓";
       btn.classList.add("sent");
+      btn.classList.remove("acc");
     } catch (err) {
       state.sentTitles.delete(key); // failed — allow a retry
       btn.disabled = false;
       btn.textContent = "Send to Kobo";
       btn.insertAdjacentHTML(
         "afterend",
-        `<div class="note rec-error" data-testid="rec-error">${esc(err.message || "Couldn't send.")}</div>`
+        `<div class="note err rec-error" data-testid="rec-error" role="alert">${esc(err.message || "Couldn't send.")}</div>`
       );
       setTimeout(() => btn.parentElement?.querySelector(".rec-error")?.remove(), 4000);
     }
@@ -1636,36 +1647,80 @@ const state = {
   digests: {}, digestStack: [], digestToken: 0, digestTab: "overview",
 };
 
-// --- theme (defaults to dark; a header toggle persists the choice) ---------
+// --- appearance: System / Light / Dark (theme.js applies it before paint) --
 
-const THEME_KEY = "gideon.theme";
-function currentTheme() {
-  return localStorage.getItem(THEME_KEY) || "dark";
+const THEMES = [["system", "System"], ["light", "Light"], ["dark", "Dark"]];
+function themePref() {
+  return window.gideonTheme ? window.gideonTheme.get() : "system";
 }
-function applyTheme(t) {
-  document.documentElement.dataset.theme = t;
+function appearanceSegHtml() {
+  const cur = themePref();
+  return `<span class="seg" role="group" aria-label="Appearance" data-testid="theme">${THEMES.map(
+    ([v, label]) =>
+      `<button type="button" class="${cur === v ? "on" : ""}" aria-pressed="${cur === v}" data-theme-set="${v}" data-testid="theme-${v}">${label}</button>`
+  ).join("")}</span>`;
 }
-function themeButtonHtml() {
-  const dark = currentTheme() === "dark";
-  return `<button class="theme-toggle" id="theme" data-testid="theme" title="Switch to ${dark ? "light" : "dark"} mode" aria-label="Toggle theme">${dark ? "☀️" : "🌙"}</button>`;
+function wireAppearance(root) {
+  for (const b of root.querySelectorAll("[data-theme-set]")) {
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      window.gideonTheme?.set(b.getAttribute("data-theme-set"));
+      const cur = themePref();
+      for (const x of root.querySelectorAll("[data-theme-set]")) {
+        const on = x.getAttribute("data-theme-set") === cur;
+        x.classList.toggle("on", on);
+        x.setAttribute("aria-pressed", String(on));
+      }
+    });
+  }
 }
-function wireThemeButton() {
-  const btn = document.getElementById("theme");
-  if (!btn) return;
-  btn.addEventListener("click", () => {
-    const next = currentTheme() === "dark" ? "light" : "dark";
-    localStorage.setItem(THEME_KEY, next);
-    applyTheme(next);
-    btn.textContent = next === "dark" ? "☀️" : "🌙";
-    btn.title = `Switch to ${next === "dark" ? "light" : "dark"} mode`;
-  });
-}
-applyTheme(currentTheme());
 
 // --- rendering ------------------------------------------------------------
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// --- design-system pieces (see styles.css; names follow the app's draw_*) ---
+
+const ICONS = {
+  today: '<rect x="3.5" y="5" width="17" height="15.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
+  stats: '<path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/>',
+  library: '<path d="M4 4v16M8 4v16M12 5l4 15M17 4l3 16"/>',
+  discover: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/>',
+  send: '<path d="M12 15V3M7 8l5-5 5 5M4 14v6h16v-6"/>',
+  catalog: '<path d="M8 6h13M8 12h13M8 18h13"/><rect x="3" y="5" width="2" height="2"/><rect x="3" y="11" width="2" height="2"/><rect x="3" y="17" width="2" height="2"/>',
+  mal: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  laptop: '<rect x="4.5" y="5" width="15" height="10"/><path d="M2 19h20"/>',
+  sidebar: '<rect x="3" y="4.5" width="18" height="15"/><path d="M9 4.5v15"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  file: '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/>',
+};
+const icon = (n) => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
+
+// The app's section header: wash band, accent block, bold label, optional
+// right-hand side. `tag` lets a header double as the page's heading.
+function shHtml(label, right = "", { cls = "", tag = "div", attrs = "" } = {}) {
+  return `<${tag} class="sh ${cls}"${attrs}><span class="mk"></span><span>${label}</span>${
+    right ? `<span class="r">${right}</span>` : ""
+  }</${tag}>`;
+}
+
+// A cover: the published page art, or a flat placeholder with the initial.
+function coverHtml(url, title, cls = "") {
+  return url
+    ? `<img class="cv ${cls}" src="${esc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+    : `<span class="cv ${cls}" aria-hidden="true">${esc([...String(title)][0] || "?")}</span>`;
+}
+
+// Community score: the app's rotated-square marker. The star stays in the
+// text for screen readers (and is what the number has always been read as).
+function scoreHtml(score100, testid = "", text = null) {
+  if (!score100) return "";
+  return `<span class="score"${testid ? ` data-testid="${testid}"` : ""} title="Community score"><i aria-hidden="true"></i><span class="vh">★ </span>${
+    text ?? (score100 / 10).toFixed(1)
+  }</span>`;
 }
 
 // Display cleanup for titles that came through the device's FAT32-safe
@@ -1723,25 +1778,30 @@ function timeAgo(iso) {
   return "just now";
 }
 
-function renderSignIn(message) {
-  app.innerHTML = `
-    <div class="head"><div class="brand">gideon <span>· sync</span></div>${themeButtonHtml()}</div>
-    <div class="card">
-      <h1>Your reading, everywhere</h1>
-      <p>Sign in to see where you left off on your Kobo. Create the account here once, then use the same email &amp; password on your device.</p>
-      <form id="signin">
-        <div class="stack">
-          <input type="email" id="email" placeholder="you@example.com" autocomplete="email" required />
-          <input type="password" id="password" placeholder="password" autocomplete="current-password" required minlength="6" />
-        </div>
-        <div class="field actions">
-          <button class="primary" type="submit" data-testid="signin">Sign in</button>
-          <button class="ghost" type="button" data-testid="create" id="create">Create account</button>
-          <a class="ghost-link" href="./reset.html" data-testid="forgot">Forgot password?</a>
-        </div>
-      </form>
-      <div class="note ${message ? "ok" : ""}" id="note" data-testid="note">${message ? esc(message) : ""}</div>
-    </div>`;
+// The signed-out shell: toolbar with the brand, one compact boxed panel.
+function authShellHtml(sub, inner) {
+  return `<div class="shell">
+    <header class="tbar"><a class="tb-brand auto" href="./"><span class="mk"></span><b>gideon</b></a><span class="tb-sub">${esc(sub)}</span><div class="sp"></div></header>
+    <main class="auth-wrap"><div class="auth boxed">${inner}</div></main>
+  </div>`;
+}
+
+function renderSignIn(message, { error = false } = {}) {
+  app.innerHTML = authShellHtml(
+    "sync",
+    `${shHtml("Sign in", "", { cls: "flush", tag: "h1" })}
+    <form class="in" id="signin">
+      <p>See where you left off on your Kobo. Create the account here once, then use the same email and password on the device.</p>
+      <div class="field"><label for="email">Email</label><input class="input" type="email" id="email" placeholder="you@example.com" autocomplete="email" required /></div>
+      <div class="field"><label for="password">Password</label><input class="input" type="password" id="password" autocomplete="current-password" required minlength="6" /></div>
+      <div class="note${error ? " err" : ""}" id="note" data-testid="note" role="status">${message ? esc(message) : ""}</div>
+      <div class="btns">
+        <button class="btn acc" type="submit" data-testid="signin">Sign in</button>
+        <button class="btn" type="button" data-testid="create" id="create">Create account</button>
+      </div>
+    </form>
+    <div class="foot"><a class="btn link sm" style="padding:0" href="./reset.html" data-testid="forgot">Forgot password?</a><span>Same account on your Kobo</span></div>`
+  );
 
   const form = document.getElementById("signin");
   const note = document.getElementById("note");
@@ -1760,7 +1820,7 @@ function renderSignIn(message) {
       const session = mode === "signup" ? await signUp(email, password) : await signIn(email, password);
       await showDashboard(session);
     } catch (e) {
-      note.className = "note";
+      note.className = "note err";
       note.textContent = e.message || "Sign-in failed.";
       buttons.forEach((b) => (b.disabled = false));
     }
@@ -1771,7 +1831,6 @@ function renderSignIn(message) {
     submit("signin");
   });
   document.getElementById("create").addEventListener("click", () => submit("signup"));
-  wireThemeButton();
 }
 
 // Progress numbers for a row: 1-based page, percent, and a compact label.
@@ -1947,21 +2006,20 @@ function computeStats(rows) {
   };
 }
 
-function statTilesHtml(s) {
+// The app's stat tiles: accent mark, big figure, label, qualifier.
+function statTilesHtml(s, testid = "") {
   const tiles = [
-    ["Chapters read", String(s.finished), `${s.chapters} tracked`],
-    ["Pages read", s.pages.toLocaleString(), `${s.series} series`],
-    ["Day streak", String(s.currentStreak), `best ${s.longestStreak}`],
-    ["Active days", String(s.activeDays), s.firstDay ? `since ${prettyDate(s.firstDay)}` : ""],
+    ["day streak", String(s.currentStreak), `best ${s.longestStreak}`],
+    ["chapters read", String(s.finished), `${s.chapters} tracked`],
+    ["pages read", s.pages.toLocaleString(), `${s.series} series`],
+    ["active days", String(s.activeDays), s.firstDay ? `since ${prettyDate(s.firstDay)}` : ""],
   ];
-  return `<div class="tiles">${tiles
+  return `<div class="stats"${testid ? ` data-testid="${testid}"` : ""}>${tiles
     .map(
       ([label, val, sub]) => `
-      <div class="tile" data-testid="stat">
-        <div class="tile-val">${esc(val)}</div>
-        <div class="tile-label">${esc(label)}</div>
-        ${sub ? `<div class="tile-sub">${esc(sub)}</div>` : ""}
-      </div>`
+      <div class="stat" data-testid="stat"><i></i><b>${esc(val)}</b><span>${esc(label)}</span>${
+        sub ? `<small>${esc(sub)}</small>` : ""
+      }</div>`
     )
     .join("")}</div>`;
 }
@@ -2102,6 +2160,8 @@ function calendarHtml(rows, grid) {
   const segs = calSegments(readingSpans(rows), grid.firstCell, grid.weeks);
   const today = keyFromDate(new Date());
   const heads = CAL_DAYS.map((d) => `<div class="cal-head">${d}</div>`).join("");
+  // Each series keeps one tint (status, genre or wash) wherever it appears.
+  const tint = (name) => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % 3;
   const weeks = [];
   for (let w = 0; w < grid.weeks; w++) {
     const cells = [];
@@ -2113,13 +2173,13 @@ function calendarHtml(rows, grid) {
       cells.push(
         `<div class="cal-day${inside ? "" : " outside"}${isToday ? " today" : ""}"${
           inside ? ` data-testid="cal-day" data-day="${key}"` : ""
-        }>${inside ? `<span class="cal-num">${n}</span>` : ""}</div>`
+        }>${inside ? `<b class="cal-num">${n}</b>` : ""}</div>`
       );
     }
     const bars = segs
       .filter((sg) => sg.week === w)
       .map(
-        (sg) => `<button class="cal-bar${sg.continuesBefore ? " cont" : ""}" data-testid="cal-bar"
+        (sg) => `<button class="cal-bar t${tint(sg.series)}${sg.continuesBefore ? " cont" : ""}" data-testid="cal-bar"
           data-series="${esc(sg.series)}" title="${esc(displayTitle(sg.series))}"
           style="grid-column:${sg.from + 1}/${sg.to + 2};grid-row:${sg.lane + 1}"
         ><span>${esc(displayTitle(sg.series))}</span></button>`
@@ -2154,7 +2214,7 @@ function heatmapLevel(val, levels) {
 }
 
 function heatmapHtml(s) {
-  const WEEKS = 18;
+  const WEEKS = 26;
   const levels = heatmapLevels(s.byDay);
   const today = new Date();
   today.setHours(0, 0, 0, 0);
@@ -2165,15 +2225,14 @@ function heatmapHtml(s) {
   const cols = [];
   const cursor = new Date(start);
   let lastMonth = -1;
+  let total = 0;
   while (cursor <= today) {
     const colMonth = cursor.getMonth();
     // Label a month at its first column, but skip the very first column (it's a
     // partial month whose label would collide with the next one).
     const showLabel = cols.length > 0 && colMonth !== lastMonth;
     months.push(
-      showLabel
-        ? `<span class="hm-mon">${cursor.toLocaleDateString(undefined, { month: "short" })}</span>`
-        : `<span class="hm-mon"></span>`
+      `<span class="hm-mon">${showLabel ? esc(cursor.toLocaleDateString(undefined, { month: "short" })) : ""}</span>`
     );
     lastMonth = colMonth;
     const cells = [];
@@ -2183,6 +2242,7 @@ function heatmapHtml(s) {
       } else {
         const key = keyFromDate(cursor);
         const val = s.byDay.get(key) || 0;
+        total += val;
         const lvl = heatmapLevel(val, levels);
         const label = val ? `${val} page${val === 1 ? "" : "s"} · ${prettyDate(key)}` : `No reading · ${prettyDate(key)}`;
         cells.push(`<span class="hm-cell lvl-${lvl}" title="${esc(label)}"></span>`);
@@ -2191,14 +2251,13 @@ function heatmapHtml(s) {
     }
     cols.push(`<div class="hm-col">${cells.join("")}</div>`);
   }
-  return `
-    <div class="hm-scroll">
-      <div class="hm-months">${months.join("")}</div>
-      <div class="heatmap" data-testid="heatmap">${cols.join("")}</div>
-    </div>
-    <div class="hm-legend">Less ${[1, 2, 3, 4]
-      .map((l) => `<span class="hm-cell lvl-${l}"></span>`)
-      .join("")} More</div>`;
+  return `<div class="heat" style="--weeks:${cols.length}">
+      <div class="hm-months" aria-hidden="true">${months.join("")}</div>
+      <div class="heatmap" data-testid="heatmap" role="img" aria-label="Pages read per day, last six months">${cols.join("")}</div>
+      <div class="hm-legend">Less ${[0, 1, 2, 3, 4]
+        .map((l) => `<span class="hm-cell lvl-${l}"></span>`)
+        .join("")} More<span class="sp"></span><span>${total.toLocaleString()} pages · last 6 months</span></div>
+    </div>`;
 }
 
 function topSeriesHtml(s) {
@@ -2207,70 +2266,83 @@ function topSeriesHtml(s) {
   const rows = s.top
     .map(
       (t) => `
-      <div class="ts-row" data-testid="top-series">
-        <div class="ts-name" title="${esc(displayTitle(t.name))}">${esc(displayTitle(t.name))}</div>
-        <div class="ts-bar"><i style="width:${Math.round((t.count / max) * 100)}%"></i></div>
-        <div class="ts-val">${t.count}</div>
+      <div class="meter" data-testid="top-series">
+        <div class="h"><span title="${esc(displayTitle(t.name))}">${esc(displayTitle(t.name))}</span><b class="num">${t.count}</b></div>
+        <span class="bar"><i style="width:${Math.round((t.count / max) * 100)}%"></i></span>
       </div>`
     )
     .join("");
-  return `<section class="panel"><div class="section-label">Most read</div><div class="ts-list">${rows}</div></section>`;
+  return `<section class="sec">${shHtml("Most read", "chapters")}${rows}</section>`;
 }
 
 // One row per book (series), newest first — its most-recent chapter is where
 // you are. Showing every chapter here was too cluttered; the Library tab has
 // the per-chapter breakdown. Tapping opens the series' latest chapter.
-function recentHtml(groups) {
+function recentHtml(groups, covers = state.covers || new Map(), limit = 6) {
+  if (!groups.length) return "";
   const items = groups
-    .slice(0, 6)
+    .slice(0, limit)
     .map((g) => {
       const m = progressMeta(g.current);
+      const title = displayTitle(g.series);
+      const ins = seriesInsights(g);
       return `
-        <button class="sub" data-testid="chapter" data-key="${esc(g.current.chapter_key)}">
-          <span class="rc-title"><span class="rc-series">${esc(displayTitle(g.series))}</span></span>
-          <span class="bar small"><i style="width:${m.pct}%"></i></span>
-          <span class="ago">${esc(timeAgo(g.current.updated_at))}</span>
+        <button class="lrow compact" data-testid="chapter" data-key="${esc(g.current.chapter_key)}">
+          ${coverHtml(covers.get(g.series), title)}
+          <span class="lm">
+            <span class="l1"><b class="ell">${esc(title)}</b><span class="r muted">${esc(timeAgo(g.current.updated_at))}</span></span>
+            <span class="l2">${scoreHtml(seriesRating(g.series))}<span class="chip">${ins.complete ? "Completed" : "Reading"}</span><span class="r">${ins.finished} / ${ins.tracked} ch</span></span>
+            <span class="l3"><span class="bar thin${ins.complete ? " done" : ""}"><i style="width:${m.pct}%"></i></span><span class="pg num">p. ${esc(m.label)}</span></span>
+          </span>
         </button>`;
     })
     .join("");
-  return `<section class="panel"><div class="section-label">Recently read</div><div class="chapters">${items}</div></section>`;
+  return `<section class="sec">${shHtml("Recently read")}<div class="list">${items}</div></section>`;
 }
 
 // Enqueue-a-title panel + the list of what's still waiting on the device.
 function sendRowHtml(s) {
   const isFile = s.kind === "file";
   const failed = s.status === "failed";
-  const meta = failed
-    ? `<span class="send-fail" data-testid="send-error">${esc(s.error || "the Kobo couldn't save it")}</span>`
+  const ext = isFile ? (String(s.title).match(/\.(epub|pdf|cbz)$/i)?.[1] || "file").toUpperCase() : "";
+  const art = s.cover_url
+    ? `<img class="cv" src="${esc(s.cover_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
     : isFile
-      ? `<span class="ago">${esc(fmtBytes(s.file_size))} · ${esc(timeAgo(s.created_at))}</span>`
-      : `<span class="ago">${esc(timeAgo(s.created_at))}</span>`;
+      ? `<span class="ficon" aria-hidden="true">${esc(ext)}</span>`
+      : "";
+  const meta = failed
+    ? `<span class="err" data-testid="send-error">${esc(s.error || "the Kobo couldn't save it")}</span>`
+    : isFile
+      ? `<small class="muted">${esc(fmtBytes(s.file_size))} · ${esc(timeAgo(s.created_at))}</small>`
+      : `<small class="muted">title · ${esc(timeAgo(s.created_at))}</small>`;
   return `
-        <div class="send-row${failed ? " send-failed" : ""}" data-testid="send-item" data-kind="${esc(s.kind || "title")}"${failed ? ' data-status="failed"' : ""}>
-          ${s.cover_url ? `<img class="send-cover" src="${esc(s.cover_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : ""}
-          ${isFile ? `<span class="send-icon" aria-hidden="true">📄</span>` : ""}
-          <span class="send-title">${esc(s.title)}${failed ? "<br/>" : ""}${failed ? meta : ""}</span>
-          ${failed ? "" : meta}
-          <button class="send-x" data-id="${esc(s.id)}" data-path="${esc(s.file_path || "")}" data-testid="send-remove" aria-label="remove">×</button>
+        <div class="srow${failed ? " fail" : ""}" data-testid="send-item" data-kind="${esc(s.kind || "title")}"${failed ? ' data-status="failed"' : ""}>
+          ${art}
+          <span class="t"><b class="ell" style="display:block">${esc(s.title)}</b>${meta}</span>
+          ${failed ? `<span class="chip bad">Failed</span>` : ""}
+          <button class="ico" data-id="${esc(s.id)}" data-path="${esc(s.file_path || "")}" data-testid="send-remove" aria-label="Remove ${esc(s.title)}">${icon("close")}</button>
         </div>`;
 }
 
 function sendPanelHtml(sends) {
   const list = sends.length
-    ? `<div class="sends">${sends.map(sendRowHtml).join("")}</div>`
-    : `<p class="send-hint">Send a manga to your Kobo: type a title and it shows up on the device as a notification — tap it there to search your sources and add it. Or send a file from this phone: an EPUB or PDF lands in the Kobo's own library, a CBZ in gideon's.</p>`;
-  return `<section class="panel send-panel">
-    <div class="section-label">Send to Kobo</div>
-    <form class="send-form" id="send-form">
-      <input type="text" id="send-title" data-testid="send-input" placeholder="Manga title…" maxlength="512" autocomplete="off" />
-      <button class="primary" type="submit" data-testid="send-btn">Send</button>
-    </form>
-    <div class="send-upload">
-      <input type="file" id="send-file" data-testid="send-file" accept=".epub,.pdf,.cbz,application/epub+zip,application/pdf" hidden />
-      <button class="ghost" type="button" id="send-file-btn" data-testid="send-file-btn">Send a file from this phone…</button>
-      <span class="send-hint inline">EPUB, PDF or CBZ, up to 50 MB</span>
+    ? `<div class="list" style="margin-top:12px">${sends.map(sendRowHtml).join("")}</div>`
+    : `<p class="hint">Type a manga title and it shows up on the Kobo as a notification; tap it there to search your sources and add it. Or send a file: an EPUB or PDF lands in the Kobo's own library, a CBZ in gideon's.</p>`;
+  const waiting = sends.filter((x) => x.status !== "failed").length;
+  return `<section class="sec" id="send" data-testid="send-panel">
+    ${shHtml("Send to Kobo", waiting ? `${waiting} waiting` : "")}
+    <div class="form">
+      <form class="inline" id="send-form">
+        <input class="input" type="text" id="send-title" data-testid="send-input" placeholder="Manga title…" aria-label="Manga title" maxlength="512" autocomplete="off" />
+        <button class="btn acc" type="submit" data-testid="send-btn">Send</button>
+      </form>
+      <div class="inline">
+        <input type="file" id="send-file" data-testid="send-file" accept=".epub,.pdf,.cbz,application/epub+zip,application/pdf" hidden />
+        <button class="btn" type="button" id="send-file-btn" data-testid="send-file-btn">${icon("file")}Send a file…</button>
+        <span class="hint" style="margin:0">EPUB, PDF or CBZ, up to 50 MB</span>
+      </div>
+      <div class="note err" id="send-note" data-testid="send-note" role="status"></div>
     </div>
-    <div class="note send-note" id="send-note" data-testid="send-note"></div>
     ${list}
   </section>`;
 }
@@ -2306,24 +2378,24 @@ function continueHtml(groups, covers) {
   const title = displayTitle(g.series);
   const { chapter } = parseKey(g.current.chapter_key);
   const meta = progressMeta(g.current);
-  const cover = covers.get(g.series);
-  const art = cover
-    ? `<img class="cover" src="${esc(cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-    : `<span class="cover cover-ph">${esc([...title][0] || "?")}</span>`;
-  return `<section class="panel today-cont" data-testid="today-continue">
-    <div class="section-label">Continue reading</div>
-    <button class="cont-row" data-testid="continue" data-key="${esc(g.current.chapter_key)}">
-      ${art}
-      <span class="grow">
-        <span class="title">${esc(title)}</span>
-        ${chapter ? `<span class="chapter">${esc(displayTitle(chapter))}</span>` : ""}
-        <span class="meta">
-          <span class="bar"><i style="width:${meta.pct}%"></i></span>
-          <span class="pct">${esc(meta.label)}</span>
-        </span>
-        <span class="ago">${esc(timeAgo(g.current.updated_at))}</span>
+  const total = g.current.total_pages || 0;
+  const where = [
+    chapter ? displayTitle(chapter) : null,
+    total ? `page ${Math.min(g.current.current_page + 1, total)} of ${total}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return `<section class="sec" data-testid="today-continue">
+    ${shHtml("Continue")}
+    <button class="cont" data-testid="continue" data-key="${esc(g.current.chapter_key)}" aria-label="Resume ${esc(title)}">
+      ${coverHtml(covers.get(g.series), title)}
+      <span class="lm">
+        <span class="t">${esc(title)}</span>
+        ${where ? `<span class="sub">${esc(where)}</span>` : ""}
+        <span class="l3"><span class="bar"><i style="width:${meta.pct}%"></i></span><span class="pg num">${meta.pct}%</span></span>
+        <span class="sub">${esc(timeAgo(g.current.updated_at))}</span>
+        <span class="go"><span class="btn acc" aria-hidden="true">Resume</span></span>
       </span>
-      <span class="chev" aria-hidden="true">›</span>
     </button>
   </section>`;
 }
@@ -2334,43 +2406,40 @@ function viewToday(stats, groups, covers, rows) {
   const isThisMonth = grid.year === now.getFullYear() && grid.month === now.getMonth();
   const prefix = `${grid.year}-${pad2(grid.month + 1)}-`;
   const read = [...stats.byDay.keys()].filter((k) => k.startsWith(prefix)).length;
-  const streak = stats.currentStreak
-    ? `${stats.currentStreak}-day streak`
-    : "No streak going — read something today";
-  return `
-    <section class="panel today-head" data-testid="today-head">
-      <div class="today-date">${esc(
-        now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })
-      )}</div>
-      <div class="today-streak">${esc(streak)}</div>
-    </section>
-    ${continueHtml(groups, covers)}
-    <section class="panel">
-      <div class="lib-head">
-        <div class="section-label" data-testid="cal-month">${esc(MONTH_NAMES[grid.month])} ${grid.year}</div>
-        <div class="cal-nav">
-          ${isThisMonth ? "" : `<button class="ghost" data-cal="today" data-testid="cal-today">Today</button>`}
-          <button class="ghost cal-arrow" data-cal="prev" data-testid="cal-prev" aria-label="Previous month">‹</button>
-          <button class="ghost cal-arrow" data-cal="next" data-testid="cal-next" aria-label="Next month">›</button>
-        </div>
-      </div>
-      ${calendarHtml(rows, grid)}
-      <div class="cal-foot" data-testid="cal-foot">${
-        read ? `Read on ${read} day${read === 1 ? "" : "s"} this month` : "Nothing read this month yet"
-      }</div>
-    </section>`;
+  const nav = `${isThisMonth ? "" : `<button class="btn sm" data-cal="today" data-testid="cal-today">Today</button>`}
+    <button class="btn sm" data-cal="prev" data-testid="cal-prev" aria-label="Previous month">‹</button>
+    <button class="btn sm" data-cal="next" data-testid="cal-next" aria-label="Next month">›</button>`;
+  return `<div class="two">
+    <div>
+      <section class="sec">${statTilesHtml(stats, "today-head")}</section>
+      <section class="sec">
+        ${shHtml(`<span data-testid="cal-month">${esc(MONTH_NAMES[grid.month])} ${grid.year}</span>`, nav)}
+        ${calendarHtml(rows, grid)}
+        <div class="cal-foot" data-testid="cal-foot">${
+          read ? `Read on ${read} day${read === 1 ? "" : "s"} this month` : "Nothing read this month yet"
+        }</div>
+      </section>
+    </div>
+    <div class="first-narrow">
+      ${continueHtml(groups, covers)}
+      ${recentHtml(groups.slice(1), covers, 5)}
+    </div>
+  </div>`;
 }
 
 function viewStats(stats, groups, sends) {
-  return `${sendPanelHtml(sends)}
-    ${catalogPanelHtml(state.catalogs || [])}
-    ${statTilesHtml(stats)}
-    <section class="panel">
-      <div class="section-label">Reading activity</div>
-      ${heatmapHtml(stats)}
-    </section>
-    ${topSeriesHtml(stats)}
-    ${recentHtml(groups)}`;
+  return `<div class="two">
+    <div>
+      <section class="sec">${statTilesHtml(stats)}</section>
+      <section class="sec">${shHtml("Reading activity", "last 6 months")}${heatmapHtml(stats)}</section>
+      ${topSeriesHtml(stats)}
+      ${recentHtml(groups)}
+    </div>
+    <div>
+      ${sendPanelHtml(sends)}
+      ${catalogPanelHtml(state.catalogs || [])}
+    </div>
+  </div>`;
 }
 
 // --- Discover view ----------------------------------------------------------
@@ -2386,76 +2455,63 @@ function isQueued(title) {
 
 function recCardHtml(rec) {
   const sent = isQueued(rec.title);
-  const art = rec.cover
-    ? `<img class="rec-cover" src="${esc(rec.cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-    : `<span class="rec-cover rec-ph">${esc([...rec.title][0] || "?")}</span>`;
   return `
-    <div class="rec-card" data-testid="rec-card">
-      <button class="rec-open" data-testid="rec-open" title="${esc(rec.title)}"
+    <div class="gcell" data-testid="rec-card">
+      <button class="open" data-testid="rec-open" title="${esc(rec.title)}"
         data-id="${esc(rec.id || "")}" data-title="${esc(rec.title)}">
-        <span class="rec-art">
-          ${art}
-          ${rec.score ? `<span class="rec-score" title="Community score">★ ${(rec.score / 10).toFixed(1)}</span>` : ""}
-        </span>
-        <span class="rec-title">${esc(rec.title)}</span>
+        ${coverHtml(rec.cover, rec.title)}
+        <span class="t">${esc(rec.title)}</span>
       </button>
-      <div class="rec-reason">${esc(rec.reason)}</div>
-      <button class="rec-send ${sent ? "sent" : ""}" data-testid="rec-send"
+      <div class="m">${scoreHtml(rec.score)}<span class="muted">Manga</span></div>
+      ${rec.reason ? `<div class="why">${esc(rec.reason)}</div>` : ""}
+      <button class="btn sm${sent ? "" : " acc"}" data-testid="rec-send"
         data-title="${esc(rec.title)}" data-cover="${esc(rec.cover || "")}" ${sent ? "disabled" : ""}>
         ${sent ? "Sent to Kobo ✓" : "Send to Kobo"}
       </button>
     </div>`;
 }
 
-// A labelled rail in its own panel — used for search results. The Discover
-// rail itself is unlabelled: the selected pill is the label.
+// A labelled rail — used for search results. The Discover rail itself is
+// labelled by the selected pill.
 function recSectionHtml(label, recs, testid) {
   if (!recs.length) return "";
-  return `<section class="panel">
-    <div class="section-label">${esc(label)}</div>
-    ${railHtml(recs, testid)}
-  </section>`;
+  return `<section class="sec">${shHtml(esc(label), `${recs.length}`)}${railHtml(recs, testid)}</section>`;
 }
 
-// The library rail: cards two rows deep, scrolling left to right. A handful
-// of cards (a digest's recommendations) get one row — two rows of two reads
-// as a stack, not a shelf.
-function railHtml(cards, testid, rows = 2) {
-  return `<div class="rec-rail ${rows === 1 ? "one-row" : ""}" data-testid="${testid}">${cards
-    .map(recCardHtml)
-    .join("")}</div>`;
+// The library rail: one row of cover cards, scrolling left to right.
+function railHtml(cards, testid) {
+  return `<div class="rail" data-testid="${testid}">${cards.map(recCardHtml).join("")}</div>`;
 }
 
-// The search bar sits above everything on the Discover tab; results replace
+const loadingHtml = (testid, text, id = "") =>
+  `<div class="disc-loading" data-testid="${testid}" role="status"><span class="spinner" aria-hidden="true"></span><span${
+    id ? ` id="${id}"` : ""
+  }>${esc(text)}</span></div>`;
+
+// The search box sits above everything on the Discover tab; results replace
 // the pills + rail until cleared.
 function searchPanelHtml() {
   const s = state.search;
-  return `<section class="panel">
-    <form class="search-form" id="search-form">
-      <input type="search" id="search-q" data-testid="search-input" placeholder="Search manga…"
-        autocomplete="off" value="${esc(s?.q || "")}" />
-      <button class="primary" type="submit" data-testid="search-btn">Search</button>
-      ${s ? `<button class="ghost" type="button" id="search-clear" data-testid="search-clear">Clear</button>` : ""}
-    </form>
-  </section>`;
+  return `<form class="inline search sec" id="search-form" role="search">
+      <input class="input" type="search" id="search-q" data-testid="search-input" placeholder="Search manga…"
+        aria-label="Search manga" autocomplete="off" value="${esc(s?.q || "")}" />
+      <button class="btn" type="submit" data-testid="search-btn">${icon("search")}<span>Search</span></button>
+      ${s ? `<button class="btn link" type="button" id="search-clear" data-testid="search-clear">Clear</button>` : ""}
+    </form>`;
 }
 
 function searchResultsHtml() {
   const s = state.search;
   if (s.phase === "loading") {
-    return `<section class="panel disc-loading" data-testid="search-loading">
-      <div class="spinner" aria-hidden="true"></div>
-      <div class="disc-status">Searching…</div>
-    </section>`;
+    return `<section class="sec">${shHtml(`Results for “${esc(s.q)}”`)}${loadingHtml("search-loading", "Searching…")}</section>`;
   }
   if (s.phase === "error") {
-    return `<div class="note disc-error" data-testid="search-error">${esc(s.error)}</div>`;
+    return `<div class="note err" data-testid="search-error">${esc(s.error)}</div>`;
   }
   return recSectionHtml(`Results for “${s.q}”`, s.cards, "search-results");
 }
 
-// The pill rail: one row of preferences, itself scrolling left to right so
-// twelve genres fit a phone without a menu.
+// The pills: square toggles that wrap; the selected one labels the rail.
 function pillsHtml() {
   const cur = currentPill();
   return `<div class="pills" role="tablist" aria-label="Picks" data-testid="disc-pills">${discPills()
@@ -2479,33 +2535,39 @@ function railState() {
   return { phase: "done", cards: [...d.recs.sources, ...d.recs.similar] };
 }
 
+const PILL_NOTES = {
+  foryou: "from your reading and your MAL list",
+  trending: "most read on MyAnimeList",
+  top: "highest scored on MyAnimeList",
+};
+
 function discBodyHtml() {
   const s = railState();
+  const pill = currentPill();
+  const label = discPills().find((p) => p.id === pill)?.label || "";
   let body;
   if (s.phase === "connect") {
     body = connectCardHtml();
   } else if (s.phase === "loading") {
-    body = `<div class="disc-loading" data-testid="disc-loading">
-      <div class="spinner" aria-hidden="true"></div>
-      <div class="disc-status" id="disc-status">${esc(s.status || "Loading…")}</div>
-    </div>`;
+    body = loadingHtml("disc-loading", s.status || "Loading…", "disc-status");
   } else if (s.phase === "error") {
-    body = `<div class="note disc-error" data-testid="disc-error">${esc(s.error)}
-      <button class="ghost" id="disc-retry" data-testid="disc-retry">Retry</button></div>`;
+    body = `<div class="note err" data-testid="disc-error">${esc(s.error)}
+      <button class="btn sm" id="disc-retry" data-testid="disc-retry">Retry</button></div>`;
   } else {
     body = railHtml(s.cards, "disc-rail");
   }
-  return `${pillsHtml()}${body}`;
+  const note = PILL_NOTES[pill] || (pill.startsWith("genre:") ? "top manga in this genre" : "");
+  return `${shHtml(esc(label), esc(note))}${pillsHtml()}<div style="margin-top:14px">${body}</div>`;
 }
 
 // One-shot MAL notices (connect success/failure), rendered at the top of
 // the Discover tab wherever it is in its lifecycle.
 function malNoticesHtml() {
   const toast = state.malToast
-    ? `<div class="note ok mal-notice" data-testid="mal-toast">${esc(state.malToast)}</div>`
+    ? `<div class="note sec" data-testid="mal-toast" role="status">${esc(state.malToast)}</div>`
     : "";
   const err = state.malError
-    ? `<div class="note disc-error mal-notice" data-testid="mal-error">${esc(state.malError)}</div>`
+    ? `<div class="note err sec" data-testid="mal-error" role="alert">${esc(state.malError)}</div>`
     : "";
   return toast + err;
 }
@@ -2513,26 +2575,29 @@ function malNoticesHtml() {
 // The one-time gateway: shown until the account is connected, and again only
 // when the connection dies and needs a re-auth.
 function connectCardHtml() {
-  return `<div class="mal-connect-card" data-testid="mal-connect-card">
-    <p class="send-hint">Connect your MyAnimeList and this rail fills with personal manga picks — from what you've read and what you've watched. One tap, private lists included.</p>
-    <button class="primary" id="mal-connect" data-testid="mal-connect">Connect MyAnimeList</button>
+  return `<div class="connect-card" data-testid="mal-connect-card">
+    ${shHtml("Connect MyAnimeList", "", { cls: "flush" })}
+    <div class="in">
+      <p>Connect your MyAnimeList and this rail fills with personal manga picks, from what you've read and what you've watched. Private lists included.</p>
+      <ul><li>Tokens stay in this browser, keyed to your gideon account</li><li>Optional: write your Kobo reading back to your MAL list</li></ul>
+      <div class="btns"><button class="btn acc" id="mal-connect" data-testid="mal-connect">Connect MyAnimeList</button><span class="hint" style="margin:0">Opens myanimelist.net to sign in</span></div>
+    </div>
   </div>`;
 }
 
-// Once connected the account hides away: a slim footer at the bottom of the
+// Once connected the account sits in its own section at the bottom of the
 // tab, holding the sync action and Disconnect.
 function malFooterHtml() {
   const conn = malConn();
-  return `<section class="panel mal-footer" data-testid="mal-connected">
-    <div class="mal-row">
-      <span class="mal-badge" data-testid="mal-badge">✓ MyAnimeList</span>
+  return `<section class="sec" id="mal" data-testid="mal-connected">
+    ${shHtml(`<span data-testid="mal-badge">MyAnimeList</span>`, `<span class="chip">Connected</span>`)}
+    <div class="inline" style="flex-wrap:wrap">
       ${conn.username ? `<span class="mal-user">${esc(conn.username)}</span>` : ""}
-      <span class="mal-actions">
-        <button class="ghost" id="mal-sync" data-testid="mal-sync">Sync Kobo reading</button>
-        <button class="ghost" id="mal-disconnect" data-testid="mal-disconnect">Disconnect</button>
-      </span>
+      <span class="sp"></span>
+      <button class="btn" id="mal-sync" data-testid="mal-sync">Sync Kobo reading</button>
+      <button class="btn" id="mal-disconnect" data-testid="mal-disconnect">Disconnect</button>
     </div>
-    <div id="mal-sync-body">${malSyncBodyHtml()}</div>
+    <div id="mal-sync-body" style="margin-top:10px">${malSyncBodyHtml()}</div>
   </section>`;
 }
 
@@ -2542,10 +2607,10 @@ function malSyncBodyHtml() {
   const s = state.malSync;
   if (!s) return "";
   if (s.phase === "running") {
-    return `<div class="send-hint" data-testid="mal-sync-running">${esc(s.note || "Syncing…")}</div>`;
+    return loadingHtml("mal-sync-running", s.note || "Syncing…");
   }
   if (s.phase === "error") {
-    return `<div class="note disc-error" data-testid="mal-sync-error">${esc(s.error)}</div>${malSyncReportHtml(s.report)}`;
+    return `<div class="note err" data-testid="mal-sync-error">${esc(s.error)}</div>${malSyncReportHtml(s.report)}`;
   }
   const count = (o) => (s.report || []).filter((r) => r.outcome === o).length;
   const extra = [
@@ -2553,7 +2618,7 @@ function malSyncBodyHtml() {
     count("unmatched") && `${count("unmatched")} not matched`,
     count("retry-later") && `${count("retry-later")} to retry later`,
   ].filter(Boolean);
-  return `<div class="send-hint" data-testid="mal-sync-done">Done — ${s.updated} update${s.updated === 1 ? "" : "s"} written to your MAL list.${
+  return `<div class="note" data-testid="mal-sync-done">Done: ${s.updated} update${s.updated === 1 ? "" : "s"} written to your MyAnimeList list.${
     extra.length ? ` ${esc(extra.join(" · "))}.` : ""
   }</div>${malSyncReportHtml(s.report)}`;
 }
@@ -2567,26 +2632,36 @@ const SYNC_OUTCOME_LABEL = {
   failed: "failed",
   matched: "matched",
 };
+// Chip tone per outcome: plain for writes, outlined for no-ops, genre tint
+// for "look at this", danger for misses and failures.
+const SYNC_CHIP = {
+  updated: "",
+  matched: "",
+  kept: "line",
+  flagged: "gn",
+  "retry-later": "gn",
+  unmatched: "bad",
+  failed: "bad",
+};
 
 function malSyncReportHtml(report) {
   if (!report?.length) return "";
   const rows = report
     .map(
       (r) => `<div class="sync-item" data-testid="mal-sync-item" data-outcome="${esc(r.outcome)}">
-        <div class="sync-row sync-${esc(r.outcome)}" data-testid="mal-sync-row">
-          <span class="sync-outcome">${esc(SYNC_OUTCOME_LABEL[r.outcome] || r.outcome)}</span>
-          <span class="sync-title">${esc(r.title)}</span>
-          <span class="sync-note" title="${esc(r.note || "")}">${esc(r.note || "")}</span>
-          ${
+        <div class="srow sync-row sync-${esc(r.outcome)}" data-testid="mal-sync-row">
+          <span class="chip ${SYNC_CHIP[r.outcome] ?? "line"}">${esc(SYNC_OUTCOME_LABEL[r.outcome] || r.outcome)}</span>
+          <b class="ell">${esc(r.title)}</b>
+          <span class="r ell" title="${esc(r.note || "")}">${esc(r.note || "")}</span>${
             r.pick && r.series
-              ? `<button class="ghost sync-match" data-testid="mal-match-open" data-series="${esc(r.series)}">Match</button>`
+              ? `<button class="btn sm" data-testid="mal-match-open" data-series="${esc(r.series)}">Match</button>`
               : ""
           }
         </div>
       </div>`
     )
     .join("");
-  return `<div class="sync-report" data-testid="mal-sync-report">${rows}</div>`;
+  return `<div class="list" style="margin-top:8px" data-testid="mal-sync-report">${rows}</div>`;
 }
 
 // --- "Match on MyAnimeList" picker ---------------------------------------------
@@ -2601,50 +2676,50 @@ function malSyncReportHtml(report) {
 function malPickerHtml(series) {
   const q = parseSeries(series).core;
   return `<div class="mal-picker" data-testid="mal-picker" data-series="${esc(series)}">
-    <form class="mal-picker-form" data-testid="mal-picker-form">
-      <input name="q" value="${esc(q)}" data-testid="mal-picker-q" aria-label="Search MyAnimeList" />
-      <button class="ghost" type="submit">Search</button>
+    <form class="inline" data-testid="mal-picker-form" role="search">
+      <input class="input" type="search" name="q" value="${esc(q)}" data-testid="mal-picker-q" aria-label="Search MyAnimeList" autocomplete="off" />
+      <button class="btn" type="submit">Search</button>
     </form>
     <div class="mal-picker-results" data-testid="mal-picker-results"></div>
-    <div class="mal-picker-foot">
-      <button class="ghost-link" type="button" data-testid="mal-match-none">Not on MyAnimeList</button>
-      <span class="mal-picker-note" data-testid="mal-picker-note"></span>
+    <div class="inline">
+      <button class="btn link sm" type="button" data-testid="mal-match-none">Not on MyAnimeList</button>
+      <span class="muted" data-testid="mal-picker-note"></span>
     </div>
   </div>`;
 }
 
 function malPickerResultsHtml(cands) {
-  if (!cands.length) return `<div class="send-hint">No results — try another spelling.</div>`;
-  return cands
+  if (!cands.length) return `<p class="hint">No results — try another spelling.</p>`;
+  return `<div class="list">${cands
     .map(
-      (c) => `<button class="mal-pick" type="button" data-testid="mal-match-pick" data-id="${c.id}" data-title="${esc(c.title)}">
-        ${c.picture ? `<img src="${esc(c.picture)}" alt="" loading="lazy" />` : `<span class="mal-pick-noimg"></span>`}
-        <span class="mal-pick-text">
-          <span class="mal-pick-title">${esc(c.title)}</span>
-          ${c.en && c.en !== c.title ? `<span class="mal-pick-en">${esc(c.en)}</span>` : ""}
-          <span class="mal-pick-meta">${esc((c.media_type || "manga").replace(/_/g, " "))}${
+      (c) => `<button class="srow mal-pick" type="button" data-testid="mal-match-pick" data-id="${c.id}" data-title="${esc(c.title)}">
+        ${coverHtml(c.picture, c.title)}
+        <span class="t">
+          <b class="ell">${esc(c.title)}</b>
+          ${c.en && c.en !== c.title ? `<small class="ell muted">${esc(c.en)}</small>` : ""}
+          <small class="ell muted">${esc((c.media_type || "manga").replace(/_/g, " "))}${
             c.num_chapters ? ` · ${c.num_chapters} ch` : ""
-          }</span>
+          }</small>
         </span>
       </button>`
     )
-    .join("");
+    .join("")}</div>`;
 }
 
 async function runMalPickerSearch(picker) {
   const q = picker.querySelector('[data-testid="mal-picker-q"]').value.trim();
   const out = picker.querySelector('[data-testid="mal-picker-results"]');
   if (q.length < 3) {
-    out.innerHTML = `<div class="send-hint">Type at least 3 letters.</div>`;
+    out.innerHTML = `<p class="hint">Type at least 3 letters.</p>`;
     return;
   }
-  out.innerHTML = `<div class="send-hint">Searching…</div>`;
+  out.innerHTML = loadingHtml("mal-picker-loading", "Searching…");
   try {
     const nodes = await malSearchWithBackoff(q);
     // Best first, by the same scoring the sync uses.
     out.innerHTML = malPickerResultsHtml(pickBest(parseSeries(q), nodes).candidates);
   } catch (e) {
-    out.innerHTML = `<div class="note disc-error">${esc(e.message || "Search failed — try again.")}</div>`;
+    out.innerHTML = `<div class="note err">${esc(e.message || "Search failed — try again.")}</div>`;
   }
 }
 
@@ -2665,7 +2740,7 @@ async function saveMalPick(picker, pick) {
   const row = state.malSync?.report?.find((r) => r.series === series);
   if (row) Object.assign(row, { outcome: "matched", note: `you ${msg}`, pick: false });
   if (picker.closest("#sheet-backdrop")) {
-    picker.outerHTML = `<div class="send-hint" data-testid="mal-picker-saved">Saved — ${esc(msg)}.</div>`;
+    picker.outerHTML = `<div class="note mal-saved" data-testid="mal-picker-saved">Saved: ${esc(msg)}.</div>`;
   } else {
     patchMalSync();
   }
@@ -2711,7 +2786,7 @@ function patchMalSync() {
 
 // Search results replace the rail until cleared; otherwise the tab is the
 // pills and the single library rail underneath them, with the connected
-// MyAnimeList account tucked into a slim footer.
+// MyAnimeList account in its own section below.
 function viewDiscover() {
   const search = searchPanelHtml();
   if (state.search) return `${search}${searchResultsHtml()}`;
@@ -2722,148 +2797,172 @@ function viewDiscover() {
     ? malFooterHtml()
     : currentPill() === "foryou"
       ? ""
-      : `<section class="panel mal-footer" data-testid="mal-connect-strip">
-          <div class="mal-row">
-            <span class="send-hint">Connect MyAnimeList for picks made from what you read and watch.</span>
-            <span class="mal-actions"><button class="primary" id="mal-connect" data-testid="mal-connect">Connect</button></span>
+      : `<section class="sec" id="mal" data-testid="mal-connect-strip">
+          ${shHtml("MyAnimeList")}
+          <div class="inline" style="flex-wrap:wrap">
+            <span class="hint" style="margin:0;flex:1;min-width:180px">Connect MyAnimeList for picks made from what you read and watch.</span>
+            <button class="btn acc" id="mal-connect" data-testid="mal-connect">Connect</button>
           </div>
         </section>`;
   return `${search}${notices}
-    <section class="panel"><div id="disc-body">${discBodyHtml()}</div></section>
+    <section class="sec"><div id="disc-body">${discBodyHtml()}</div></section>
     ${footer}`;
 }
 
-// One library card: cover (published page art, or a lettered placeholder),
-// title, per-series insights (first read day · completion · time to
-// completion), progress, and a hide/unhide control.
+// One library row (the app's draw_library_row): cover, title and when, score
+// + status + facts, progress and page. It is a <details>: below 1200px a tap
+// expands the chapter list; at 1200px and up a click selects it into the
+// inspector and a double-click or Enter opens the reader.
+function chapterRowsHtml(g) {
+  return g.chapters
+    .slice()
+    .sort((a, b) => a.chapter_key.localeCompare(b.chapter_key, undefined, { numeric: true }))
+    .map((c) => {
+      const m = progressMeta(c);
+      const cur = c.chapter_key === g.current.chapter_key;
+      return `
+        <button class="chap${cur ? " cur" : isFinished(c) ? " read" : ""}" data-testid="chapter" data-key="${esc(c.chapter_key)}">
+          <span class="sub-title">${esc(displayTitle(parseKey(c.chapter_key).chapter))}</span>
+          <span class="bar thin${isFinished(c) ? " done" : ""}"><i style="width:${m.pct}%"></i></span>
+          <span class="pct num">${esc(m.label)}</span>
+        </button>`;
+    })
+    .join("");
+}
+
 function libraryCardHtml(g, covers, hidden) {
   const { chapter } = parseKey(g.current.chapter_key);
   const meta = progressMeta(g.current);
   const ins = seriesInsights(g);
   const title = displayTitle(g.series);
-  const cover = covers.get(g.series);
-  const coverHtml = cover
-    ? `<img class="cover" src="${esc(cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-    : `<span class="cover cover-ph">${esc([...title][0] || "?")}</span>`;
-  const badge = ins.complete
-    ? `<span class="badge done" data-testid="completed">Completed</span>`
-    : `<span class="badge">${ins.finished}/${ins.tracked} chapters</span>`;
-  const rating = seriesRating(g.series);
-  const ratingHtml = rating
-    ? `<span class="badge rating" data-testid="rating" title="Community score">★ ${(rating / 10).toFixed(1)}</span>`
-    : "";
-  const mal = seriesMalProgress(g.series);
-  const malHtml = mal
-    ? `<span class="badge" data-testid="mal-progress" title="Chapters read on MyAnimeList">MAL · ${
-        mal.status === "completed" ? "completed" : `ch ${mal.chapters}`
-      }</span>`
-    : "";
-  const facts = [
-    ins.firstRead ? `First read ${ins.firstRead}` : null,
-    ins.complete && ins.span ? `Finished in ${ins.span}` : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  const chapterRows = g.chapters
-    .slice()
-    .sort((a, b) => a.chapter_key.localeCompare(b.chapter_key, undefined, { numeric: true }))
-    .map((c) => {
-      const m = progressMeta(c);
-      return `
-        <button class="sub" data-testid="chapter" data-key="${esc(c.chapter_key)}">
-          <span class="sub-title">${esc(displayTitle(parseKey(c.chapter_key).chapter))}</span>
-          <span class="bar small"><i style="width:${m.pct}%"></i></span>
-          <span class="pct">${esc(m.label)}</span>
-        </button>`;
-    })
-    .join("");
+  const status = ins.complete
+    ? `<span class="chip" data-testid="completed">Completed</span>`
+    : `<span class="chip">Reading</span>`;
+  const sel = state.selSeries === g.series;
   return `
-    <details class="item" data-testid="item" data-series="${esc(g.series)}">
-      <summary>
-        <div class="row">
-          ${coverHtml}
-          <div class="grow">
-            <div class="title">${esc(title)}</div>
-            ${chapter ? `<div class="chapter">${esc(displayTitle(chapter))}</div>` : ""}
-            <div class="facts">${badge}${ratingHtml}${malHtml}${facts ? `<span class="fact">${esc(facts)}</span>` : ""}</div>
-          </div>
-          <button class="hide-btn" data-testid="hide" data-series="${esc(g.series)}" title="${
-            hidden ? "Unhide this title" : "Hide this title"
-          }">${hidden ? "Unhide" : "Hide"}</button>
-          <div class="chev" aria-hidden="true">›</div>
-        </div>
-        <div class="meta">
-          <div class="bar"><i style="width:${meta.pct}%"></i></div>
-          <div class="pct">${esc(meta.label)}</div>
-        </div>
-        <div class="ago">${esc(timeAgo(g.current.updated_at))}</div>
+    <details class="item${sel ? " sel" : ""}${hidden ? " is-hidden" : ""}" data-testid="item" data-series="${esc(g.series)}">
+      <summary class="lrow" aria-label="${esc(title)}">
+        ${coverHtml(covers.get(g.series), title)}
+        <span class="lm">
+          <span class="l1"><b>${esc(title)}</b><span class="r muted">${esc(timeAgo(g.current.updated_at))}</span></span>
+          <span class="l2">${scoreHtml(seriesRating(g.series), "rating")}${status}${malChipHtml(g.series)}${
+            ins.complete && ins.span ? `<span class="gen hide-sm muted">finished in ${esc(ins.span)}</span>` : ""
+          }<span class="r">${chapter ? `${esc(displayTitle(chapter))} · ` : ""}<span class="num">${ins.finished} / ${ins.tracked}</span> ch</span></span>
+          <span class="l3"><span class="bar${ins.complete ? " done" : ""}"><i style="width:${meta.pct}%"></i></span><span class="pg num">p. ${esc(meta.label)}</span>${
+            ins.firstRead ? `<span class="r muted hide-sm">first read ${esc(ins.firstRead)}</span>` : ""
+          }</span>
+        </span>
+        <span class="chev" aria-hidden="true">›</span>
       </summary>
-      <div class="chapters" data-testid="chapters">${chapterRows}</div>
+      <div class="chapters" data-testid="chapters">${chapterRowsHtml(g)}</div>
     </details>`;
 }
 
-// One shelf tile: cover art (or a lettered placeholder), a thin progress
-// bar, a check for completed series, and the title beneath. Tapping opens
-// the series' current chapter in the reader.
+// One shelf cell: cover art (or a lettered placeholder), title, score and
+// chapter, a thin progress bar. Tapping opens the series' current chapter.
 function tileHtml(g, covers) {
   const title = displayTitle(g.series);
   const m = progressMeta(g.current);
   const ins = seriesInsights(g);
-  const cover = covers.get(g.series);
-  const art = cover
-    ? `<img class="tile-cover" src="${esc(cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-    : `<span class="tile-cover tile-ph">${esc([...title][0] || "?")}</span>`;
+  const { chapter } = parseKey(g.current.chapter_key);
   return `
-    <button class="tile" data-testid="tile" data-key="${esc(g.current.chapter_key)}" title="${esc(title)}">
-      <span class="tile-art">
-        ${art}
-        ${ins.complete ? `<span class="tile-done" title="Completed">✓</span>` : ""}
-        <span class="tile-bar"><i style="width:${m.pct}%"></i></span>
-      </span>
-      <span class="tile-title">${esc(title)}</span>
+    <button class="gcell" data-testid="tile" data-key="${esc(g.current.chapter_key)}" title="${esc(title)}">
+      <span class="art">${coverHtml(covers.get(g.series), title)}${
+        ins.complete ? `<span class="done-mark" title="Completed">✓</span>` : ""
+      }</span>
+      <span class="t">${esc(title)}</span>
+      <span class="m">${scoreHtml(seriesRating(g.series))}<span class="muted ell">${esc(displayTitle(chapter || ""))}</span></span>
+      <span class="bar${ins.complete ? " done" : ""}"><i style="width:${m.pct}%"></i></span>
       ${malTileHtml(g.series)}
     </button>`;
 }
 
-// MyAnimeList's chapter count under a shelf tile, when the account is
-// connected and MAL lists the series. Empty otherwise.
-function malTileHtml(series) {
+// MyAnimeList's chapter count for a series, when the account is connected
+// and MAL lists it: a chip on a list row, a line under a shelf cell. Empty
+// otherwise.
+function malProgressText(series) {
   const mal = seriesMalProgress(series);
   if (!mal) return "";
-  const text = mal.status === "completed" ? "MAL · completed" : `MAL · ch ${mal.chapters}`;
-  return `<span class="tile-mal" data-testid="mal-progress" title="Chapters read on MyAnimeList">${esc(text)}</span>`;
+  return mal.status === "completed" ? "MAL · completed" : `MAL · ch ${mal.chapters}`;
 }
+function malChipHtml(series) {
+  const text = malProgressText(series);
+  return text
+    ? `<span class="chip line" data-testid="mal-progress" title="Chapters read on MyAnimeList">${esc(text)}</span>`
+    : "";
+}
+function malTileHtml(series) {
+  const text = malProgressText(series);
+  return text
+    ? `<span class="tile-mal muted ell" data-testid="mal-progress" title="Chapters read on MyAnimeList">${esc(text)}</span>`
+    : "";
+}
+
+// The inspector (desktop app, ≥1200px): the selected series in full.
+function inspectorHtml(g, covers, hidden) {
+  if (!g) {
+    return `<aside class="insp" data-testid="inspector"><p class="empty-insp">Select a title to see its chapters.</p></aside>`;
+  }
+  const title = displayTitle(g.series);
+  const ins = seriesInsights(g);
+  const rating = seriesRating(g.series);
+  const facts = [
+    ins.firstRead ? `First read ${ins.firstRead}` : null,
+    ins.complete && ins.span ? `finished in ${ins.span}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return `<aside class="insp" data-testid="inspector" aria-label="${esc(title)}">
+    <div class="hero">${coverHtml(covers.get(g.series), title)}<div>
+      <h2>${esc(title)}</h2>
+      ${rating ? `<div style="margin:8px 0 6px">${scoreHtml(rating)}</div>` : ""}
+      <span class="chip">${ins.complete ? "Completed" : "Reading"}</span>
+    </div></div>
+    <div class="btns" style="margin:14px 0 16px">
+      <button class="btn acc" data-insp="open" data-testid="insp-open">${ins.complete ? "Read again" : "Resume"}</button>
+      <button class="btn" data-insp="digest">Title details</button>
+    </div>
+    ${shHtml("Chapters", `${ins.finished} / ${ins.tracked} read`)}
+    ${chapterRowsHtml(g)}
+    <div class="btns" style="margin-top:14px">
+      <button class="btn" data-insp="hide">${hidden ? "Unhide" : "Hide"}</button>
+      <button class="btn danger" data-insp="remove">Remove…</button>
+    </div>
+    ${facts ? `<p class="hint">${esc(facts)}</p>` : ""}
+  </aside>`;
+}
+
+const WIDE = "(min-width: 1200px)";
+const isWide = () => window.matchMedia(WIDE).matches;
 
 function viewLibrary(groups, covers, hiddenSet, showHidden, view) {
   const visible = groups.filter((g) => !hiddenSet.has(g.series));
   const hiddenGroups = groups.filter((g) => hiddenSet.has(g.series));
   const toggle = `
-    <div class="view-toggle" role="group" aria-label="Library view">
-      <button class="vt ${view === "grid" ? "on" : ""}" data-testid="view-grid" title="Cover shelf">⊞</button>
-      <button class="vt ${view === "list" ? "on" : ""}" data-testid="view-list" title="List">☰</button>
-    </div>`;
-  const head = `<div class="lib-head"><div class="section-label">Continue reading</div>${toggle}</div>`;
+    <span class="seg" role="group" aria-label="Library view">
+      <button type="button" class="${view === "list" ? "on" : ""}" aria-pressed="${view === "list"}" data-testid="view-list">List</button>
+      <button type="button" class="${view === "grid" ? "on" : ""}" aria-pressed="${view === "grid"}" data-testid="view-grid">Grid</button>
+    </span>`;
+  const hiddenToggle =
+    view === "list" && hiddenGroups.length
+      ? `<button class="btn link sm" data-testid="hidden-toggle">${showHidden ? "Hide" : "Show"} hidden (${hiddenGroups.length})</button>`
+      : "";
+  const head = shHtml("Manga", `<span class="muted">${visible.length}</span>${hiddenToggle}${toggle}`);
 
-  // Default: the cover shelf — a 3-row grid of tiles that scrolls
-  // horizontally, three columns to a screen. Hidden titles are managed
-  // from the list view.
+  // The cover shelf: a grid of cells. Hidden titles are managed from the
+  // list view.
   if (view === "grid") {
     const tiles = visible.map((g) => tileHtml(g, covers)).join("");
-    return `${head}<div class="shelf" data-testid="shelf">${tiles}</div>`;
+    return `<section class="sec">${head}<div class="gridv" data-testid="shelf">${tiles}</div></section>`;
   }
 
   const items = visible.map((g) => libraryCardHtml(g, covers, false)).join("");
-  const hiddenToggle = hiddenGroups.length
-    ? `<button class="ghost hidden-toggle" data-testid="hidden-toggle">${
-        showHidden ? "Hide" : "Show"
-      } hidden titles (${hiddenGroups.length})</button>`
-    : "";
   const hiddenItems = showHidden
-    ? `<div class="section-label">Hidden</div><div class="list">${hiddenGroups
+    ? `<section class="sec">${shHtml("Hidden", `<span class="muted">${hiddenGroups.length}</span>`)}<div class="list">${hiddenGroups
         .map((g) => libraryCardHtml(g, covers, true))
-        .join("")}</div>`
+        .join("")}</div></section>`
     : "";
-  return `${head}<div class="list">${items}</div>${hiddenToggle}${hiddenItems}`;
+  return `<section class="sec">${head}<div class="list">${items}</div></section>${hiddenItems}`;
 }
 
 // --- books (the EPUB reader's places, synced from the Kobo) -----------------
@@ -2886,100 +2985,126 @@ function bookPlaceText(b) {
   return `chapter ${chapter} of ${chapters} · ${pct}%`;
 }
 
+function bookPct(b) {
+  const chapters = Number(b.chapters) || 0;
+  if (!chapters) return 0;
+  return Math.min(100, Math.round(((Number(b.chapter) || 0) / chapters) * 100));
+}
+
 function viewBooks(books) {
   const rows = books
-    .map(
-      (b) => `
-      <div class="book-row" data-testid="book">
-        <div class="book-spine">📘</div>
-        <div class="book-body">
-          <div class="book-title">${esc(bookTitle(b))}</div>
-          <div class="book-meta">${b.author ? `${esc(b.author)} · ` : ""}${esc(bookPlaceText(b))}</div>
-          <div class="book-when">${esc(timeAgo(b.updated_at))}</div>
+    .map((b) => {
+      const ext = (String(b.book_key || "").match(/\.(epub|pdf)$/i)?.[1] || "epub").toUpperCase();
+      return `
+      <div class="lrow flat" data-testid="book">
+        <span class="ficon" style="width:var(--cover-w);height:var(--cover-h)" aria-hidden="true">${esc(ext)}</span>
+        <div class="lm">
+          <div class="l1"><b>${esc(bookTitle(b))}</b><span class="r muted">${esc(timeAgo(b.updated_at))}</span></div>
+          <div class="l2"><span class="ell">${b.author ? `${esc(b.author)} · ` : ""}${esc(bookPlaceText(b))}</span><span class="chip gn">${esc(ext)}</span></div>
+          <div class="l3"><span class="bar"><i style="width:${bookPct(b)}%"></i></span></div>
         </div>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
-  return `<div class="section-label">Books</div><div class="list books" data-testid="books">${rows}</div>`;
+  return `<section class="sec">${shHtml("Books", `<span class="muted">${books.length}</span>`)}<div class="list" data-testid="books">${rows}</div></section>`;
 }
 
-// --- book action sheet (long press on a tile / list card) ------------------
+// --- sheets (the app's draw_sheet) ----------------------------------------
 //
-// An iOS-style bottom sheet: grouped rounded options over a dimmed backdrop,
-// a separate Cancel, destructive action in red. Everything it offers reuses
-// existing plumbing — open (reader), per-series stats (seriesInsights),
-// hide/unhide (localStorage), and remove (RLS-scoped row deletes).
+// A bottom sheet on phones, a floating sheet from 640px: 2px top edge, the
+// accent block in the title row, plain rows, the destructive one last.
+// Everything the book sheet offers reuses existing plumbing — open (reader),
+// per-series stats (seriesInsights), hide/unhide (localStorage), and remove
+// (RLS-scoped row deletes).
 
+let sheetReturnFocus = null;
 function closeSheet() {
+  const el = document.getElementById("sheet-backdrop");
+  if (!el) return;
+  el.remove();
+  document.removeEventListener("keydown", sheetKeys);
+  if (sheetReturnFocus && document.contains(sheetReturnFocus)) sheetReturnFocus.focus();
+  sheetReturnFocus = null;
+}
+function sheetKeys(e) {
+  if (e.key === "Escape") closeSheet();
+}
+
+// Mounts a sheet and returns its backdrop. Clicking the scrim or the close
+// button dismisses it.
+function openSheet({ title, sub = "", body, label = title, cls = "", testid = "sheet" }) {
+  const prev = document.activeElement;
   document.getElementById("sheet-backdrop")?.remove();
-}
-
-function sheetHtml(inner) {
-  return `
-    <div class="sheet-backdrop" id="sheet-backdrop" data-testid="sheet">
-      <div class="sheet" role="dialog" aria-modal="true">${inner}</div>
-    </div>`;
-}
-
-function openBookSheet(g, email, rows) {
-  closeSheet();
-  const title = displayTitle(g.series);
-  const hidden = loadHidden(email).has(g.series);
-  const ins = seriesInsights(g);
+  document.removeEventListener("keydown", sheetKeys);
+  sheetReturnFocus = sheetReturnFocus || prev;
   document.body.insertAdjacentHTML(
     "beforeend",
-    sheetHtml(`
-      <div class="sheet-group">
-        <div class="sheet-head">
-          <div class="sheet-title">${esc(title)}</div>
-          <div class="sheet-sub">${ins.finished}/${ins.tracked} chapters${
-            ins.complete ? " · Completed" : ""
-          }</div>
-        </div>
-        <button class="sheet-btn" data-act="open" data-testid="sheet-open">Open</button>
-        <button class="sheet-btn" data-act="stats" data-testid="sheet-stats">View stats</button>
-        <button class="sheet-btn" data-act="digest" data-testid="sheet-digest">Title details</button>${
-          malConn()
-            ? `<button class="sheet-btn" data-act="malmatch" data-testid="sheet-mal-match">Match on MyAnimeList</button>`
-            : ""
-        }
-        <button class="sheet-btn" data-act="hide" data-testid="sheet-hide">${
-          hidden ? "Unhide title" : "Hide title"
-        }</button>
-        <button class="sheet-btn destructive" data-act="remove" data-testid="sheet-remove">Remove from library</button>
+    `<div class="backdrop" id="sheet-backdrop" data-testid="${testid}">
+      <div class="sheet ${cls}" role="dialog" aria-modal="true" aria-label="${esc(label)}">
+        <div class="s-t"><span class="mk"></span><span class="tt"><b>${title}</b>${sub ? `<small>${sub}</small>` : ""}</span>
+          <button class="ico" data-act="cancel" data-testid="sheet-cancel" aria-label="Close">${icon("close")}</button></div>
+        ${body}
       </div>
-      <div class="sheet-group">
-        <button class="sheet-btn cancel" data-act="cancel" data-testid="sheet-cancel">Cancel</button>
-      </div>`)
+    </div>`
   );
   const backdrop = document.getElementById("sheet-backdrop");
   backdrop.addEventListener("click", (e) => {
-    if (e.target === backdrop) closeSheet();
+    if (e.target === backdrop || e.target.closest("[data-act=cancel]")) closeSheet();
   });
-  backdrop.querySelectorAll(".sheet-btn").forEach((btn) =>
+  document.addEventListener("keydown", sheetKeys);
+  (backdrop.querySelector(".s-row:not(.fact):not(.static)") || backdrop.querySelector("[data-act=cancel]"))?.focus();
+  return backdrop;
+}
+
+function openBookSheet(g, email, rows) {
+  const title = displayTitle(g.series);
+  const hidden = loadHidden(email).has(g.series);
+  const ins = seriesInsights(g);
+  const { chapter } = parseKey(g.current.chapter_key);
+  const m = progressMeta(g.current);
+  const backdrop = openSheet({
+    title: esc(title),
+    label: title,
+    sub: esc(
+      `${ins.finished} of ${ins.tracked} chapters${ins.complete ? " · Completed" : ""}${
+        ins.firstRead ? ` · first read ${ins.firstRead}` : ""
+      }`
+    ),
+    body: `
+      <button class="s-row" data-act="open" data-testid="sheet-open">Open<small>${esc(
+        chapter ? `${displayTitle(chapter)}, p. ${m.label}` : `p. ${m.label}`
+      )}</small></button>
+      <button class="s-row" data-act="stats" data-testid="sheet-stats">View stats<small>›</small></button>
+      <button class="s-row" data-act="digest" data-testid="sheet-digest">Title details<small>MyAnimeList ›</small></button>${
+        malConn()
+          ? `<button class="s-row" data-act="malmatch" data-testid="sheet-mal-match">Match on MyAnimeList<small>›</small></button>`
+          : ""
+      }
+      <button class="s-row dis" data-act="hide" data-testid="sheet-hide">${hidden ? "Unhide title" : "Hide from library"}</button>
+      <button class="s-row danger" data-act="remove" data-testid="sheet-remove">Remove from library…</button>`,
+  });
+  backdrop.querySelectorAll(".s-row").forEach((btn) =>
     btn.addEventListener("click", () => {
       const act = btn.getAttribute("data-act");
       if (act === "open") {
+        sheetReturnFocus = null;
         closeSheet();
         openReader(g.current.chapter_key, parseKey(g.current.chapter_key));
       } else if (act === "stats") {
         openStatsSheet(g);
       } else if (act === "digest") {
+        sheetReturnFocus = null;
         closeSheet();
         openDigest({ id: null, title });
       } else if (act === "malmatch") {
         openMalMatchSheet(g);
       } else if (act === "hide") {
-        const set = loadHidden(email);
-        if (set.has(g.series)) set.delete(g.series);
-        else set.add(g.series);
-        saveHidden(email, set);
+        toggleHidden(email, g.series);
+        sheetReturnFocus = null;
         closeSheet();
         renderDashboard(email, rows);
       } else if (act === "remove") {
         openRemoveSheet(g, email, rows);
-      } else {
-        closeSheet();
       }
     })
   );
@@ -2987,41 +3112,31 @@ function openBookSheet(g, email, rows) {
 
 // The picker for one library series, in a sheet of its own.
 function openMalMatchSheet(g) {
-  closeSheet();
   const current = state.malMatches?.get(g.series);
-  document.body.insertAdjacentHTML(
-    "beforeend",
-    sheetHtml(`
-      <div class="sheet-group">
-        <div class="sheet-head">
-          <div class="sheet-title">${esc(displayTitle(g.series))}</div>
-          <div class="sheet-sub">${
-            current?.mal_id
-              ? `Matched to “${esc(current.title || `#${current.mal_id}`)}”${current.source === "user" ? " (your pick)" : ""}`
-              : current
-                ? "Marked as not on MyAnimeList"
-                : "Pick its MyAnimeList entry"
-          }</div>
-        </div>
-        <div class="sheet-picker">${malPickerHtml(g.series)}</div>
-      </div>
-      <div class="sheet-group">
-        <button class="sheet-btn cancel" data-act="cancel" data-testid="sheet-cancel">Done</button>
-      </div>`)
-  );
-  const backdrop = document.getElementById("sheet-backdrop");
-  backdrop.addEventListener("click", (e) => {
-    if (e.target === backdrop) closeSheet();
+  const backdrop = openSheet({
+    title: esc(displayTitle(g.series)),
+    label: `${displayTitle(g.series)}: match on MyAnimeList`,
+    sub: current?.mal_id
+      ? `Matched to “${esc(current.title || `#${current.mal_id}`)}”${current.source === "user" ? " (your pick)" : ""}`
+      : current
+        ? "Marked as not on MyAnimeList"
+        : "Pick its MyAnimeList entry",
+    body: malPickerHtml(g.series),
   });
-  backdrop.querySelector('[data-act="cancel"]').addEventListener("click", closeSheet);
   runMalPickerSearch(backdrop.querySelector('[data-testid="mal-picker"]'));
   // Show what's remembered, if this page hasn't loaded it yet.
   if (!state.malMatches) loadMalMatches().then((m) => m && (state.malMatches = m));
 }
 
-// Per-series stats: everything the synced rows can answer, in one card.
+function toggleHidden(email, series) {
+  const set = loadHidden(email);
+  if (set.has(series)) set.delete(series);
+  else set.add(series);
+  saveHidden(email, set);
+}
+
+// Per-series stats: everything the synced rows can answer, in one sheet.
 function openStatsSheet(g) {
-  closeSheet();
   const ins = seriesInsights(g);
   const pages = g.chapters.reduce(
     (n, c) => n + Math.min(c.current_page + 1, c.total_pages > 0 ? c.total_pages : c.current_page + 1),
@@ -3037,61 +3152,72 @@ function openStatsSheet(g) {
     ["Status", ins.complete ? `Completed${ins.span ? ` in ${ins.span}` : ""}` : "In progress"],
     ...(rating ? [["Community score", `★ ${(rating / 10).toFixed(1)} / 10`]] : []),
   ];
-  document.body.insertAdjacentHTML(
-    "beforeend",
-    sheetHtml(`
-      <div class="sheet-group">
-        <div class="sheet-head">
-          <div class="sheet-title">${esc(displayTitle(g.series))}</div>
-          <div class="sheet-sub">Reading stats</div>
-        </div>
-        ${facts
-          .map(
-            ([k, v]) => `
-          <div class="sheet-fact" data-testid="sheet-fact">
-            <span class="sf-k">${esc(k)}</span><span class="sf-v">${esc(v)}</span>
-          </div>`
-          )
-          .join("")}
-      </div>
-      <div class="sheet-group">
-        <button class="sheet-btn cancel" data-act="cancel" data-testid="sheet-cancel">Done</button>
-      </div>`)
-  );
-  const backdrop = document.getElementById("sheet-backdrop");
-  backdrop.addEventListener("click", (e) => {
-    if (e.target === backdrop || e.target.closest("[data-act=cancel]")) closeSheet();
+  openSheet({
+    title: esc(displayTitle(g.series)),
+    label: `${displayTitle(g.series)}: reading stats`,
+    sub: "Reading stats",
+    body: facts
+      .map(
+        ([k, v]) => `
+          <div class="s-row fact" data-testid="sheet-fact"><span class="sf-k">${esc(k)}</span><span class="sf-v">${esc(v)}</span></div>`
+      )
+      .join(""),
   });
 }
 
-// Destructive confirm, iOS-alert style. Removes the synced rows (progress +
-// published pages) for the series and re-renders from the updated local state.
+// Destructive confirm. Removes the synced rows (progress + published pages)
+// for the series and re-renders from the updated local state.
 function openRemoveSheet(g, email, rows) {
-  closeSheet();
-  document.body.insertAdjacentHTML(
-    "beforeend",
-    sheetHtml(`
-      <div class="sheet-group">
-        <div class="sheet-head">
-          <div class="sheet-title">Remove "${esc(displayTitle(g.series))}"?</div>
-          <div class="sheet-sub">Removes this title's synced reading data from the web library. Your Kobo's downloads and progress are untouched.</div>
-        </div>
-        <button class="sheet-btn destructive" data-act="confirm" data-testid="sheet-confirm-remove">Remove</button>
-      </div>
-      <div class="sheet-group">
-        <button class="sheet-btn cancel" data-act="cancel" data-testid="sheet-cancel">Cancel</button>
-      </div>`)
-  );
-  const backdrop = document.getElementById("sheet-backdrop");
-  backdrop.addEventListener("click", (e) => {
-    if (e.target === backdrop || e.target.closest("[data-act=cancel]")) closeSheet();
+  const backdrop = openSheet({
+    title: `Remove “${esc(displayTitle(g.series))}”?`,
+    label: `Remove ${displayTitle(g.series)}?`,
+    body: `<p class="s-msg">Removes this title's synced reading data from the web library. Your Kobo's downloads and progress are untouched.</p>
+      <button class="s-row danger" data-act="confirm" data-testid="sheet-confirm-remove">Remove</button>
+      <button class="s-row dis" data-act="cancel">Keep it</button>`,
   });
   backdrop.querySelector("[data-act=confirm]").addEventListener("click", () => {
+    sheetReturnFocus = null;
     closeSheet();
     deleteSeries(state.session, g.series); // fire-and-forget; UI updates now
     const keep = (r) => parseKey(r.chapter_key).series !== g.series;
     state.rows = (state.rows || rows).filter(keep);
+    if (state.selSeries === g.series) state.selSeries = null;
     renderDashboard(email, state.rows);
+  });
+}
+
+// The account sheet: the avatar on phones, the profile row in the sidebar on
+// wider screens. Appearance, the account's other places, and Sign out.
+function openAccountSheet(email) {
+  const conn = malConn();
+  const waiting = (state.sends || []).filter((x) => x.status !== "failed").length;
+  const cats = (state.catalogs || []).length;
+  const backdrop = openSheet({
+    title: esc(email),
+    label: "Account",
+    sub: "Signed in · same account on your Kobo",
+    cls: "sheet-acct",
+    testid: "account-sheet",
+    body: `
+      <div class="s-row static">Appearance${appearanceSegHtml()}</div>
+      <button class="s-row" data-go="mal">MyAnimeList<small>${conn ? `Connected${conn.username ? ` · ${esc(conn.username)}` : ""}` : "Not connected"} ›</small></button>
+      <button class="s-row" data-go="send">Send to Kobo<small>${waiting ? `${waiting} waiting ` : ""}›</small></button>
+      <button class="s-row" data-go="catalogues">Book catalogues<small>${cats ? `${cats} ` : ""}›</small></button>
+      <a class="s-row" href="./link.html" style="text-decoration:none">Link a computer<small>›</small></a>
+      <button class="s-row danger" data-testid="signout">Sign out</button>`,
+  });
+  wireAppearance(backdrop);
+  for (const b of backdrop.querySelectorAll("[data-go]")) {
+    b.addEventListener("click", () => {
+      sheetReturnFocus = null;
+      closeSheet();
+      goTo(b.getAttribute("data-go"));
+    });
+  }
+  backdrop.querySelector('[data-testid="signout"]').addEventListener("click", () => {
+    sheetReturnFocus = null;
+    closeSheet();
+    signOut();
   });
 }
 
@@ -3145,69 +3271,171 @@ function signOut() {
   state.malSync = null;
   state.malToast = null;
   state.malError = null;
-  state.tab = "stats";
+  state.tab = null;
+  state.selSeries = null;
+  state.digestStack = [];
   renderSignIn("Signed out.");
 }
 
-// The signed-in dashboard: a header, a Stats/Library tab switch, and the active
-// view. Rows are fetched once and reused across tab switches.
+// --- the signed-in shell -----------------------------------------------------
+//
+// The desktop app's frame: a toolbar, the source-list sidebar (≥980px; an
+// icon rail from 640px, or when collapsed), and on phones a bottom nav bar in
+// the Kobo's style. Send to Kobo, catalogues and MyAnimeList are places on
+// Stats and Discover; their sidebar entries scroll there.
+
+const TABS = [
+  ["today", "Today"],
+  ["stats", "Stats"],
+  ["library", "Library"],
+  ["discover", "Discover"],
+];
+const PLACES = { send: "stats", catalogues: "stats", mal: "discover" };
+const RAIL_KEY = "gideon.sidebar";
+
+// Go to a tab, or to a place on one (scrolled into view).
+function goTo(dest) {
+  const tab = PLACES[dest] || dest;
+  state.place = PLACES[dest] ? dest : null;
+  if (state.tab !== tab) {
+    // Leaving the tab dismisses one-shot MAL notices.
+    state.malToast = null;
+    state.malError = null;
+  }
+  state.tab = tab;
+  // Navigating away from a digest drops its back-stack.
+  state.digestStack = [];
+  state.digestToken++;
+  if (state.email != null) renderDashboard(state.email, state.rows || []);
+}
+
+function shellHtml({ tab, crumb, count = "", body, inspector = "", email, crumbTag = "h1" }) {
+  const groups = state.rows ? groupBySeries(state.rows) : [];
+  const hidden = loadHidden(email);
+  const shown = groups.filter((g) => !hidden.has(g.series)).length;
+  const books = (state.books || []).length;
+  const waiting = (state.sends || []).filter((x) => x.status !== "failed").length;
+  const cats = (state.catalogs || []).length;
+  const on = (id) => (state.place ? state.place === id : tab === id && !PLACES[id]);
+  const item = (id, label, ic, cnt = "") =>
+    `<button class="sb-i${on(id) ? " on" : ""}" data-nav="${id}" data-testid="side-${id}" title="${label}"${
+      on(id) ? ' aria-current="page"' : ""
+    }>${icon(ic)}<span class="lb">${label}</span>${cnt !== "" ? `<span class="cnt">${cnt}</span>` : ""}</button>`;
+  const initial = esc(([...String(email || "?")][0] || "?").toLowerCase());
+  const rail = localStorage.getItem(RAIL_KEY) === "rail";
+  return `<div class="shell${rail ? " rail" : ""}">
+    <header class="tbar">
+      <a class="tb-brand" href="./" aria-label="gideon"><span class="mk"></span><b>gideon</b></a>
+      <button class="ico hide-phone sb-toggle" id="sb-toggle" aria-label="Toggle sidebar" aria-pressed="${rail}">${icon("sidebar")}</button>
+      <${crumbTag} class="crumb"><b>${crumb}</b>${count ? `<span>${count}</span>` : ""}</${crumbTag}>
+      <div class="sp"></div>
+      <button class="ico show-phone" id="acct-btn" data-testid="account" aria-label="Account" aria-haspopup="dialog"><span class="av">${initial}</span></button>
+    </header>
+    <div class="body">
+      <nav class="sb" aria-label="Sections">
+        <div class="sb-g">Read</div>
+        ${item("today", "Today", "today")}${item("stats", "Stats", "stats")}${item(
+          "library",
+          "Library",
+          "library",
+          groups.length || books ? `${shown}${books ? ` · ${books}` : ""}` : ""
+        )}
+        <div class="sb-g">Find</div>
+        ${item("discover", "Discover", "discover")}
+        <div class="sb-g">Kobo</div>
+        ${item("send", "Send to Kobo", "send", waiting || "")}${item("catalogues", "Catalogues", "catalog", cats || "")}
+        <div class="sb-g">Account</div>
+        ${item("mal", "MyAnimeList", "mal", malConn() ? "✓" : "")}
+        <a class="sb-i" href="./link.html" title="Link a computer">${icon("laptop")}<span class="lb">Link a computer</span></a>
+        <button class="sb-prof" id="acct-side" data-testid="account-side" aria-haspopup="dialog" title="${esc(email)}"><span class="av">${initial}</span><span class="ell">${esc(email)}</span><span class="caret" aria-hidden="true">▾</span></button>
+      </nav>
+      <main class="main" id="main"><div class="content">${body}</div></main>
+      ${inspector}
+    </div>
+    <nav class="navbar" aria-label="Sections" role="tablist">${TABS.map(
+      ([id, label]) =>
+        `<button class="tab${tab === id ? " on" : ""}" role="tab" aria-selected="${tab === id}" data-tab="${id}" data-testid="tab-${id}">${label}</button>`
+    ).join("")}</nav>
+  </div>`;
+}
+
+// Navigation, the account sheet and the sidebar toggle — on every page that
+// wears the shell (the dashboard and the digest).
+function wireShell(email) {
+  for (const b of app.querySelectorAll("[data-tab], [data-nav], [data-go]")) {
+    b.addEventListener("click", () =>
+      goTo(b.getAttribute("data-tab") || b.getAttribute("data-nav") || b.getAttribute("data-go"))
+    );
+  }
+  for (const id of ["acct-btn", "acct-side"]) {
+    document.getElementById(id)?.addEventListener("click", () => openAccountSheet(email));
+  }
+  document.getElementById("sb-toggle")?.addEventListener("click", () => {
+    const rail = localStorage.getItem(RAIL_KEY) !== "rail";
+    localStorage.setItem(RAIL_KEY, rail ? "rail" : "full");
+    app.querySelector(".shell").classList.toggle("rail", rail);
+    document.getElementById("sb-toggle").setAttribute("aria-pressed", String(rail));
+  });
+}
+
+// The signed-in dashboard: the shell around the active view. Rows are
+// fetched once and reused across tab switches.
 function renderDashboard(email, rows) {
   state.email = email;
   const tab = ["stats", "library", "discover"].includes(state.tab) ? state.tab : "today";
+  state.tab = tab;
+  // Re-rendering the same tab (a send, a hide, the month) keeps its scroll.
+  const prevMain = document.getElementById("main");
+  const keepScroll = prevMain && state.renderedTab === tab ? prevMain.scrollTop : null;
+  state.renderedTab = tab;
   const books = state.books || [];
+  const groups = groupBySeries(rows);
+  const covers = state.covers || new Map();
+  const now = new Date();
   let body;
+  let crumb = TABS.find(([id]) => id === tab)[1];
+  let count = "";
+  let inspector = "";
   if (tab === "discover") {
     body = viewDiscover();
-  } else if (!rows.length) {
+  } else if (!rows.length && !(tab === "stats")) {
     // No manga yet. Books still deserve their shelf.
     body = books.length
       ? viewBooks(books)
-      : `<div class="empty" data-testid="empty"><div class="big">📖</div><p>No reading progress yet.<br/>Read something on your Kobo and it'll show up here.</p></div>`;
+      : `<section class="sec empty-state" data-testid="empty">${shHtml("Nothing read yet")}
+          <p>No reading progress yet. Read something on your Kobo and it'll show up here. Sign in on the device with ${esc(email)}.</p>
+          <div class="btns"><button class="btn acc" data-go="send">Send something to the Kobo</button><button class="btn" data-go="discover">Discover manga</button></div>
+        </section>`;
+    if (tab === "today") count = now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
   } else if (tab === "today") {
-    body = viewToday(
-      computeStats(rows),
-      groupBySeries(rows),
-      state.covers || new Map(),
-      rows
-    );
+    count = now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+    body = viewToday(computeStats(rows), groups, covers, rows);
   } else if (tab === "library") {
-    body =
-      viewLibrary(
-        groupBySeries(rows),
-        state.covers || new Map(),
-        loadHidden(email),
-        !!state.showHidden,
-        libView()
-      ) + (books.length ? viewBooks(books) : "");
+    const hidden = loadHidden(email);
+    const view = libView();
+    const shown = groups.filter((g) => !hidden.has(g.series)).length;
+    count = `${shown} manga${books.length ? ` · ${books.length} book${books.length === 1 ? "" : "s"}` : ""}`;
+    body = viewLibrary(groups, covers, hidden, !!state.showHidden, view) + (books.length ? viewBooks(books) : "");
+    if (view === "list") {
+      const sel = groups.find((g) => g.series === state.selSeries);
+      inspector = inspectorHtml(sel, covers, sel ? hidden.has(sel.series) : false);
+    }
   } else {
-    body = viewStats(computeStats(rows), groupBySeries(rows), state.sends);
+    const stats = computeStats(rows);
+    if (stats.firstDay) count = `since ${prettyDate(stats.firstDay)}`;
+    body = viewStats(stats, groups, state.sends);
   }
-  app.innerHTML = `
-    <div class="head">
-      <div class="brand">gideon <span>· stats</span></div>
-      <div class="head-right">
-        ${themeButtonHtml()}
-        <div class="who">${esc(email)}<button id="signout" data-testid="signout">Sign out</button></div>
-      </div>
-    </div>
-    <div class="tabs" role="tablist">
-      <button class="tab ${tab === "today" ? "on" : ""}" data-tab="today" data-testid="tab-today">Today</button>
-      <button class="tab ${tab === "stats" ? "on" : ""}" data-tab="stats" data-testid="tab-stats">Stats</button>
-      <button class="tab ${tab === "library" ? "on" : ""}" data-tab="library" data-testid="tab-library">Library</button>
-      <button class="tab ${tab === "discover" ? "on" : ""}" data-tab="discover" data-testid="tab-discover">Discover</button>
-    </div>
-    ${body}`;
+  app.innerHTML = shellHtml({ tab, crumb, count: esc(count), body, inspector, email });
 
-  wireThemeButton();
-  document.getElementById("signout").addEventListener("click", signOut);
-  for (const b of app.querySelectorAll(".tab")) {
-    b.addEventListener("click", () => {
-      state.tab = b.getAttribute("data-tab");
-      // Leaving the tab dismisses one-shot MAL notices.
-      state.malToast = null;
-      state.malError = null;
-      renderDashboard(email, rows);
-    });
+  const main = document.getElementById("main");
+  wireShell(email);
+  // A place (Send to Kobo, catalogues, MyAnimeList) scrolls into view once.
+  if (state.place) {
+    const target = document.getElementById(state.place);
+    state.place = null;
+    if (target) target.scrollIntoView({ block: "start" });
+  } else if (keepScroll != null && main) {
+    main.scrollTop = keepScroll;
   }
   // Long-press (or right-click) a tile / list card for the book action
   // sheet (open, stats, hide, remove).
@@ -3224,7 +3452,7 @@ function renderDashboard(email, rows) {
     }
   }
   // Grid/list view switch, persisted.
-  for (const btn of app.querySelectorAll(".view-toggle .vt")) {
+  for (const btn of app.querySelectorAll('[data-testid="view-list"], [data-testid="view-grid"]')) {
     btn.addEventListener("click", () => {
       localStorage.setItem(
         LIBVIEW_KEY,
@@ -3263,19 +3491,64 @@ function renderDashboard(email, rows) {
       openReader(key, parseKey(key));
     });
   }
-  // Hide/unhide a title (persists per account in this browser); the button
-  // sits inside a <summary>, so stop the click from toggling the card open.
-  for (const btn of app.querySelectorAll('[data-testid="hide"]')) {
-    btn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const series = btn.getAttribute("data-series");
-      const hidden = loadHidden(email);
-      if (hidden.has(series)) hidden.delete(series);
-      else hidden.add(series);
-      saveHidden(email, hidden);
+  // Library list at ≥1200px, as on the desktop app: a click selects the row
+  // into the inspector, a double-click or Enter opens the reader, and the
+  // arrow keys move the selection. Narrower, a tap expands the chapters.
+  {
+    const bySeries = new Map(groupBySeries(rows).map((g) => [g.series, g]));
+    const summaries = [...app.querySelectorAll('[data-testid="item"] > summary')];
+    const select = (item) => {
+      state.selSeries = item.getAttribute("data-series");
       renderDashboard(email, rows);
+      app
+        .querySelector(`[data-testid="item"][data-series="${CSS.escape(state.selSeries)}"] > summary`)
+        ?.focus();
+    };
+    const open = (item) => {
+      const g = bySeries.get(item.getAttribute("data-series"));
+      if (g) openReader(g.current.chapter_key, parseKey(g.current.chapter_key));
+    };
+    summaries.forEach((sum, i) => {
+      const item = sum.parentElement;
+      sum.addEventListener("click", (e) => {
+        if (!isWide()) return;
+        e.preventDefault();
+        if (state.selSeries !== item.getAttribute("data-series")) select(item);
+      });
+      sum.addEventListener("dblclick", (e) => {
+        if (!isWide()) return;
+        e.preventDefault();
+        open(item);
+      });
+      sum.addEventListener("keydown", (e) => {
+        if (!isWide()) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          open(item);
+        } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          const next = summaries[i + (e.key === "ArrowDown" ? 1 : -1)];
+          if (next) {
+            e.preventDefault();
+            select(next.parentElement);
+          }
+        }
+      });
     });
+    const insp = app.querySelector('[data-testid="inspector"]');
+    const g = bySeries.get(state.selSeries);
+    if (insp && g) {
+      for (const b of insp.querySelectorAll("[data-insp]")) {
+        b.addEventListener("click", () => {
+          const act = b.getAttribute("data-insp");
+          if (act === "open") openReader(g.current.chapter_key, parseKey(g.current.chapter_key));
+          else if (act === "digest") openDigest({ id: null, title: displayTitle(g.series) });
+          else if (act === "hide") {
+            toggleHidden(email, g.series);
+            renderDashboard(email, rows);
+          } else if (act === "remove") openRemoveSheet(g, email, rows);
+        });
+      }
+    }
   }
   const hiddenToggle = app.querySelector('[data-testid="hidden-toggle"]');
   if (hiddenToggle) {
@@ -3317,6 +3590,7 @@ function renderDashboard(email, rows) {
       if (!file) return;
       const note = document.getElementById("send-note");
       fileBtn.disabled = true;
+      note.className = "note";
       note.textContent = `Uploading ${file.name}…`;
       try {
         const [row] = await enqueueFile(file);
@@ -3325,6 +3599,7 @@ function renderDashboard(email, rows) {
       } catch (err) {
         fileBtn.disabled = false;
         fileInput.value = "";
+        note.className = "note err";
         note.textContent = err.message || "Couldn't send the file — try again.";
       }
     });
@@ -3461,44 +3736,38 @@ function digestRun(d) {
 }
 
 function digestHeroHtml(d) {
-  const art = d.cover
-    ? `<img class="dg-cover" src="${esc(d.cover)}" alt="" referrerpolicy="no-referrer" />`
-    : `<span class="dg-cover dg-ph">${esc([...d.title][0] || "?")}</span>`;
-  const chips = [digestRun(d), d.status, digestLength(d), d.type]
-    .filter(Boolean)
-    .map((c) => `<span class="dg-chip">${esc(c)}</span>`)
-    .join("");
+  const chips = [
+    d.status ? `<span class="chip">${esc(d.status)}</span>` : "",
+    digestRun(d) ? `<span class="chip gn">${esc(digestRun(d))}</span>` : "",
+    digestLength(d) ? `<span class="chip gn">${esc(digestLength(d))}</span>` : "",
+    d.type ? `<span class="chip line">${esc(d.type)}</span>` : "",
+  ].join("");
   const sent = isQueued(d.title);
+  const alt = [d.english, d.japanese].filter((t) => t && t !== d.title).join(" · ");
   return `
     <div class="dg-hero">
-      <div class="dg-art">${art}</div>
-      <div class="dg-head">
-        <h1 class="dg-title" data-testid="digest-title">${esc(d.title)}</h1>
-        ${d.english ? `<div class="dg-alt">${esc(d.english)}</div>` : ""}
-        ${d.authors.length ? `<div class="dg-by">${esc(d.authors.join(", "))}</div>` : ""}
-        <div class="dg-chips">${chips}</div>
-      </div>
-    </div>
-    <button class="rec-send dg-send ${sent ? "sent" : ""}" data-testid="rec-send"
-      data-title="${esc(d.title)}" data-cover="${esc(d.cover || "")}" ${sent ? "disabled" : ""}>
-      ${sent ? "Sent to Kobo ✓" : "Send to Kobo"}
-    </button>`;
+      ${coverHtml(d.cover, d.title)}
+      <h1 data-testid="digest-title">${esc(d.title)}</h1>
+      ${alt ? `<div class="alt">${esc(alt)}</div>` : ""}
+      ${d.authors.length ? `<div class="by">${esc(d.authors.join(", "))}</div>` : ""}
+      <div class="chips">${chips}</div>
+      <button class="btn${sent ? "" : " acc"}" data-testid="rec-send"
+        data-title="${esc(d.title)}" data-cover="${esc(d.cover || "")}" ${sent ? "disabled" : ""}>
+        ${sent ? "Sent to Kobo ✓" : "Send to Kobo"}
+      </button>
+    </div>`;
 }
 
 function digestStatsHtml(d) {
   const tiles = [
-    ["★ Score", d.score ? d.score.toFixed(2) : "—", d.voters ? `${malCount(d.voters)} ratings` : ""],
-    ["Ranked", d.rank ? `#${malCount(d.rank)}` : "—", "by score"],
-    ["Popularity", d.popularity ? `#${malCount(d.popularity)}` : "—", "by readers"],
-    ["Members", malCount(d.members) || "—", "have it listed"],
+    ["Score", d.score ? scoreHtml(Math.round(d.score * 10), "", d.score.toFixed(2)) : "—", d.voters ? `${malCount(d.voters)} ratings` : ""],
+    ["Ranked", d.rank ? `#${esc(malCount(d.rank))}` : "—", "by score"],
+    ["Popularity", d.popularity ? `#${esc(malCount(d.popularity))}` : "—", "by readers"],
+    ["Members", esc(malCount(d.members) || "—"), "have it listed"],
   ];
-  return `<div class="dg-stats" data-testid="digest-stats">${tiles
+  return `<div class="tiles" data-testid="digest-stats">${tiles
     .map(
-      ([k, v, sub]) => `<div class="dg-stat">
-        <div class="dg-stat-v">${esc(v)}</div>
-        <div class="dg-stat-k">${esc(k)}</div>
-        ${sub ? `<div class="dg-stat-s">${esc(sub)}</div>` : ""}
-      </div>`
+      ([k, v, sub]) => `<div class="tile"><small>${esc(k)}</small><b>${v}</b>${sub ? `<em>${esc(sub)}</em>` : ""}</div>`
     )
     .join("")}</div>`;
 }
@@ -3512,8 +3781,8 @@ function digestProse(text, testid) {
     .filter(Boolean)
     .map((t) => `<p>${esc(t)}</p>`)
     .join("");
-  return `<div class="dg-prose clamped" data-testid="${testid}">${paras}</div>
-    <button class="dg-more" data-testid="digest-more" hidden>Read more</button>`;
+  return `<div class="prose clamped" data-testid="${testid}">${paras}</div>
+    <button class="btn link sm" style="padding:0" data-testid="digest-more" hidden>Read more</button>`;
 }
 
 function digestTabHtml(d) {
@@ -3534,7 +3803,7 @@ function digestTabHtml(d) {
       ["Popularity", d.popularity ? `#${malCount(d.popularity)}` : ""],
       ["Members", malCount(d.members)],
     ].filter(([, v]) => v);
-    return `<dl class="dg-facts" data-testid="digest-details">${rows
+    return `<dl class="kv" data-testid="digest-details">${rows
       .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`)
       .join("")}</dl>`;
   }
@@ -3543,57 +3812,62 @@ function digestTabHtml(d) {
     // MAL's API has no reviews endpoint — say so plainly rather than
     // leaving a gap where a reader expects comments.
     const recs = d.recs.length
-      ? `<div class="section-label">Readers of this also loved</div>${railHtml(d.recs, "digest-recs", 1)}`
+      ? `<div class="cap">Readers of this also loved</div>${railHtml(d.recs, "digest-recs")}`
       : `<p class="hint" data-testid="digest-no-recs">No community recommendations for this one yet.</p>`;
     return `${digestStatsHtml(d)}
-      ${d.background ? `<div class="section-label">Background</div>${digestProse(d.background, "digest-background")}` : ""}
+      ${d.background ? `<div class="cap">Background</div>${digestProse(d.background, "digest-background")}` : ""}
       ${recs}
       <p class="dg-note">MyAnimeList's public API doesn't serve reviews or comments, so these are its community's recommendations and scores rather than what individual readers wrote.</p>`;
   }
 
   const genres = d.genres.length
-    ? `<div class="dg-genres" data-testid="digest-genres">${d.genres
-        .map((g) => `<span class="dg-genre">${esc(g)}</span>`)
+    ? `<div class="cap">Genres</div><div class="btns" style="gap:5px" data-testid="digest-genres">${d.genres
+        .map((g) => `<span class="chip gn">${esc(g)}</span>`)
         .join("")}</div>`
     : "";
   const synopsis = d.synopsis
-    ? digestProse(d.synopsis, "digest-synopsis")
+    ? `<div class="cap">Synopsis</div>${digestProse(d.synopsis, "digest-synopsis")}`
     : `<p class="hint" data-testid="digest-no-synopsis">MyAnimeList has no description for this one.</p>`;
-  return `${genres}${synopsis}${digestStatsHtml(d)}`;
+  return `${digestStatsHtml(d)}${genres}${synopsis}`;
 }
 
 function digestBodyHtml(view) {
   if (view.phase === "loading") {
-    return `<div class="disc-loading" data-testid="digest-loading">
-      <div class="spinner" aria-hidden="true"></div>
-      <div class="disc-status">Reading MyAnimeList…</div>
-    </div>`;
+    return loadingHtml("digest-loading", "Reading MyAnimeList…");
   }
   if (view.phase === "error") {
-    return `<div class="note disc-error" data-testid="digest-error">${esc(view.error)}
-      <button class="ghost" id="dg-retry" data-testid="digest-retry">Retry</button></div>`;
+    return `<div class="note err" data-testid="digest-error">${esc(view.error)}
+      <button class="btn sm" id="dg-retry" data-testid="digest-retry">Retry</button></div>`;
   }
   const d = view.d;
   const tabs = DIGEST_TABS.map(
-    (t) => `<button class="tab ${state.digestTab === t.id ? "on" : ""}" data-dtab="${t.id}"
+    (t) => `<button class="${state.digestTab === t.id ? "on" : ""}" role="tab" aria-selected="${state.digestTab === t.id}" data-dtab="${t.id}"
       data-testid="digest-tab-${t.id}">${t.label}</button>`
   ).join("");
-  return `${digestHeroHtml(d)}
-    <div class="tabs" role="tablist">${tabs}</div>
-    <div class="dg-tab-body" id="dg-tab-body">${digestTabHtml(d)}</div>`;
+  return `<div class="dg">
+      ${digestHeroHtml(d)}
+      <div>
+        <div class="tabs" role="tablist" aria-label="Title details">${tabs}</div>
+        <div class="dg-body" id="dg-tab-body">${digestTabHtml(d)}</div>
+      </div>
+    </div>`;
 }
 
+// The digest opens inside the shell (Back in the toolbar) instead of
+// replacing the whole page; the sidebar and nav still lead anywhere.
 function renderDigest(view) {
   const title = view.phase === "done" ? view.d.title : view.ref?.title || "";
-  app.innerHTML = `
-    <div class="digest" data-testid="digest">
-      <div class="dg-bar">
-        <button class="ghost" id="dg-back" data-testid="digest-back">‹ Back</button>
-        <div class="dg-bar-title">${esc(title)}</div>
-      </div>
-      ${digestBodyHtml(view)}
-    </div>`;
-  window.scrollTo(0, 0);
+  const back = state.digestStack.length > 1 ? "‹ Back" : state.tab === "discover" ? "‹ Discover" : "‹ Back";
+  app.innerHTML = shellHtml({
+    tab: state.tab === "library" || state.tab === "discover" ? state.tab : "discover",
+    crumb: `<button class="btn sm" id="dg-back" data-testid="digest-back" style="margin-right:4px">${back}</button>${esc(title)}`,
+    body: `<div data-testid="digest">${digestBodyHtml(view)}</div>`,
+    email: state.email,
+    crumbTag: "div",
+  });
+  state.renderedTab = null;
+  wireShell(state.email);
+  document.getElementById("main").scrollTop = 0;
   document.getElementById("dg-back").addEventListener("click", digestBack);
   document.getElementById("dg-retry")?.addEventListener("click", () => {
     const ref = state.digestStack[state.digestStack.length - 1];
@@ -3604,6 +3878,7 @@ function renderDigest(view) {
     btn.addEventListener("click", () => {
       state.digestTab = btn.getAttribute("data-dtab");
       renderDigest(view);
+      app.querySelector(`[data-dtab="${state.digestTab}"]`)?.focus();
     });
   }
   for (const btn of app.querySelectorAll('[data-testid="rec-send"]')) wireRecSend(btn);
@@ -3655,25 +3930,33 @@ function digestBack() {
 
 // --- reader ---------------------------------------------------------------
 
+// The desktop reader's frame: a 48px top bar, the page on a quiet ground,
+// a slider along the bottom. Tap zones left and right; arrow keys too.
+function readerFrameHtml(title, inner, bottom = "") {
+  return `<div class="rd" data-testid="reader">
+      <div class="rd-tb">
+        <button class="btn sm" data-testid="reader-back" id="r-back">‹ Library</button>
+        <h1 class="reader-title">${esc(title)}</h1>
+        <span class="reader-count" data-testid="reader-count"></span>
+      </div>
+      ${inner}
+      ${bottom}
+    </div>`;
+}
+
 async function openReader(chapterKey, { series, chapter }) {
   const title = chapter
     ? `${displayTitle(series)} · ${displayTitle(chapter)}`
     : displayTitle(series);
-  app.innerHTML = `
-    <div class="reader">
-      <div class="reader-bar">
-        <button class="ghost" data-testid="reader-back" id="r-back">‹ Library</button>
-        <div class="reader-title">${esc(title)}</div>
-        <div class="reader-count"></div>
-      </div>
-      <div class="reader-msg">Loading…</div>
-    </div>`;
+  app.innerHTML = readerFrameHtml(title, `<div class="rd-pg"><div class="rd-msg" role="status">Loading…</div></div>`);
   document.getElementById("r-back").addEventListener("click", () => showDashboard(state.session));
 
   const pages = await fetchChapterPages(state.session, chapterKey);
   if (!pages.length) {
-    document.querySelector(".reader-msg").innerHTML =
-      "This chapter isn't available to read on the web yet.<br/>Open it on your Kobo once while signed in and it'll show up here.";
+    const msg = document.querySelector(".rd-msg");
+    if (msg)
+      msg.innerHTML =
+        "This chapter isn't available to read on the web yet.<br/>Open it on your Kobo once while signed in and it'll show up here.";
     return;
   }
   renderReader(chapterKey, title, pages);
@@ -3684,22 +3967,24 @@ function renderReader(chapterKey, title, pages) {
   let page = Math.min(Math.max(state.resume[chapterKey] ?? 0, 0), total - 1);
   let pushTimer = null;
 
-  app.innerHTML = `
-    <div class="reader" data-testid="reader">
-      <div class="reader-bar">
-        <button class="ghost" data-testid="reader-back" id="r-back">‹ Library</button>
-        <div class="reader-title">${esc(title)}</div>
-        <div class="reader-count" data-testid="reader-count"></div>
-      </div>
-      <div class="reader-page">
-        <img id="r-img" data-testid="reader-img" alt="page" referrerpolicy="no-referrer" />
-        <button class="nav-zone left" data-testid="reader-prev" aria-label="previous page"></button>
-        <button class="nav-zone right" data-testid="reader-next" aria-label="next page"></button>
-      </div>
-    </div>`;
+  app.innerHTML = readerFrameHtml(
+    title,
+    `<div class="rd-pg">
+        <img id="r-img" data-testid="reader-img" alt="" referrerpolicy="no-referrer" />
+        <button class="nav-zone left" data-testid="reader-prev" aria-label="Previous page"></button>
+        <button class="nav-zone right" data-testid="reader-next" aria-label="Next page"></button>
+      </div>`,
+    `<div class="rd-bt">
+        <span class="num" id="r-at"></span>
+        <span class="sl-t" id="r-slider" role="slider" tabindex="0" aria-label="Page" aria-valuemin="1" aria-valuemax="${total}"><i></i><u></u></span>
+        <span class="num">${total}</span>
+      </div>`
+  );
 
   const img = document.getElementById("r-img");
   const count = app.querySelector(".reader-count");
+  const at = document.getElementById("r-at");
+  const slider = document.getElementById("r-slider");
 
   function pushProgress() {
     state.resume[chapterKey] = page;
@@ -3707,8 +3992,13 @@ function renderReader(chapterKey, title, pages) {
   }
   function show() {
     img.src = pages[page];
+    img.alt = `Page ${page + 1} of ${total}`;
     count.textContent = `${page + 1} / ${total}`;
-    window.scrollTo(0, 0);
+    at.textContent = `p. ${page + 1}`;
+    const pct = total > 1 ? (page / (total - 1)) * 100 : 100;
+    slider.querySelector("i").style.width = `${pct}%`;
+    slider.querySelector("u").style.left = `${pct}%`;
+    slider.setAttribute("aria-valuenow", String(page + 1));
     clearTimeout(pushTimer);
     pushTimer = setTimeout(pushProgress, 600);
   }
@@ -3722,15 +4012,28 @@ function renderReader(chapterKey, title, pages) {
 
   app.querySelector('[data-testid="reader-next"]').addEventListener("click", () => go(1));
   app.querySelector('[data-testid="reader-prev"]').addEventListener("click", () => go(-1));
+  slider.addEventListener("click", (e) => {
+    const r = slider.getBoundingClientRect();
+    const target = Math.round(((e.clientX - r.left) / r.width) * (total - 1));
+    go(Math.min(Math.max(target, 0), total - 1) - page);
+  });
+  slider.addEventListener("keydown", (e) => {
+    if (e.key === "Home") go(-page);
+    else if (e.key === "End") go(total - 1 - page);
+  });
   app.querySelector('[data-testid="reader-back"]').addEventListener("click", () => {
     clearTimeout(pushTimer);
     pushProgress();
     showDashboard(state.session);
   });
   const onKey = (e) => {
-    if (e.key === "ArrowRight" || e.key === " ") go(1);
-    else if (e.key === "ArrowLeft") go(-1);
-    else if (e.key === "Escape") app.querySelector('[data-testid="reader-back"]').click();
+    if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === " ") {
+      e.preventDefault();
+      go(1);
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      e.preventDefault();
+      go(-1);
+    } else if (e.key === "Escape") app.querySelector('[data-testid="reader-back"]').click();
   };
   document.addEventListener("keydown", onKey);
   // Drop the key handler when we leave the reader (back to a fresh DOM).
@@ -3782,12 +4085,13 @@ async function showDashboard(session) {
       clearSession();
       state.session = null;
       state.resume = {};
-      renderSignIn("Session expired — please sign in again.");
+      renderSignIn("Session expired — please sign in again.", { error: true });
       return;
     }
     renderDashboard(email, []);
-    const tabs = document.querySelector(".tabs");
-    if (tabs) tabs.insertAdjacentHTML("afterend", `<div class="note">${esc(e.message)}</div>`);
+    document
+      .querySelector(".content")
+      ?.insertAdjacentHTML("afterbegin", `<div class="note err sec" role="alert">${esc(e.message)}</div>`);
   }
 }
 
@@ -3820,12 +4124,19 @@ async function boot() {
     location.replace("./reset.html" + location.hash);
     return;
   }
+  // Deep links from the other pages (link.html's sidebar): #stats, #send, …
+  const place = location.hash.match(/^#(today|stats|library|discover|send|catalogues|mal)$/)?.[1];
+  if (place) {
+    state.tab = PLACES[place] || place;
+    state.place = PLACES[place] ? place : null;
+    history.replaceState(null, "", location.pathname + location.search);
+  }
   adoptHashSession();
   const session = loadSession();
   if (session?.access_token) showDashboard(session);
   // Signed out, the MAL panel never renders — surface a pending connection
   // message on the sign-in screen instead of dropping it.
-  else renderSignIn(state.malError || "");
+  else renderSignIn(state.malError || "", { error: !!state.malError });
 }
 
 boot();

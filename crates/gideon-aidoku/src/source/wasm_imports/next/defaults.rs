@@ -1,5 +1,4 @@
 use anyhow::Result;
-use pared::sync::Parc;
 use wasm_macros::{aidoku_wasm_function, register_wasm_function};
 use wasmi::{Caller, Linker};
 
@@ -7,7 +6,7 @@ use crate::{
     settings::SourceSettingValue,
     source::{
         next_reader::{read_next, read_next_raw},
-        wasm_store::{Value, WasmStore},
+        wasm_store::{Value, ValueRef, WasmStore},
     },
 };
 
@@ -65,7 +64,7 @@ fn get(mut caller: Caller<'_, WasmStore>, key: Option<String>) -> Result<i32> {
             return Ok(ResultContext::InvalidValue.into());
         };
 
-        let pointer = wasm_store.store_std_value(Parc::from(Value::from(value)), None);
+        let pointer = wasm_store.store_std_value(ValueRef::from(Value::from(value)), None);
         wasm_store.mark_str_encode(pointer);
 
         return Ok(pointer as i32);
@@ -85,7 +84,7 @@ fn get(mut caller: Caller<'_, WasmStore>, key: Option<String>) -> Result<i32> {
             return Ok(ResultContext::InvalidValue.into());
         };
 
-        let pointer = wasm_store.store_std_value(Parc::from(Value::from(value)), None);
+        let pointer = wasm_store.store_std_value(ValueRef::from(Value::from(value)), None);
         wasm_store.mark_str_encode(pointer);
         Ok(pointer as i32)
     }

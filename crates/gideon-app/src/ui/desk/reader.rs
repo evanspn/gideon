@@ -380,9 +380,18 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let slot_w = g.width.saturating_sub(margin * 2) / n.max(1);
         // Fit every page first, then centre the whole spread so the two
         // pages meet at the gutter.
+        // Dark: the pages are drawn pre-flipped, so the frame's dark mapping
+        // gives them back their own colours (see `appearance`).
+        let dark = self.desk_dark();
         let pages: Vec<(usize, Option<RgbPage>)> = view
             .iter()
-            .map(|&i| (i, r.fitted(i, slot_w, area_h)))
+            .map(|&i| {
+                let mut page = r.fitted(i, slot_w, area_h);
+                if let Some(p) = page.as_mut() {
+                    super::appearance::protect_rgb(&mut p.pixels, dark);
+                }
+                (i, page)
+            })
             .collect();
         let total_w: u32 = pages
             .iter()
@@ -600,7 +609,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     fn paint_desk_reader(&mut self, r: &mut DeskReader, mode: RefreshMode) -> Result<()> {
-        let frame = self.compose_desk_reader(r);
+        let mut frame = self.compose_desk_reader(r);
+        if self.desk_dark() {
+            super::appearance::to_dark(&mut frame);
+        }
         self.display.blit_rgb(&frame, 0)?;
         self.display.flush(mode)?;
         Ok(())
@@ -827,6 +839,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 UiEvent::PageForward | UiEvent::RemoteNext => Act::Turn(true),
                 UiEvent::PageBack | UiEvent::RemotePrev => Act::Turn(false),
+                UiEvent::Appearance { dark } => {
+                    let before = self.desk_dark();
+                    if let Some(desk) = self.desk.as_mut() {
+                        desk.system_dark = dark;
+                        desk.dark.set(None);
+                    }
+                    if self.desk_dark() != before {
+                        self.paint_desk_reader(&mut r, RefreshMode::Full)?;
+                    }
+                    Act::Nothing
+                }
                 UiEvent::Resize { width, height } => {
                     if self.display.resize(width, height) {
                         self.rebuild_layout();

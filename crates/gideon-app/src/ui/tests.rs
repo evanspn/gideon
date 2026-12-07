@@ -13,8 +13,10 @@ use gideon_device::{FakeInput, MemoryDisplay, RefreshMode, UiEvent};
 use super::gateway::{BookEntry, BookFeed, BookOpened, SearchLink};
 use super::*;
 
+mod desk_dark;
 mod desk_layout;
 mod desk_phase2;
+mod desk_text;
 mod kobo_frames;
 
 // --- fixtures ---
@@ -8692,6 +8694,7 @@ fn every_settings_row_changes_the_setting_its_label_names() {
                 }
                 SettingAction::ColorBoost => before.color_post_process != after.color_post_process,
                 SettingAction::AutoUpdate => before.auto_check_updates != after.auto_check_updates,
+                SettingAction::Appearance => unreachable!("desktop only (tests/desk_dark.rs)"),
                 SettingAction::OpenWifi
                 | SettingAction::OpenStorage
                 | SettingAction::OpenAccount => {

@@ -16,9 +16,12 @@
 //! key left|right|up|down|pageup|pagedown|space|enter|esc
 //! rclick X Y                  # desktop layout: a right-click
 //! hover X Y                   # desktop layout: the pointer moves here
+//! appearance dark|light       # desktop: macOS switches appearance
 //! scroll X Y DY               # desktop layout: wheel, DY px (+ = down)
 //! dkey [cmd+][alt+][shift+][ctrl+]NAME  # desktop layout: a key, e.g.
 //!                             # cmd+1, down, enter, esc, a, cmd+alt+s
+//! type "TEXT"                 # desktop layout: type TEXT, a key per
+//!                             # character (\" and \\ escape)
 //! wait MS
 //! wait-frame [timeout_ms]     # the next flush since the last input (default 5000)
 //! shot NAME.png               # save the newest frame to the output dir
@@ -115,6 +118,11 @@ pub enum Command {
         dy: i32,
     },
     DeskKey(DeskKey, Mods),
+    /// macOS switches to dark (`true`) or light appearance, as the
+    /// window's `ThemeChanged` reports it.
+    Appearance(bool),
+    /// Typed text, a key per character, as the window sends them.
+    Type(String),
 }
 
 /// `[cmd+][alt+][shift+][ctrl+]NAME` for `dkey`.
@@ -146,6 +154,7 @@ fn parse_desk_key(spec: &str) -> std::result::Result<(DeskKey, Mods), String> {
         "esc" | "escape" => DeskKey::Escape,
         "tab" => DeskKey::Tab,
         "backspace" => DeskKey::Backspace,
+        "delete" => DeskKey::Delete,
         "space" => DeskKey::Space,
         "pageup" => DeskKey::PageUp,
         "pagedown" => DeskKey::PageDown,
@@ -205,7 +214,34 @@ pub fn parse(src: &str) -> std::result::Result<Vec<Line>, Failure> {
     Ok(lines)
 }
 
+/// `"TEXT"` for `type`: quoted, with `\"` and `\\` escapes.
+fn parse_quoted(rest: &str) -> std::result::Result<String, String> {
+    let inner = rest
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .filter(|_| rest.len() >= 2)
+        .ok_or_else(|| format!("type: expected \"TEXT\", got {rest:?}"))?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(e @ ('"' | '\\')) => out.push(e),
+                other => return Err(format!("type: unknown escape \\{other:?}")),
+            },
+            '"' => return Err("type: an unescaped \" inside the text".to_string()),
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
 fn parse_command(text: &str) -> std::result::Result<Command, String> {
+    if let Some(rest) = text.strip_prefix("type") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_quoted(rest.trim()).map(Command::Type);
+        }
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     let (name, args) = words.split_first().expect("non-empty line");
     let num = |i: usize, what: &str| -> std::result::Result<u64, String> {
@@ -287,6 +323,14 @@ fn parse_command(text: &str) -> std::result::Result<Command, String> {
                     .parse()
                     .map_err(|_| format!("scroll: bad dy {:?}", args[2]))?,
             }
+        }
+        "appearance" => {
+            arity(1, 1)?;
+            Command::Appearance(match args[0] {
+                "dark" => true,
+                "light" => false,
+                other => return Err(format!("appearance: {other:?} is not dark or light")),
+            })
         }
         "dkey" => {
             arity(1, 1)?;
@@ -595,6 +639,26 @@ impl<'a> Runner<'a> {
                 self.input_begins();
                 self.send(PointerEvent::DeskKey { key, mods })?;
             }
+            Command::Appearance(dark) => {
+                self.input_begins();
+                self.send(PointerEvent::Appearance { dark })?;
+            }
+            Command::Type(ref text) => {
+                self.input_begins();
+                for c in text.chars() {
+                    let (key, shift) = match c {
+                        ' ' => (DeskKey::Space, false),
+                        c => (DeskKey::Char(c), c.is_uppercase()),
+                    };
+                    let mods = Mods {
+                        shift,
+                        ..Mods::NONE
+                    };
+                    self.send(PointerEvent::DeskKey { key, mods })?;
+                    // About a fast typist's pace, so each key repaints.
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
             Command::Wait(ms) => std::thread::sleep(Duration::from_millis(ms)),
             Command::WaitFrame(ms) => {
                 self.seen = self
@@ -729,6 +793,17 @@ mod tests {
     }
 
     #[test]
+    fn type_takes_quoted_text_with_escapes() {
+        assert_eq!(one(r#"type "gam ma""#), Command::Type("gam ma".into()));
+        assert_eq!(
+            one(r#"type "say \"hi\" \\o/""#),
+            Command::Type(r#"say "hi" \o/"#.into())
+        );
+        assert!(error("type gamma").contains("expected"));
+        assert!(error(r#"type "a"b""#).contains("unescaped"));
+    }
+
+    #[test]
     fn parses_every_command() {
         assert_eq!(one("tap 10 20"), Command::Tap { x: 10, y: 20 });
         assert_eq!(
@@ -806,6 +881,8 @@ mod tests {
         assert_eq!(one("quit"), Command::Quit);
         assert_eq!(one("rclick 5 6"), Command::RightClick { x: 5, y: 6 });
         assert_eq!(one("hover 5 6"), Command::Hover { x: 5, y: 6 });
+        assert_eq!(one("appearance dark"), Command::Appearance(true));
+        assert_eq!(one("appearance light"), Command::Appearance(false));
         assert_eq!(
             one("scroll 5 6 -120"),
             Command::Scroll {

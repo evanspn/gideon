@@ -86,7 +86,7 @@ pub fn read_cbz_entries(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
         let mut entry = archive.by_index(i)?;
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf)?;
-        entries.push((entry.name().to_string(), buf));
+        entries.push((entry.name()?.into_owned(), buf));
     }
     Ok(entries)
 }
