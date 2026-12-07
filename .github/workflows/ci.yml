@@ -36,8 +36,8 @@ jobs:
       shell: ${{ steps.filter.outputs.shell }}
       web: ${{ steps.filter.outputs.web }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
@@ -72,7 +72,7 @@ jobs:
     timeout-minutes: 8
     needs: changes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.code == 'true'
       - uses: dtolnay/rust-toolchain@stable
         if: needs.changes.outputs.code == 'true'
@@ -97,7 +97,7 @@ jobs:
     timeout-minutes: 12
     needs: changes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.code == 'true'
       - uses: dtolnay/rust-toolchain@stable
         if: needs.changes.outputs.code == 'true'
@@ -117,7 +117,7 @@ jobs:
     timeout-minutes: 8
     needs: changes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.code == 'true'
       - uses: dtolnay/rust-toolchain@stable
         if: needs.changes.outputs.code == 'true'
@@ -150,7 +150,7 @@ jobs:
     timeout-minutes: 25
     needs: changes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.code == 'true'
       - uses: dtolnay/rust-toolchain@stable
         if: needs.changes.outputs.code == 'true'
@@ -196,19 +196,19 @@ jobs:
       - name: Smoke-test the .dmg
         if: needs.changes.outputs.code == 'true'
         run: ci/desktop-smoke.sh "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.dmg" "$RUNNER_TEMP/desktop-smoke"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure() && needs.changes.outputs.code == 'true'
         with:
           name: desktop-smoke
           path: ${{ runner.temp }}/desktop-smoke
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.changes.outputs.code == 'true'
         with:
           name: gideon-desktop-macos-arm64
           path: ${{ runner.temp }}/dist/gideon-desktop-macos-arm64.zip
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.changes.outputs.code == 'true'
         with:
           name: gideon-desktop-macos-arm64-dmg
@@ -222,7 +222,7 @@ jobs:
     timeout-minutes: 5
     needs: changes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.shell == 'true'
       # No apt install for shellcheck: the ubuntu-latest image ships it, and
       # fetching it anyway made this job the flakiest thing in CI — three runs
@@ -258,9 +258,9 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.web == 'true'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: needs.changes.outputs.web == 'true'
         with:
           node-version: 22
@@ -291,7 +291,7 @@ jobs:
     timeout-minutes: 15
     needs: changes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.code == 'true'
       - uses: dtolnay/rust-toolchain@stable
         if: needs.changes.outputs.code == 'true'

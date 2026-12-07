@@ -40,7 +40,7 @@ jobs:
       VERCEL_ORG_ID: team_SCwtDjn6cIEwuPLDC4gQBptq
       VERCEL_PROJECT_ID: prj_Rwpku6dDxEC75ApmdsiAkjP1K7j1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check the deploy token
         id: guard
