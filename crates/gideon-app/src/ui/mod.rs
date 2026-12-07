@@ -2038,6 +2038,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             // A lamp adjustment in progress shortens the wait to its next
             // due write (see `light_wait`), and every return from the wait
             // ticks it, so the final level lands without another event.
+            //
+            // A ⌘ shortcut that ended a desktop reading session is handled
+            // first, now that the window is back.
+            if let Some((key, mods)) = self.desk.as_mut().and_then(|d| d.pending_key.take()) {
+                match self.desk_key(key, mods) {
+                    Ok(Flow::Quit(exit)) => return Ok(exit),
+                    Ok(Flow::Continue) => {}
+                    Err(e) => self.show_error(&e)?,
+                }
+                continue;
+            }
             let event = if self.sleeper.is_some() {
                 let mut idle_since = std::time::Instant::now();
                 loop {
@@ -6763,6 +6774,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         key: &str,
         next_available: bool,
     ) -> Result<ReaderOutcome> {
+        // The desktop layout reads in the window, not on a panel.
+        if self.desk.is_some() {
+            return self.run_desk_reader(path, key, next_available);
+        }
         let doc =
             CbzDocument::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
         let progress_file = progress_path(&self.library_dir);

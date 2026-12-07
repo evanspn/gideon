@@ -31,6 +31,7 @@ use gideon_render::text::{draw_text, measure_text};
 
 use super::*;
 
+pub(super) mod reader;
 pub(super) mod today;
 
 /// Toolbar height, in points.
@@ -522,6 +523,9 @@ pub(super) struct DeskState {
     scroll_carry: i32,
     /// Manga series and books, for the sidebar counts.
     counts: (usize, usize),
+    /// A ⌘ shortcut that ended a reading session, to be handled by the
+    /// window once the Library is back.
+    pub pending_key: Option<(DeskKey, Mods)>,
 }
 
 impl DeskState {
@@ -544,6 +548,7 @@ impl DeskState {
             last_click: None,
             scroll_carry: 0,
             counts: (0, 0),
+            pending_key: None,
         }
     }
 
@@ -551,6 +556,68 @@ impl DeskState {
         self.scale_probe
             .as_ref()
             .map_or(self.scale, |probe| probe())
+    }
+}
+
+/// The desktop layout's own preferences, beside `settings.json` in
+/// `desktop.json`: things only a Mac window has (a spread, a reading
+/// direction chosen per series, book columns). The Kobo never reads it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct DeskPrefs {
+    /// "spread" (two pages when the window is wide) or "single".
+    pub page_layout: String,
+    /// The reading direction for a series whose chapters do not say:
+    /// "ltr" or "rtl".
+    pub direction: String,
+    /// Series set to a direction of their own (series key → right to left).
+    pub rtl_series: std::collections::BTreeMap<String, bool>,
+    /// Books: "two" columns when the window is wide, or "one".
+    pub book_columns: String,
+}
+
+impl Default for DeskPrefs {
+    fn default() -> Self {
+        Self {
+            page_layout: "spread".to_string(),
+            direction: "ltr".to_string(),
+            rtl_series: Default::default(),
+            book_columns: "two".to_string(),
+        }
+    }
+}
+
+impl DeskPrefs {
+    const FILE: &'static str = "desktop.json";
+
+    pub fn load(dir: Option<&Path>) -> Self {
+        dir.and_then(|d| std::fs::read_to_string(d.join(Self::FILE)).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: Option<&Path>) {
+        let Some(dir) = dir else {
+            return;
+        };
+        let result = std::fs::create_dir_all(dir).and_then(|_| {
+            std::fs::write(
+                dir.join(Self::FILE),
+                serde_json::to_string_pretty(self).unwrap_or_default(),
+            )
+        });
+        if let Err(e) = result {
+            eprintln!("gideon: couldn't save the desktop preferences: {e}");
+        }
+    }
+
+    /// Right to left for `series`: its own setting, else what its chapter
+    /// says (`manga_rtl`, from ComicInfo), else the default.
+    pub fn rtl_for(&self, series: &str, manga_rtl: bool) -> bool {
+        self.rtl_series
+            .get(series)
+            .copied()
+            .unwrap_or(manga_rtl || self.direction == "rtl")
     }
 }
 

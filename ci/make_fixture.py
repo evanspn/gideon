@@ -66,6 +66,88 @@ def png_rgb(width: int, height: int, top: tuple, bottom: tuple, band: tuple) -> 
     )
 
 
+def png_panels(width: int, height: int, panels: list, seed: int) -> bytes:
+    """A comic page: white paper with black-bordered flat-colour panels.
+    `panels` is a list of (x0, y0, x1, y1) fractions of the page."""
+    palette = [(232, 214, 180), (200, 120, 60), (214, 200, 228), (168, 196, 160),
+               (184, 204, 226), (232, 200, 168), (150, 170, 200), (220, 170, 150)]
+    border = max(2, width // 120)
+    rects = []
+    for i, (fx0, fy0, fx1, fy1) in enumerate(panels):
+        rects.append((int(fx0 * width), int(fy0 * height), int(fx1 * width), int(fy1 * height),
+                      palette[(i + seed) % len(palette)]))
+    white = bytes((255, 255, 255))
+    black = bytes((20, 20, 20))
+    rows = []
+    for y in range(height):
+        row = bytearray(white * width)
+        for (x0, y0, x1, y1, c) in rects:
+            if y0 <= y < y1:
+                if y < y0 + border or y >= y1 - border:
+                    row[x0 * 3:x1 * 3] = black * (x1 - x0)
+                else:
+                    row[x0 * 3:x1 * 3] = black * border + bytes(c) * (x1 - x0 - 2 * border) + black * border
+        rows.append(b"\x00" + bytes(row))
+    raw = b"".join(rows)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+# Four page layouts, the way a chapter's pages vary.
+PANEL_LAYOUTS = [
+    [(0.05, 0.04, 0.95, 0.40), (0.05, 0.42, 0.49, 0.70), (0.51, 0.42, 0.95, 0.70), (0.05, 0.72, 0.95, 0.96)],
+    [(0.05, 0.04, 0.55, 0.96), (0.57, 0.04, 0.95, 0.50), (0.57, 0.52, 0.95, 0.96)],
+    [(0.05, 0.04, 0.95, 0.30), (0.05, 0.32, 0.95, 0.62), (0.05, 0.64, 0.49, 0.96), (0.51, 0.64, 0.95, 0.96)],
+    [(0.05, 0.04, 0.49, 0.48), (0.51, 0.04, 0.95, 0.48), (0.05, 0.50, 0.95, 0.96)],
+]
+
+# The first chapter of a public-domain novel (Lewis Carroll, 1865), so the
+# book reader has real paragraphs to set.
+ALICE = [
+    "Alice was beginning to get very tired of sitting by her sister on the bank, and of having "
+    "nothing to do: once or twice she had peeped into the book her sister was reading, but it had "
+    "no pictures or conversations in it, \u201cand what is the use of a book,\u201d thought Alice "
+    "\u201cwithout pictures or conversations?\u201d",
+    "So she was considering in her own mind (as well as she could, for the hot day made her feel "
+    "very sleepy and stupid), whether the pleasure of making a daisy-chain would be worth the "
+    "trouble of getting up and picking the daisies, when suddenly a White Rabbit with pink eyes "
+    "ran close by her.",
+    "There was nothing so very remarkable in that; nor did Alice think it so very much out of the "
+    "way to hear the Rabbit say to itself, \u201cOh dear! Oh dear! I shall be late!\u201d (when she "
+    "thought it over afterwards, it occurred to her that she ought to have wondered at this, but "
+    "at the time it all seemed quite natural); but when the Rabbit actually took a watch out of "
+    "its waistcoat-pocket, and looked at it, and then hurried on, Alice started to her feet.",
+    "In another moment down went Alice after it, never once considering how in the world she was "
+    "to get out again.",
+    "The rabbit-hole went straight on like a tunnel for some way, and then dipped suddenly down, "
+    "so suddenly that Alice had not a moment to think about stopping herself before she found "
+    "herself falling down a very deep well.",
+    "Either the well was very deep, or she fell very slowly, for she had plenty of time as she "
+    "went down to look about her and to wonder what was going to happen next. First, she tried to "
+    "look down and make out what she was coming to, but it was too dark to see anything; then she "
+    "looked at the sides of the well, and noticed that they were filled with cupboards and "
+    "book-shelves; here and there she saw maps and pictures hung upon pegs.",
+    "She took down a jar from one of the shelves as she passed; it was labelled "
+    "\u201cORANGE MARMALADE\u201d, but to her great disappointment it was empty: she did not like to "
+    "drop the jar for fear of killing somebody underneath, so managed to put it into one of the "
+    "cupboards as she fell past it.",
+    "\u201cWell!\u201d thought Alice to herself, \u201cafter such a fall as this, I shall think nothing "
+    "of tumbling down stairs! How brave they\u2019ll all think me at home! Why, I wouldn\u2019t say "
+    "anything about it, even if I fell off the top of the house!\u201d (Which was very likely true.)",
+    "Down, down, down. Would the fall never come to an end? \u201cI wonder how many miles I\u2019ve "
+    "fallen by this time?\u201d she said aloud. \u201cI must be getting somewhere near the centre of "
+    "the earth.\u201d",
+]
+
 # (directory, chapters, read through, status, score, genres, cover colours)
 RICH_SERIES = [
     ("Harbor Lights", 12, 9, "Publishing", 8.61, ["Drama", "Slice of Life"],
@@ -91,7 +173,7 @@ RICH_BOOKS = [
 ]
 
 
-def epub(path: str, title: str, author: str, cover: bytes = b"") -> None:
+def epub(path: str, title: str, author: str, cover: bytes = b"", paragraphs: list = ()) -> None:
     container = (
         '<?xml version="1.0"?><container version="1.0" '
         'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
@@ -122,7 +204,9 @@ def epub(path: str, title: str, author: str, cover: bytes = b"") -> None:
         z.writestr("META-INF/container.xml", container)
         z.writestr("OEBPS/content.opf", opf)
         z.writestr("OEBPS/nav.xhtml", nav)
-        z.writestr("OEBPS/ch1.xhtml", f"<html><body><h1>{title}</h1><p>Chapter one.</p></body></html>")
+        body = "".join(f"<p>{p}</p>" for p in paragraphs) or "<p>Chapter one.</p>"
+        heading = "Chapter I. Down the Rabbit-Hole" if paragraphs else title
+        z.writestr("OEBPS/ch1.xhtml", f"<html><body><h1>{heading}</h1>{body}</body></html>")
         if cover:
             z.writestr("OEBPS/Images/cover.png", cover)
 
@@ -136,13 +220,17 @@ def rich(out_dir: str) -> None:
         series_dir = os.path.join(out_dir, name)
         os.makedirs(series_dir, exist_ok=True)
         cover = png_rgb(200, 300, top, bottom, band)
+        pages = [png_panels(300, 450, layout, n + i) for i, layout in enumerate(PANEL_LAYOUTS)]
         downloaded = {}
         for ch in range(1, chapters + 1):
             file = f"Chapter {ch}.cbz"
             with zipfile.ZipFile(os.path.join(series_dir, file), "w") as z:
-                z.writestr("001.png", cover if ch == 1 else png(60, 90, 200))
+                if name == "Glasswing":
+                    # A right-to-left manga, as its ComicInfo says.
+                    z.writestr("ComicInfo.xml", "<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>")
+                z.writestr("001.png", cover if ch == 1 else pages[ch % len(pages)])
                 for page in range(2, 15):
-                    z.writestr(f"{page:03}.png", png(60, 90, 230))
+                    z.writestr(f"{page:03}.png", pages[(page + ch) % len(pages)])
             downloaded[f"ch-{ch}"] = file
             key = f"{name}/{file}"
             # Chapters before `read` are finished; `read` itself is part-way.
@@ -181,7 +269,8 @@ def rich(out_dir: str) -> None:
         os.makedirs(d, exist_ok=True)
         light = tuple(min(255, c + 150) for c in color)
         name = title.lower().replace(" ", "-") + ".epub"
-        epub(os.path.join(d, name), title, author, png_rgb(200, 300, color, light, (240, 240, 230)))
+        epub(os.path.join(d, name), title, author, png_rgb(200, 300, color, light, (240, 240, 230)),
+             ALICE * 3 if i == 0 else ())
         if i == 0:
             places[f"{author}/{name}"] = {
                 "chapter": 0, "block": 3, "line": 0, "chapters": 1, "updated_at": now - 7_200,
