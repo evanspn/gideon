@@ -45,10 +45,15 @@ expect-pixel 540 99 #ffffff 8
 
 # Again, and Return downloads: the feed's .dmg is unreachable, and the
 # failure is a message, an alert sheet of its own with an accent OK.
+# The progress sheet shows until the failure does (DNS for the .invalid
+# host can be slow): wait for the OK button where Cancel was.
 dkey cmd+alt+shift+ctrl+u
 wait-frame 10000
 dkey enter
-wait 3000
+wait-frame
+expect-pixel 845 150 #ffffff 8
+wait-pixel 845 150 #a85f38 8 60000
+wait 300
 shot download-failed.png
 expect-pixel 700 46 #a85f38 8
 expect-pixel 100 600 #999999 8
