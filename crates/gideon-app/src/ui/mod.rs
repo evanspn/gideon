@@ -2720,6 +2720,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // - Offline (or no source link, or the fetch fails): show what's on
         //   disk. Crucially we do NOT try to bring Wi-Fi up here — viewing your
         //   downloads must never be blocked by the UI attempting to connect.
+        //
+        // When MyAnimeList says you're past every chapter on the device, say
+        // where to pick up while the list loads — that list is where the next
+        // chapter gets downloaded.
+        if let Some(hint) = crate::sync::mal_continue_hint(&self.library_dir, series_dir) {
+            self.show_status(&[&hint, "Opening the chapter list…"])?;
+        }
         if self.is_online() {
             let index = gideon_core::SeriesIndex::load(&self.library_dir);
             if let Some(origin) = index.get(series_dir) {
@@ -12536,6 +12543,10 @@ fn record_chapter_in_index(
         eprintln!("gideon: couldn't save the series index: {e}");
     }
     drop(_g);
+    // Already matched to MyAnimeList (a later chapter of a known series):
+    // mark what MAL says is read and point "continue" past it. Local and
+    // cached — never blocks the download, never writes to MAL.
+    crate::sync::apply_cached_mal(library_dir, &dir);
     // Best-effort, and only queued: the lookup runs on the metadata thread,
     // never in front of the next chapter of a batch (a blackholed MyAnimeList
     // used to hold the batch here for ~90 s). It no-ops when offline, when the

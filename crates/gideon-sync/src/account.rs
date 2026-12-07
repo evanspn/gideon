@@ -119,6 +119,7 @@ impl Account {
             // never reach the new account's list.
             let _ = std::fs::remove_file(self.dir.join(crate::mal::QUEUE_FILE));
             let _ = std::fs::remove_file(self.dir.join(crate::mal::STATE_FILE));
+            let _ = std::fs::remove_file(self.dir.join(crate::mal::LIST_FILE));
         }
         self.write_owner(&session.email)?;
         self.save_session(&session)?;
@@ -348,14 +349,92 @@ impl Account {
     /// match and no override — sync through gideon's own sync only.
     pub fn mal_series(&self) -> Vec<(SeriesChapters, Option<u32>)> {
         let library = self.library_dir();
-        SeriesIndex::load(&library)
+        let index = SeriesIndex::load(&library);
+        let matches = self.mal_state().matches;
+        let dirs: std::collections::BTreeSet<&str> = index
             .iter()
-            .filter_map(|(dir, r)| {
-                let mal_id = r.mal_id()?;
-                let total = r.meta.as_ref().and_then(|m| m.total_chapters);
-                Some((series_chapters(&library, dir, mal_id)?, total))
-            })
+            .map(|(d, _)| d)
+            .chain(matches.keys().map(String::as_str))
+            .collect();
+        dirs.into_iter()
+            .filter_map(|dir| self.mapped_series(&library, &index, &matches, dir))
             .collect()
+    }
+
+    /// One series' MAL id and chapters, if it has an id. Precedence: this
+    /// device's own override (`gideon mal-link`), then the user's pick on the
+    /// web, then the device's metadata match, then the web's automatic match.
+    fn mapped_series(
+        &self,
+        library: &Path,
+        index: &SeriesIndex,
+        matches: &BTreeMap<String, crate::mal::ServerMatch>,
+        dir: &str,
+    ) -> Option<(SeriesChapters, Option<u32>)> {
+        let r = index.get(dir);
+        let server = matches.get(dir);
+        let mal_id = match (r.and_then(|r| r.mal_override), server) {
+            (Some(0), _) => None,
+            (Some(id), _) => Some(id),
+            (None, Some(m)) if m.user => m.mal_id,
+            _ => r
+                .and_then(|r| r.meta.as_ref().and_then(|m| m.mal_id))
+                .or(server.and_then(|m| m.mal_id)),
+        }?;
+        let total = r.and_then(|r| r.meta.as_ref().and_then(|m| m.total_chapters));
+        Some((series_chapters(library, dir, mal_id)?, total))
+    }
+
+    /// Bring one series level with the last pulled MAL list, locally and
+    /// without the network — for the moment a series arrives on the device
+    /// (download, sideload, Send to Kobo) or gains its MAL id. Marks chapters
+    /// up to MAL's count read and moves "continue" past them. Never queues
+    /// anything for MAL: arriving on a device is not reading. A no-op when
+    /// signed out, unmapped, or MAL doesn't list the series.
+    pub fn apply_cached_mal(
+        &self,
+        series_dir: &str,
+        page_count: &mut dyn FnMut(&Path) -> Option<usize>,
+    ) -> crate::mal::ApplyReport {
+        if !self.is_signed_in() {
+            return Default::default();
+        }
+        let library = self.library_dir();
+        let index = SeriesIndex::load(&library);
+        let matches = self.mal_state().matches;
+        let Some((series, _)) = self.mapped_series(&library, &index, &matches, series_dir) else {
+            return Default::default();
+        };
+        let entries = crate::mal::load_list(&self.dir.join(crate::mal::LIST_FILE));
+        let pending = MalQueue::load(&self.mal_queue_path()).ids();
+        ProgressStore::modify(&self.progress_path(), |store| {
+            let r = crate::mal::apply_mal(store, &[series], &entries, &pending, &mut |key| {
+                page_count(&library.join(key))
+            });
+            (r.changed(), r)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Where MAL says to pick a series up when that chapter isn't on the
+    /// device: `Some((chapter number, completed))` when MAL's next chapter
+    /// (or, for a completed series, any) isn't among the downloaded files.
+    pub fn mal_continue_hint(&self, series_dir: &str) -> Option<(f32, bool)> {
+        let library = self.library_dir();
+        let index = SeriesIndex::load(&library);
+        let matches = self.mal_state().matches;
+        let (series, _) = self.mapped_series(&library, &index, &matches, series_dir)?;
+        let entries = crate::mal::load_list(&self.dir.join(crate::mal::LIST_FILE));
+        let entry = entries.iter().find(|e| e.mal_id == series.mal_id)?;
+        if entry.status == "completed" {
+            return None; // everything here is read; it opens at the last chapter
+        }
+        let next = entry.chapters_read as f32 + 1.0;
+        let have = series
+            .chapters
+            .iter()
+            .any(|(_, n)| *n > entry.chapters_read as f32);
+        (!have && entry.chapters_read > 0).then_some((next, false))
     }
 
     /// Record a change to `chapter_key`'s progress for MyAnimeList. `before`
@@ -387,16 +466,12 @@ impl Account {
         }
         let series_dir = chapter_key.split('/').next().unwrap_or(chapter_key);
         let library = self.library_dir();
-        let Some(r) = SeriesIndex::load(&library).get(series_dir).cloned() else {
+        let index = SeriesIndex::load(&library);
+        let matches = self.mal_state().matches;
+        let Some((series, total)) = self.mapped_series(&library, &index, &matches, series_dir)
+        else {
             return;
         };
-        let Some(mal_id) = r.mal_id() else {
-            return;
-        };
-        let Some(series) = series_chapters(&library, series_dir, mal_id) else {
-            return;
-        };
-        let total = r.meta.as_ref().and_then(|m| m.total_chapters);
         if let Some(update) = crate::mal::update_for(&store, &series, total, now, unread) {
             let _ = MalQueue::modify(&self.mal_queue_path(), |q| q.enqueue(update));
         }
@@ -499,7 +574,19 @@ impl Account {
             ..MalOutcome::default()
         };
         if let Some(entries) = &report.entries {
-            let plain: Vec<SeriesChapters> = series.into_iter().map(|(s, _)| s).collect();
+            // Keep the list for series that arrive offline, and the account's
+            // matches for mapping; then map again so a match that just
+            // arrived applies in this same run.
+            let _ = crate::mal::save_list(&self.dir.join(crate::mal::LIST_FILE), entries);
+            state.matches = report
+                .matches
+                .iter()
+                .map(|m| (m.series.clone(), m.clone()))
+                .collect();
+            state.save(&state_path).ok();
+            let _ = series;
+            let plain: Vec<SeriesChapters> =
+                self.mal_series().into_iter().map(|(s, _)| s).collect();
             let still_pending = MalQueue::load(&queue_path).ids();
             let applied = ProgressStore::modify(&self.progress_path(), |store| {
                 let r = crate::mal::apply_mal(store, &plain, entries, &still_pending, &mut |key| {
@@ -621,6 +708,175 @@ mod tests {
         store.merge_save(&acct.progress_path()).unwrap();
         acct.note_chapter(key, before, 100, false);
         before
+    }
+
+    /// Add a just-downloaded series `dir` with chapters numbered `nums`,
+    /// matched to MAL id `mal_id`.
+    fn download(lib: &Path, dir: &str, nums: &[&str], mal_id: Option<u32>) {
+        std::fs::create_dir_all(lib.join(dir)).unwrap();
+        for n in nums {
+            std::fs::write(lib.join(dir).join(format!("Chapter {n}.cbz")), b"").unwrap();
+        }
+        let mut index = SeriesIndex::load(lib);
+        index.record(
+            dir,
+            gideon_core::SeriesRef {
+                manga_title: dir.into(),
+                meta: mal_id.map(|id| gideon_core::SeriesMeta {
+                    score: Some(8.0),
+                    mal_id: Some(id),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        index.save(lib).unwrap();
+    }
+
+    fn cached_list(acct: &Account, entries: &[(u32, u32, &str)]) {
+        let list: Vec<crate::mal::MalEntry> = entries
+            .iter()
+            .map(|(id, n, status)| crate::mal::MalEntry {
+                mal_id: *id,
+                title: String::new(),
+                chapters_read: *n,
+                status: (*status).into(),
+                score: 0,
+            })
+            .collect();
+        crate::mal::save_list(&acct.dir.join(crate::mal::LIST_FILE), &list).unwrap();
+    }
+
+    fn ten_pages(_: &Path) -> Option<usize> {
+        Some(10)
+    }
+
+    fn nums(range: std::ops::RangeInclusive<u32>) -> Vec<String> {
+        range.map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn downloading_a_series_mal_has_at_12_opens_chapter_13() {
+        let (lib, acct) = mal_library();
+        let n = nums(1..=15);
+        let refs: Vec<&str> = n.iter().map(String::as_str).collect();
+        download(lib.path(), "Big", &refs, Some(50));
+        cached_list(&acct, &[(50, 12, "reading")]);
+        let r = acct.apply_cached_mal("Big", &mut ten_pages);
+        assert_eq!(r.raised, 12);
+        let store = ProgressStore::load(&acct.progress_path()).unwrap();
+        assert_eq!(store.last_opened("Big"), Some("Big/Chapter 13.cbz"));
+        assert!(store.get("Big/Chapter 12.cbz").unwrap().is_finished());
+        assert_eq!(store.get("Big/Chapter 13.cbz").unwrap().current_page, 0);
+        assert_eq!(
+            acct.mal_pending(),
+            0,
+            "arriving on a device never writes to MAL"
+        );
+    }
+
+    #[test]
+    fn a_series_completed_on_mal_arrives_read_at_its_last_chapter() {
+        let (lib, acct) = mal_library();
+        download(lib.path(), "Done", &["1", "2", "3"], Some(51));
+        cached_list(&acct, &[(51, 3, "completed")]);
+        acct.apply_cached_mal("Done", &mut ten_pages);
+        let store = ProgressStore::load(&acct.progress_path()).unwrap();
+        assert!(store.get("Done/Chapter 3.cbz").unwrap().is_finished());
+        assert_eq!(store.last_opened("Done"), Some("Done/Chapter 3.cbz"));
+        assert_eq!(acct.mal_continue_hint("Done"), None);
+    }
+
+    #[test]
+    fn a_series_without_a_mal_match_is_left_alone() {
+        let (lib, acct) = mal_library();
+        download(lib.path(), "Nobody", &["1", "2"], None);
+        cached_list(&acct, &[(50, 12, "reading")]);
+        let r = acct.apply_cached_mal("Nobody", &mut ten_pages);
+        assert!(!r.changed());
+        assert!(ProgressStore::load(&acct.progress_path())
+            .unwrap()
+            .get("Nobody/Chapter 1.cbz")
+            .is_none());
+    }
+
+    #[test]
+    fn offline_uses_the_cached_list_then_a_fresh_one_corrects_it() {
+        let (lib, acct) = mal_library();
+        let n = nums(1..=20);
+        let refs: Vec<&str> = n.iter().map(String::as_str).collect();
+        download(lib.path(), "Big", &refs, Some(50));
+        cached_list(&acct, &[(50, 12, "reading")]); // what the last sync saw
+        acct.apply_cached_mal("Big", &mut ten_pages);
+        // Back online: the pull says another device got to 15.
+        cached_list(&acct, &[(50, 15, "reading")]);
+        acct.apply_cached_mal("Big", &mut ten_pages);
+        let store = ProgressStore::load(&acct.progress_path()).unwrap();
+        assert_eq!(store.last_opened("Big"), Some("Big/Chapter 16.cbz"));
+    }
+
+    #[test]
+    fn decimal_chapters_from_the_source_map_by_their_numbers() {
+        let (lib, acct) = mal_library();
+        download(lib.path(), "Dec", &["9", "10", "10.5", "11"], Some(52));
+        cached_list(&acct, &[(52, 10, "reading")]);
+        acct.apply_cached_mal("Dec", &mut ten_pages);
+        let store = ProgressStore::load(&acct.progress_path()).unwrap();
+        assert!(store.get("Dec/Chapter 10.cbz").unwrap().is_finished());
+        assert_eq!(store.last_opened("Dec"), Some("Dec/Chapter 10.5.cbz"));
+    }
+
+    #[test]
+    fn a_partial_download_past_mal_says_where_to_continue() {
+        let (lib, acct) = mal_library();
+        // Only chapters 1-5 downloaded; MAL is at 12.
+        download(lib.path(), "Part", &["1", "2", "3", "4", "5"], Some(53));
+        cached_list(&acct, &[(53, 12, "reading")]);
+        acct.apply_cached_mal("Part", &mut ten_pages);
+        assert_eq!(acct.mal_continue_hint("Part"), Some((13.0, false)));
+        // Once 13 is on the device there's nothing to hint.
+        download(lib.path(), "Part", &["13"], Some(53));
+        assert_eq!(acct.mal_continue_hint("Part"), None);
+    }
+
+    #[test]
+    fn the_users_web_pick_beats_the_devices_match() {
+        let (_lib, acct) = mal_library();
+        let mut state = acct.mal_state();
+        state.matches.insert(
+            "Matched".into(),
+            crate::mal::ServerMatch {
+                series: "Matched".into(),
+                mal_id: Some(77),
+                user: true,
+            },
+        );
+        state.matches.insert(
+            "Unmatched".into(),
+            crate::mal::ServerMatch {
+                series: "Unmatched".into(),
+                mal_id: Some(88),
+                user: false,
+            },
+        );
+        state.save(&acct.mal_state_path()).unwrap();
+        let ids: BTreeMap<String, u32> = acct
+            .mal_series()
+            .into_iter()
+            .map(|(s, _)| (s.series_dir, s.mal_id))
+            .collect();
+        assert_eq!(
+            ids.get("Matched"),
+            Some(&77),
+            "a web pick wins over the device match"
+        );
+        assert_eq!(ids.get("Unmatched"), Some(&88), "an auto match fills a gap");
+        assert_eq!(
+            ids.get("Pinned"),
+            Some(&7),
+            "the device's own override still wins"
+        );
+        assert_eq!(ids.get("OptedOut"), None);
     }
 
     #[test]

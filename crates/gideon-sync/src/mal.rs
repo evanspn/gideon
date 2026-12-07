@@ -194,6 +194,24 @@ pub enum MalError {
 pub trait MalTransport {
     fn push(&self, updates: &[MalUpdate]) -> Result<Vec<PushResult>, MalError>;
     fn pull(&self) -> Result<Vec<MalEntry>, MalError>;
+    /// The per-series matches that came with the last successful pull (see
+    /// [`ServerMatch`]); empty when the transport has none.
+    fn matches(&self) -> Vec<ServerMatch> {
+        Vec::new()
+    }
+}
+
+/// A series ↔ MyAnimeList match the user's account keeps server-side
+/// (`mal_matches`): confirmed on the web — by the user's own pick
+/// (`user`) or a confident automatic match (`auto`) — and shared by every
+/// device so a series maps the same everywhere. `mal_id: None` is the user
+/// saying "not on MyAnimeList".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerMatch {
+    pub series: String,
+    pub mal_id: Option<u32>,
+    #[serde(default)]
+    pub user: bool,
 }
 
 /// What one [`reconcile`] did.
@@ -207,6 +225,8 @@ pub struct ReconcileReport {
     pub retry: usize,
     /// The authoritative MAL list, when the pull succeeded.
     pub entries: Option<Vec<MalEntry>>,
+    /// Per-series matches that came with it.
+    pub matches: Vec<ServerMatch>,
     /// Why the run stopped short, if it did. A push failure means no pull
     /// happened (push-then-pull is the order, always).
     pub error: Option<MalError>,
@@ -247,7 +267,10 @@ pub fn reconcile<T: MalTransport>(transport: &T, pending: &[MalUpdate]) -> Recon
         }
     }
     match transport.pull() {
-        Ok(entries) => report.entries = Some(entries),
+        Ok(entries) => {
+            report.entries = Some(entries);
+            report.matches = transport.matches();
+        }
         Err(e) => report.error = Some(e),
     }
     report
@@ -317,6 +340,26 @@ pub struct MalState {
     /// `Some(false)` once the server has said this account isn't connected.
     #[serde(default)]
     pub linked: Option<bool>,
+    /// The account's series ↔ MAL matches from the last pull, by series
+    /// directory (see [`ServerMatch`]).
+    #[serde(default)]
+    pub matches: BTreeMap<String, ServerMatch>,
+}
+
+/// The last pulled MAL list, kept beside `progress.json` so a series added
+/// while offline (a download, a sideload, a Send to Kobo) can be brought
+/// level with MAL straight away; the next online sync corrects it.
+pub const LIST_FILE: &str = "mal_list.json";
+
+pub fn load_list(path: &Path) -> Vec<MalEntry> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_list(path: &Path, entries: &[MalEntry]) -> std::io::Result<()> {
+    write_atomic(path, &serde_json::to_vec(entries).unwrap_or_default())
 }
 
 impl MalState {
@@ -464,11 +507,13 @@ pub struct ApplyReport {
     /// Chapters marked unread because MAL is behind (and nothing here was
     /// waiting to tell it otherwise).
     pub lowered: usize,
+    /// Series whose "continue" chapter moved to stay level with MAL.
+    pub continue_moved: usize,
 }
 
 impl ApplyReport {
     pub fn changed(&self) -> bool {
-        self.raised + self.lowered > 0
+        self.raised + self.lowered + self.continue_moved > 0
     }
 }
 
@@ -501,7 +546,14 @@ pub fn apply_mal(
         if pending.contains(&s.mal_id) {
             continue;
         }
-        let read_through = entry.chapters_read as f32;
+        // "completed" on MAL means every chapter here is read, whatever the
+        // count says (MAL's count and the files' numbering can disagree).
+        let completed = entry.status == "completed";
+        let read_through = if completed {
+            f32::INFINITY
+        } else {
+            entry.chapters_read as f32
+        };
         let mut moved = false;
         for (key, number) in &s.chapters {
             let current = store.get(key);
@@ -523,9 +575,27 @@ pub fn apply_mal(
                 moved = true;
             }
         }
-        if moved {
-            if let Some((next, _)) = s.chapters.iter().find(|(_, n)| *n > read_through) {
-                store.set_last_opened(&s.series_dir, next);
+        // "Continue" never sits behind MAL: if it moved, or the synced
+        // position is in a chapter MAL counts as read, it goes to the first
+        // chapter past MAL's count (page 1 unless that chapter already has a
+        // position — a newer synced page there is kept). A completed series
+        // opens at its last chapter.
+        let continue_number = store
+            .last_opened(&s.series_dir)
+            .and_then(|k| s.chapters.iter().find(|(c, _)| c == k))
+            .map(|(_, n)| *n);
+        let behind = continue_number.is_some_and(|n| n <= read_through);
+        if moved || behind {
+            let next = s
+                .chapters
+                .iter()
+                .find(|(_, n)| *n > read_through)
+                .or(if completed { s.chapters.last() } else { None });
+            if let Some((next, _)) = next {
+                if store.last_opened(&s.series_dir) != Some(next.as_str()) {
+                    store.set_last_opened(&s.series_dir, next);
+                    report.continue_moved += 1;
+                }
                 if store.get(next).is_none() {
                     if let Some(total) = page_count(next).filter(|t| *t > 0) {
                         store.update(next, 0, total);
@@ -582,6 +652,7 @@ pub struct SiteTransport {
     url: String,
     access_token: String,
     agent: ureq::Agent,
+    matches: std::cell::RefCell<Vec<ServerMatch>>,
 }
 
 impl SiteTransport {
@@ -595,6 +666,7 @@ impl SiteTransport {
                 .timeout_connect(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(45))
                 .build(),
+            matches: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -683,6 +755,32 @@ pub fn parse_pull(body: &str) -> Result<Vec<MalEntry>, MalError> {
         .collect())
 }
 
+/// The `matches` of a pull response: `[{ series, mal_id, source }]`, where
+/// `source` is "user" or "auto" and `mal_id` may be null. Malformed rows are
+/// dropped; a response without matches (an older site) is an empty list.
+pub fn parse_matches(body: &str) -> Vec<ServerMatch> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    v["matches"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    let series = r["series"].as_str().filter(|s| !s.is_empty())?.to_string();
+                    let mal_id = match &r["mal_id"] {
+                        serde_json::Value::Null => None,
+                        id => Some(u32::try_from(id.as_u64().filter(|n| *n > 0)?).ok()?),
+                    };
+                    Some(ServerMatch {
+                        series,
+                        mal_id,
+                        user: r["source"].as_str() == Some("user"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl MalTransport for SiteTransport {
     fn push(&self, updates: &[MalUpdate]) -> Result<Vec<PushResult>, MalError> {
         let body = call(
@@ -702,7 +800,13 @@ impl MalTransport for SiteTransport {
                 .set("Authorization", &self.bearer())
                 .call(),
         )?;
-        parse_pull(&body)
+        let entries = parse_pull(&body)?;
+        *self.matches.borrow_mut() = parse_matches(&body);
+        Ok(entries)
+    }
+
+    fn matches(&self) -> Vec<ServerMatch> {
+        self.matches.borrow().clone()
     }
 }
 
@@ -1155,6 +1259,97 @@ mod tests {
             local_chapters_read(&store, &s),
             10,
             "10.5 counts as 10 on MAL"
+        );
+    }
+
+    #[test]
+    fn completed_on_mal_reads_everything_and_opens_at_the_last_chapter() {
+        let mut store = ProgressStore::default();
+        let s = [series("A", 1, 4)];
+        let done = MalEntry {
+            status: "completed".into(),
+            ..entry(1, 3) // MAL's count and the files can disagree
+        };
+        let r = apply_mal(&mut store, &s, &[done], &BTreeSet::new(), &mut pages);
+        assert_eq!(r.raised, 4);
+        assert_eq!(store.last_opened("A"), Some("A/Chapter 4.cbz"));
+    }
+
+    #[test]
+    fn continue_never_sits_behind_mal_but_keeps_a_newer_page_past_it() {
+        let mut store = ProgressStore::default();
+        finish(&mut store, "A", 12);
+        // Synced position from another device is back in chapter 9.
+        store.set_last_opened("A", "A/Chapter 9.cbz");
+        let s = [series("A", 1, 15)];
+        apply_mal(
+            &mut store,
+            &s,
+            &[entry(1, 12)],
+            &BTreeSet::new(),
+            &mut pages,
+        );
+        assert_eq!(store.last_opened("A"), Some("A/Chapter 13.cbz"));
+        assert_eq!(store.get("A/Chapter 13.cbz").unwrap().current_page, 0);
+
+        // A position already inside chapter 13 (page 7) is left exactly as is.
+        let mut store = ProgressStore::default();
+        finish(&mut store, "A", 12);
+        store.update("A/Chapter 13.cbz", 6, 20);
+        store.set_last_opened("A", "A/Chapter 13.cbz");
+        let r = apply_mal(
+            &mut store,
+            &s,
+            &[entry(1, 12)],
+            &BTreeSet::new(),
+            &mut pages,
+        );
+        assert!(!r.changed());
+        assert_eq!(store.get("A/Chapter 13.cbz").unwrap().current_page, 6);
+    }
+
+    #[test]
+    fn decimal_chapters_map_by_number_not_position() {
+        let mut store = ProgressStore::default();
+        let s = [SeriesChapters {
+            series_dir: "A".into(),
+            mal_id: 1,
+            chapters: vec![
+                ("A/Chapter 9.cbz".into(), 9.0),
+                ("A/Chapter 10.cbz".into(), 10.0),
+                ("A/Chapter 10.5.cbz".into(), 10.5),
+                ("A/Chapter 11.cbz".into(), 11.0),
+            ],
+        }];
+        apply_mal(
+            &mut store,
+            &s,
+            &[entry(1, 10)],
+            &BTreeSet::new(),
+            &mut pages,
+        );
+        assert!(store.get("A/Chapter 10.cbz").unwrap().is_finished());
+        assert!(store
+            .get("A/Chapter 10.5.cbz")
+            .is_some_and(|p| !p.is_finished()));
+        assert_eq!(store.last_opened("A"), Some("A/Chapter 10.5.cbz"));
+    }
+
+    #[test]
+    fn matches_ride_along_with_the_pull() {
+        let body = r#"{"linked":true,"entries":[],"matches":[
+            {"series":"Goodnight Punpun","mal_id":4632,"source":"user"},
+            {"series":"Odd","mal_id":null,"source":"user"},
+            {"series":"Berserk","mal_id":2,"source":"auto"},
+            {"series":"","mal_id":3}]}"#;
+        let m = parse_matches(body);
+        assert_eq!(m.len(), 3);
+        assert_eq!((m[0].mal_id, m[0].user), (Some(4632), true));
+        assert_eq!(m[1].mal_id, None);
+        assert!(!m[2].user);
+        assert!(
+            parse_matches(r#"{"entries":[]}"#).is_empty(),
+            "older site: none"
         );
     }
 

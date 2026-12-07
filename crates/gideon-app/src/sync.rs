@@ -392,6 +392,36 @@ pub fn note_chapter(
     }
 }
 
+/// Bring a series that just arrived on this device (download, sideload,
+/// Send to Kobo) or just gained its MyAnimeList id level with MAL, from the
+/// last pulled list — local only, so it works offline and never blocks.
+/// Never writes to MAL. When it found the series mapped, a background sync
+/// follows to check the list is still current.
+pub fn apply_cached_mal(library_dir: &Path, series_dir: &str) {
+    let Some(account) = account(library_dir) else {
+        return;
+    };
+    let mut page_count = |path: &Path| {
+        gideon_core::CbzDocument::open(path)
+            .ok()
+            .map(|d| d.page_count())
+    };
+    let r = account.apply_cached_mal(series_dir, &mut page_count);
+    if r.changed() {
+        eprintln!(
+            "sync: {series_dir} brought level with MyAnimeList ({} chapter(s) marked read)",
+            r.raised
+        );
+    }
+}
+
+/// "Continue at chapter N" when MAL's next chapter of a series isn't on the
+/// device yet; `None` when there's nothing to say.
+pub fn mal_continue_hint(library_dir: &Path, series_dir: &str) -> Option<String> {
+    let (next, _) = account(library_dir)?.mal_continue_hint(series_dir)?;
+    Some(format!("Continue at chapter {next} — not downloaded yet"))
+}
+
 /// The MyAnimeList line for the account screen: when the list last synced
 /// and how many series are waiting to reach it. `None` when signed out.
 pub fn mal_status_line(library_dir: &Path) -> Option<String> {

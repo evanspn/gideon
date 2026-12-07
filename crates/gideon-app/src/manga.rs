@@ -520,7 +520,13 @@ pub(crate) fn cache_series_metadata_locked(
     );
     if let Err(e) = index.save(library) {
         eprintln!("gideon: couldn't save the series index: {e}");
+        return;
     }
+    drop(_g);
+    // The series may have just gained its MyAnimeList id: bring it level
+    // with the user's list (cached; never written back), then refresh.
+    crate::sync::apply_cached_mal(library, series_dir);
+    crate::sync::spawn_sync(library, None);
 }
 
 /// Fill in cached MyAnimeList metadata for series the library already holds.
@@ -603,6 +609,8 @@ pub(crate) fn backfill_series_metadata_locked(
         );
         if index.save(library).is_ok() {
             filled += 1;
+            drop(_g);
+            crate::sync::apply_cached_mal(library, dir);
         }
     }
     filled

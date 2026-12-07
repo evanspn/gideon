@@ -72,16 +72,26 @@ pub fn chapter_number(file_name: &str) -> Option<f32> {
 }
 
 /// Chapter numbers for a series' chapter files, given in natural (reading)
-/// order. Uses the numbers in the names when every file has one and they
-/// strictly increase; otherwise reading order, 1-based.
+/// order. Downloads are named after the source's own chapter number
+/// ("Chapter 10.5"), so a name's number is used as-is — that is what maps
+/// MyAnimeList's "12 read" onto the file numbered 12, not the twelfth file.
+/// An unnumbered file between numbered ones (an extra, an omake) takes its
+/// predecessor's number plus a sliver, so it sorts after it without counting
+/// as a new chapter. Only when no file has a number at all (volumes, odd
+/// sideloads) does the series fall back to reading order, 1-based.
 pub fn chapter_numbers(names_in_order: &[&str]) -> Vec<f32> {
     let parsed: Vec<Option<f32>> = names_in_order.iter().map(|n| chapter_number(n)).collect();
-    let usable = parsed.iter().all(Option::is_some) && parsed.windows(2).all(|w| w[0] < w[1]);
-    if usable {
-        parsed.into_iter().flatten().collect()
-    } else {
-        (1..=names_in_order.len()).map(|n| n as f32).collect()
+    if parsed.iter().all(Option::is_none) {
+        return (1..=names_in_order.len()).map(|n| n as f32).collect();
     }
+    let mut out = Vec::with_capacity(parsed.len());
+    let mut prev = 0.0f32;
+    for p in parsed {
+        let n = p.unwrap_or(prev + 0.01);
+        out.push(n);
+        prev = n;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -111,17 +121,22 @@ mod tests {
     }
 
     #[test]
-    fn series_falls_back_to_reading_order_when_names_disagree() {
+    fn series_numbers_come_from_the_names_even_when_partly_downloaded() {
+        // A partial download: MAL's 12 must be the file numbered 12.
         assert_eq!(
-            chapter_numbers(&["Chapter 1", "Chapter 2", "Chapter 2.5", "Chapter 3"]),
-            vec![1.0, 2.0, 2.5, 3.0]
+            chapter_numbers(&["Chapter 12", "Chapter 13", "Chapter 14"]),
+            vec![12.0, 13.0, 14.0]
         );
-        // One unnumbered file: ordinal for the lot, never a mix.
+        // Decimal chapters keep their place.
         assert_eq!(
-            chapter_numbers(&["Chapter 1", "Extra", "Chapter 3"]),
-            vec![1.0, 2.0, 3.0]
+            chapter_numbers(&["Chapter 10", "Chapter 10.5", "Chapter 11"]),
+            vec![10.0, 10.5, 11.0]
         );
-        // Volumes only: ordinal.
+        // An unnumbered extra rides with its predecessor; it never shifts the rest.
+        let n = chapter_numbers(&["Chapter 1", "Extra", "Chapter 3"]);
+        assert_eq!((n[0], n[2]), (1.0, 3.0));
+        assert!(n[1] > 1.0 && n[1].floor() == 1.0);
+        // Nothing numbered at all: reading order.
         assert_eq!(chapter_numbers(&["vol1", "vol2"]), vec![1.0, 2.0]);
         assert!(chapter_numbers(&[]).is_empty());
     }

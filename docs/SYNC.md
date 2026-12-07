@@ -192,3 +192,39 @@ to MAL (never lowering it), so linking can't mark old reading unread.
 The dashboard no longer pushes to MAL on its own (that would undo a device's
 explicit unread); it shows MAL's counts on the shelf, and keeps "Sync Kobo
 reading" as a manual, never-lowering catch-up.
+
+### Where you continue
+
+- **Page position always syncs**, with no threshold: every page turn goes to
+  Supabase as before (furthest page wins inside a chapter). Only MAL's
+  chapter count waits for the 50% rule.
+- **Latest wins for which chapter**: when a pulled row is newer than the
+  chapter this device last had open in that series, "continue" follows it.
+- **Never behind MAL**: after the MAL pull, a "continue" chapter MAL already
+  counts as read moves to the first chapter past MAL's count, page 1 (a
+  position already inside that chapter is kept). A series completed on MAL
+  is shown read and opens at its last chapter.
+
+### A series arriving on a device
+
+When a series lands on a device (source download, sideload, Send to Kobo) or
+gains its MAL id, it is brought level with the last pulled MAL list
+(`mal_list.json`, beside `progress.json`): chapters up to MAL's count are
+marked read and "continue" points past them. This is local, so it works
+offline and never blocks; the next online sync corrects it. It never writes
+to MAL. Chapters map by the source's own numbers in the file names
+("Chapter 10.5"), so a partial download maps correctly; only an unnumbered
+series falls back to reading order. If MAL's next chapter isn't downloaded,
+opening the series says "Continue at chapter N — not downloaded yet" over the
+chapter list it is downloaded from.
+
+### Matching series to MAL
+
+Matches are kept per account in `mal_matches` (migration 0008) and come with
+every pull. Precedence on a device: its own `gideon mal-link` override, then
+the user's pick on the web ("Match on MyAnimeList"), then the device's
+metadata match, then the web's automatic match. Matching compares every title
+MAL has (main, English, Japanese, synonyms), ignores case, punctuation,
+spacing ("BloodCovered"), a leading "The" and "½"/"1_2", uses an author in
+the folder name ("Judge (TONOGAI Yoshiki)") to pick between namesakes, and
+allows every MAL type with comics preferred over novels.
