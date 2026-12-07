@@ -701,29 +701,116 @@ async function malPersonal(path, init = {}, retry = true) {
 
 // MyAnimeList's view of the user's reading — the same authoritative list
 // every gideon device reconciles against — keyed by normalized title for the
-// library shelf. Null when not connected or unreachable (decor, never
-// blocks the dashboard).
+// library shelf. The whole list (with the account's matches and where each
+// series was downloaded) lands in state.malList: the Library lists every
+// series on it, read here or not. Null when not connected or unreachable
+// (decor, never blocks the dashboard). Asked whenever signed in: the
+// connection lives on the server, so a browser that never connected still
+// shows the list of an account that did.
 async function fetchMalProgress() {
-  if (!malConn()) return null;
-  await migrateLegacyMalConn();
   const jwt = gideonJwt();
   if (!jwt) return null;
+  if (malConn()) await migrateLegacyMalConn();
   const res = await fetch("api/mal-progress", { headers: { Authorization: `Bearer ${jwt}` } }).catch(
     () => null
   );
   if (!res) return null;
   if (res.status === 409) {
-    clearMalConn();
+    if (malConn()) clearMalConn();
+    state.malList = null;
     return null;
   }
   if (!res.ok) return null;
-  const d = await res.json().catch(() => ({}));
+  const d = await res.json().catch(() => null);
+  if (!d || !Array.isArray(d.entries)) return null;
+  // Linked on another browser or device: this one learns it too.
+  if (!malConn()) saveMalConn({ linked: true, username: d.username || null });
+  state.malList = {
+    entries: d.entries.filter((e) => Number.isInteger(e?.mal_id) && e.mal_id > 0),
+    matches: Array.isArray(d.matches) ? d.matches : [],
+    origins: Array.isArray(d.origins) ? d.origins : [],
+  };
   const map = new Map();
-  for (const e of d.entries || []) {
+  for (const e of d.entries) {
     if (e.title) map.set(normTitle(e.title), { chapters: e.chapters_read || 0, status: e.status || "" });
   }
   return map;
 }
+
+// --- the MyAnimeList list as Library entries (same rules as the devices) ---
+//
+// Statuses that belong in the Library, in the order it lists them; "dropped"
+// stays out (gideon_sync::mal_shelf::SHELF_STATUSES).
+const MAL_SHELF = ["reading", "on_hold", "plan_to_read", "completed"];
+const MAL_STATUS = { reading: "Reading", on_hold: "On hold", plan_to_read: "Plan to read", completed: "Completed", dropped: "Dropped" };
+const malStatus = (e) => MAL_STATUS[e.status] || "On MAL";
+// "Ch 12 of 40", or "Ch 12" while MAL has no total.
+const malChapters = (e) => (e.num_chapters > 0 ? `Ch ${e.chapters_read || 0} of ${e.num_chapters}` : `Ch ${e.chapters_read || 0}`);
+const malPct = (e) => (e.num_chapters > 0 ? Math.min(100, ((e.chapters_read || 0) / e.num_chapters) * 100) : 0);
+// The chapter a device would open it at: MAL's next; a completed series' last.
+const malStart = (e) =>
+  e.status === "completed" ? Math.max(1, e.num_chapters || e.chapters_read || 0) : (e.chapters_read || 0) + 1;
+const malNext = (e) => (e.status === "completed" ? "completed on MAL" : `next: Chapter ${malStart(e)}`);
+
+// Which MAL entry each library folder is: the web's automatic match, then
+// the device that downloaded it, then the reader's own pick (which wins).
+// A folder mapped to 0 is "not on MyAnimeList".
+function malIdBySeries() {
+  const ids = new Map();
+  const list = state.malList;
+  if (!list) return ids;
+  const pick = (m) => (Number.isInteger(m.mal_id) ? m.mal_id : m.mal_id === null ? 0 : undefined);
+  for (const m of list.matches) if (m?.series && m.source !== "user" && pick(m) !== undefined) ids.set(m.series, pick(m));
+  for (const o of list.origins) if (o?.series && Number.isInteger(o.mal_id)) ids.set(o.series, o.mal_id);
+  for (const m of list.matches) if (m?.series && m.source === "user" && pick(m) !== undefined) ids.set(m.series, pick(m));
+  return ids;
+}
+
+// The MAL entry a library folder is, by mapping or, failing that, by title
+// (MAL's own title or one of its others).
+function malEntryForSeries(series, ids = malIdBySeries()) {
+  const list = state.malList;
+  if (!list) return null;
+  const id = ids.get(series);
+  if (id === 0) return null;
+  if (id) return list.entries.find((e) => e.mal_id === id) || null;
+  const t = normTitle(seriesQuery(displayTitle(series)));
+  return (
+    list.entries.find((e) =>
+      [e.title, ...(Array.isArray(e.alt_titles) ? e.alt_titles : [])].some((x) => x && normTitle(x) === t)
+    ) || null
+  );
+}
+
+// Every MAL entry in the Library that isn't one of `seriesList` (the series
+// read on a device), in status order then title.
+function malShelf(seriesList) {
+  const list = state.malList;
+  if (!list) return [];
+  const ids = malIdBySeries();
+  const mine = new Set(seriesList.map((s) => malEntryForSeries(s, ids)?.mal_id).filter(Boolean));
+  const seen = new Set();
+  return list.entries
+    .filter((e) => MAL_SHELF.includes(e.status) && !mine.has(e.mal_id) && !seen.has(e.mal_id) && seen.add(e.mal_id))
+    .sort(
+      (a, b) =>
+        MAL_SHELF.indexOf(a.status) - MAL_SHELF.indexOf(b.status) ||
+        String(a.title).toLowerCase().localeCompare(String(b.title).toLowerCase())
+    );
+}
+
+// The chapters a device shared for a MAL entry (chapter_pages rows of the
+// folders that map to it), in reading order.
+function malSharedChapters(entry) {
+  const ids = malIdBySeries();
+  return (state.chapterPages || [])
+    .filter((r) => r?.chapter_key && malEntryForSeries(parseKey(r.chapter_key).series, ids)?.mal_id === entry.mal_id)
+    .map((r) => r.chapter_key)
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
+// Where a device last downloaded it from, if any did.
+const malOrigin = (entry) => (state.malList?.origins || []).find((o) => o?.mal_id === entry.mal_id) || null;
 
 function seriesMalProgress(series) {
   return state.malProgress?.get(normTitle(seriesQuery(displayTitle(series)))) ?? null;
@@ -2881,9 +2968,48 @@ function tileHtml(g, covers) {
 // and MAL lists it: a chip on a list row, a line under a shelf cell. Empty
 // otherwise.
 function malProgressText(series) {
+  const e = malEntryForSeries(series);
+  if (e) return e.status === "completed" ? "MAL · Completed" : `MAL · ${malChapters(e)}`;
   const mal = seriesMalProgress(series);
   if (!mal) return "";
-  return mal.status === "completed" ? "MAL · completed" : `MAL · ch ${mal.chapters}`;
+  return mal.status === "completed" ? "MAL · Completed" : `MAL · Ch ${mal.chapters}`;
+}
+
+// A MAL entry's cover: MyAnimeList's picture, or a framed title card. Both
+// are drawn "not here" (lighter, dashed), as on the desktop and Kobo.
+function malCoverHtml(e, cls = "") {
+  return e.cover_url
+    ? `<img class="cv mal ${cls}" src="${esc(e.cover_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+    : `<span class="cv mal ${cls}" aria-hidden="true">${esc(e.title)}</span>`;
+}
+
+// One MAL entry not read on a device: a list row (status, "Ch N of M" and a
+// hatched bar) that opens its sheet.
+function malRowHtml(e) {
+  const shared = malSharedChapters(e).length;
+  return `
+    <button class="lrow mal-row" data-testid="mal-item" data-mal="${e.mal_id}" aria-label="${esc(e.title)}">
+      ${malCoverHtml(e)}
+      <span class="lm">
+        <span class="l1"><b>${esc(e.title)}</b></span>
+        <span class="l2"><span class="chip out">MAL · ${esc(malStatus(e))}</span><span class="chip line">${
+          shared ? `${shared} chapter${shared === 1 ? "" : "s"} to read` : "not on a device"
+        }</span><span class="r">${esc(malNext(e))}</span></span>
+        <span class="l3"><span class="bar mal" data-testid="mal-bar"><i style="width:${malPct(e)}%"></i></span><span class="pg num" data-testid="mal-count">${esc(malChapters(e))}</span></span>
+      </span>
+      <span class="chev" aria-hidden="true">›</span>
+    </button>`;
+}
+
+// Its shelf cell.
+function malCellHtml(e) {
+  return `
+    <button class="gcell mal-tile" data-testid="mal-tile" data-mal="${e.mal_id}" title="${esc(e.title)}">
+      <span class="art">${malCoverHtml(e)}</span>
+      <span class="t">${esc(e.title)}</span>
+      <span class="bar mal"><i style="width:${malPct(e)}%"></i></span>
+      <span class="tile-mal muted ell">MAL · ${esc(malChapters(e))}</span>
+    </button>`;
 }
 function malChipHtml(series) {
   const text = malProgressText(series);
@@ -2937,6 +3063,8 @@ const isWide = () => window.matchMedia(WIDE).matches;
 
 function viewLibrary(groups, covers, hiddenSet, showHidden, view) {
   const visible = groups.filter((g) => !hiddenSet.has(g.series));
+  // The rest of the MyAnimeList list: what's been read, not on a device.
+  const mal = malShelf(groups.map((g) => g.series));
   const hiddenGroups = groups.filter((g) => hiddenSet.has(g.series));
   const toggle = `
     <span class="seg" role="group" aria-label="Library view">
@@ -2947,22 +3075,30 @@ function viewLibrary(groups, covers, hiddenSet, showHidden, view) {
     view === "list" && hiddenGroups.length
       ? `<button class="btn link sm" data-testid="hidden-toggle">${showHidden ? "Hide" : "Show"} hidden (${hiddenGroups.length})</button>`
       : "";
-  const head = shHtml("Manga", `<span class="muted">${visible.length}</span>${hiddenToggle}${toggle}`);
+  const head = shHtml(
+    "Manga",
+    `<span class="muted" data-testid="manga-count">${visible.length}${mal.length ? ` · ${mal.length} more on MAL` : ""}</span>${hiddenToggle}${toggle}`
+  );
 
   // The cover shelf: a grid of cells. Hidden titles are managed from the
   // list view.
   if (view === "grid") {
-    const tiles = visible.map((g) => tileHtml(g, covers)).join("");
+    const tiles = visible.map((g) => tileHtml(g, covers)).join("") + mal.map(malCellHtml).join("");
     return `<section class="sec">${head}<div class="gridv" data-testid="shelf">${tiles}</div></section>`;
   }
 
   const items = visible.map((g) => libraryCardHtml(g, covers, false)).join("");
+  const malSection = mal.length
+    ? `<section class="sec" data-testid="mal-shelf">${shHtml("On your MyAnimeList", `<span class="muted">${mal.length}</span>`)}<div class="list">${mal
+        .map(malRowHtml)
+        .join("")}</div></section>`
+    : "";
   const hiddenItems = showHidden
     ? `<section class="sec">${shHtml("Hidden", `<span class="muted">${hiddenGroups.length}</span>`)}<div class="list">${hiddenGroups
         .map((g) => libraryCardHtml(g, covers, true))
         .join("")}</div></section>`
     : "";
-  return `<section class="sec">${head}<div class="list">${items}</div></section>${hiddenItems}`;
+  return `<section class="sec">${head}<div class="list">${items}</div></section>${malSection}${hiddenItems}`;
 }
 
 // --- books (the EPUB reader's places, synced from the Kobo) -----------------
@@ -3126,6 +3262,66 @@ function openMalMatchSheet(g) {
   runMalPickerSearch(backdrop.querySelector('[data-testid="mal-picker"]'));
   // Show what's remembered, if this page hasn't loaded it yet.
   if (!state.malMatches) loadMalMatches().then((m) => m && (state.malMatches = m));
+}
+
+// A MyAnimeList entry not read on a device: its progress, and the chapters
+// a device shared (they open in the web reader). The web can't reach the
+// sources, so getting more is the Mac app's or the Kobo's job.
+function openMalSeriesSheet(e) {
+  const shared = malSharedChapters(e);
+  const origin = malOrigin(e);
+  const rows = state.rows || [];
+  const chapters = shared
+    .map((key) => {
+      const r = rows.find((x) => x.chapter_key === key);
+      const m = r ? progressMeta(r) : null;
+      return `<button class="chap${r && isFinished(r) ? " read" : ""}" data-testid="mal-chapter" data-key="${esc(key)}">
+          <span class="sub-title">${esc(displayTitle(parseKey(key).chapter || key))}</span>
+          <span class="bar thin"><i style="width:${m ? m.pct : 0}%"></i></span>
+          <span class="pct num">${m ? esc(m.label) : "new"}</span>
+        </button>`;
+    })
+    .join("");
+  const backdrop = openSheet({
+    title: esc(e.title),
+    label: e.title,
+    sub: esc(`On your MyAnimeList · ${malStatus(e)}`),
+    testid: "mal-sheet",
+    body: `
+      <div class="mal-hero">${malCoverHtml(e)}<div class="mh">
+        <b class="mal-big num" data-testid="mal-sheet-count">${esc(malChapters(e))}</b>
+        <span class="muted">${esc(malNext(e))}${origin?.source_name ? ` · last from ${esc(origin.source_name)}` : ""}</span>
+        <span class="bar mal"><i style="width:${malPct(e)}%"></i></span>
+      </div></div>
+      <div class="s-row fact"><span>Status</span><span class="sf-v">${esc(malStatus(e))}</span></div>
+      <div class="s-row fact"><span>Chapters read</span><span class="sf-v num">${esc(
+        e.num_chapters > 0 ? `${e.chapters_read || 0} of ${e.num_chapters}` : String(e.chapters_read || 0)
+      )}</span></div>
+      ${
+        shared.length
+          ? `${shHtml("Shared from your devices", `<span class="muted">${shared.length}</span>`)}<div class="mal-chaps" data-testid="mal-chapters">${chapters}</div>`
+          : ""
+      }
+      <button class="s-row" data-act="digest" data-testid="mal-sheet-digest">Title details<small>MyAnimeList ›</small></button>
+      <p class="s-msg">${
+        e.status === "completed"
+          ? "Completed on MyAnimeList."
+          : `To get chapter ${malStart(e)}, open it in gideon on your Mac (it searches your sources) or on your Kobo.`
+      }</p>`,
+  });
+  backdrop.querySelectorAll('[data-testid="mal-chapter"]').forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-key");
+      sheetReturnFocus = null;
+      closeSheet();
+      openReader(key, parseKey(key));
+    })
+  );
+  backdrop.querySelector('[data-act="digest"]')?.addEventListener("click", () => {
+    sheetReturnFocus = null;
+    closeSheet();
+    openDigest({ id: e.mal_id, title: e.title });
+  });
 }
 
 function toggleHidden(email, series) {
@@ -3398,7 +3594,7 @@ function renderDashboard(email, rows) {
   let inspector = "";
   if (tab === "discover") {
     body = viewDiscover();
-  } else if (!rows.length && !(tab === "stats")) {
+  } else if (!rows.length && !(tab === "stats") && !(tab === "library" && malShelf([]).length)) {
     // No manga yet. Books still deserve their shelf.
     body = books.length
       ? viewBooks(books)
@@ -3414,7 +3610,8 @@ function renderDashboard(email, rows) {
     const hidden = loadHidden(email);
     const view = libView();
     const shown = groups.filter((g) => !hidden.has(g.series)).length;
-    count = `${shown} manga${books.length ? ` · ${books.length} book${books.length === 1 ? "" : "s"}` : ""}`;
+    const onMal = malShelf(groups.map((g) => g.series)).length;
+    count = `${shown} manga${onMal ? ` · ${onMal} on MAL` : ""}${books.length ? ` · ${books.length} book${books.length === 1 ? "" : "s"}` : ""}`;
     body = viewLibrary(groups, covers, hidden, !!state.showHidden, view) + (books.length ? viewBooks(books) : "");
     if (view === "list") {
       const sel = groups.find((g) => g.series === state.selSeries);
@@ -3550,6 +3747,16 @@ function renderDashboard(email, rows) {
       }
     }
   }
+  // A MyAnimeList entry (row or cell) opens its sheet.
+  {
+    const byId = new Map((state.malList?.entries || []).map((e) => [String(e.mal_id), e]));
+    for (const el of app.querySelectorAll('[data-testid="mal-item"], [data-testid="mal-tile"]')) {
+      el.addEventListener("click", () => {
+        const e = byId.get(el.getAttribute("data-mal"));
+        if (e) openMalSeriesSheet(e);
+      });
+    }
+  }
   const hiddenToggle = app.querySelector('[data-testid="hidden-toggle"]');
   if (hiddenToggle) {
     hiddenToggle.addEventListener("click", () => {
@@ -3669,6 +3876,7 @@ function renderDashboard(email, rows) {
       );
     }
     state.malProgress = null;
+    state.malList = null;
     clearMalConn();
     try {
       localStorage.removeItem(malSyncKey());
@@ -4056,7 +4264,8 @@ async function showDashboard(session) {
     state.catalogs = await fetchCatalogs().catch(() => []);
     state.books = await fetchBookPlaces().catch(() => []);
     // Covers for the library shelf (best-effort decor).
-    state.covers = coverBySeries(await fetchAllChapterPages().catch(() => []));
+    state.chapterPages = await fetchAllChapterPages().catch(() => []);
+    state.covers = coverBySeries(state.chapterPages);
     renderDashboard(email, rows);
     // MyAnimeList's chapter counts for the shelf. Pushing reading to MAL is
     // the devices' job now (they queue offline and reconcile, MAL being the

@@ -259,6 +259,25 @@ h1, h2, h3 { margin: 0; font-size: inherit; }
 .bar > i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); }
 .bar.done::after { content: ""; position: absolute; left: 0; right: 0; bottom: -2px; height: 1px; background: var(--ink); }
 .bar.thin { height: 4px; }
+/* MyAnimeList progress for a series not on a device: drawn by form, as on
+   the desktop and Kobo (gideon_render::widgets::draw_remote_progress) — an
+   outlined track with a hatched run, outlined chips, a dashed cover. */
+.chip.out { background: none; outline: var(--hair) solid var(--ink); outline-offset: -1px; }
+.bar.mal { background: none; outline: var(--hair) solid var(--ink); outline-offset: -1px; }
+.bar.mal > i { background: repeating-linear-gradient(135deg, var(--accent) 0 3px, transparent 3px 5px); }
+img.cv.mal { opacity: .6; outline: var(--hair) dashed var(--ink); outline-offset: -1px; }
+span.cv.mal { background: var(--paper); color: var(--ink); outline: var(--hair) dashed var(--ink); outline-offset: -1px; place-items: start; text-transform: none; text-align: left; font-size: 8px; line-height: 1.2; padding: 4px; overflow-wrap: break-word; hyphens: auto; }
+.gcell span.cv.mal { font-size: 12px; padding: 8px; }
+.mal-hero { display: flex; gap: 14px; padding: 4px 14px 12px; }
+.mal-hero .cv { width: 72px; height: 102px; }
+.mal-hero span.cv.mal { font-size: 11px; padding: 6px; }
+.mal-hero .mh { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; justify-content: center; }
+.mal-hero .mh .muted { font-size: var(--fs-meta); }
+.mal-hero .bar { flex: none; height: 8px; }
+.mal-big { font-size: var(--fs-title); font-weight: 700; }
+.mal-chaps { padding: 0 14px 6px; }
+.sheet > .sh { margin: 8px 0 0; }
+.lrow.mal-row .chev { align-self: center; color: var(--muted); font-size: 16px; flex: none; }
 
 /* covers are pictures: the image, or a flat placeholder with the initial */
 .cv { display: block; position: relative; background: var(--cover-ph); color: var(--cover-ph-ink); flex: none; overflow: hidden; object-fit: cover; }

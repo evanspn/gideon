@@ -821,7 +821,7 @@ test("the shelf shows each series' chapter count from MyAnimeList", async ({ pag
     { chapter_key: "Berserk/ch1.cbz", current_page: 19, total_pages: 20, updated_at: new Date().toISOString() },
   ]);
   await page.getByTestId("tab-library").click();
-  await expect(page.getByTestId("mal-progress").first()).toContainText("MAL · ch 7", { timeout: 10000 });
+  await expect(page.getByTestId("mal-progress").first()).toContainText("MAL · Ch 7", { timeout: 10000 });
 });
 
 test("a browser holding legacy MAL tokens hands them to the server once and forgets them", async ({ page }) => {
