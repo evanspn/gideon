@@ -1799,6 +1799,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.battery.as_ref().and_then(|probe| probe())
     }
 
+    /// Take the display and input back, ending this app. The desktop
+    /// window's Restart builds a fresh app over them (the Kobo re-execs).
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
+    pub fn into_parts(self) -> (D, I) {
+        let Self { display, input, .. } = self;
+        (display, input)
+    }
+
     /// The underlying display (for tests and headless screenshots).
     pub fn display(&self) -> &D {
         &self.display
