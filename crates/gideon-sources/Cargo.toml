@@ -18,7 +18,7 @@ quick-xml.workspace = true
 url.workspace = true
 ureq.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.7"
+rustls-native-certs = "0.8"
 webpki-roots = "0.26"
 zip.workspace = true
 
