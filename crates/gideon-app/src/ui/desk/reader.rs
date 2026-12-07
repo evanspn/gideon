@@ -835,6 +835,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 _ => Act::Nothing,
             };
+            // A wheel turn's settle time runs from when the new page is on
+            // screen: decoding and painting a page must not use it up, or
+            // the rest of the same flick would turn another page.
+            let wheel_turn = matches!(event, UiEvent::Scroll { .. }) && matches!(act, Act::Turn(_));
             match act {
                 Act::Turn(forward) => match turn(&mut r, forward) {
                     Some(true) => {
@@ -860,6 +864,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     self.paint_desk_reader(&mut r, RefreshMode::Partial)?;
                 }
                 Act::Nothing => {}
+            }
+            if wheel_turn {
+                r.wheel_quiet_until = Some(Instant::now() + WHEEL_SETTLE);
             }
         };
         let spread = self.desk_reader_geom().spread;
