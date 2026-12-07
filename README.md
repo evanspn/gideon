@@ -194,20 +194,21 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
 drag `gideon` onto the `Applications` link beside it, then eject the disk
 image.
 
-The app is ad-hoc signed but **not notarized** (no Apple Developer ID), so
-Gatekeeper blocks the first launch of a copy downloaded in a browser.
-Dismiss the warning, then either:
+Release builds are signed with a Developer ID and notarized by Apple (the
+ticket is stapled to the .dmg), so gideon opens like any other downloaded
+app: macOS asks once to confirm opening an app from the internet, and
+that's it.
 
-- open System Settings > Privacy & Security, go to Security, click
-  **Open Anyway** for gideon (it is offered for about an hour after the
-  blocked launch) and enter your password (once; later launches are
-  normal). On macOS 14 and earlier, right-click `gideon` in Applications >
-  Open > Open also works; macOS 15 removed that shortcut.
-- or clear the download's quarantine flag in Terminal:
-
-  ```sh
-  xattr -dr com.apple.quarantine /Applications/gideon.app
-  ```
+> **Ad-hoc signed builds** — an older release from before signing was set
+> up, a CI artifact, or a `.dmg` you built and copied to another Mac — are
+> not notarized, and Gatekeeper blocks their first launch. Dismiss the
+> warning, then either open System Settings > Privacy & Security, go to
+> Security, click **Open Anyway** for gideon (offered for about an hour
+> after the blocked launch) and enter your password; or clear the
+> quarantine flag in Terminal:
+> `xattr -dr com.apple.quarantine /Applications/gideon.app`. On macOS 14
+> and earlier, right-click > Open > Open also works. `scripts/install-macos.sh`
+> clears the flag for you.
 
 To update, download the newest release's .dmg and drag `gideon` onto
 `Applications` again, replacing the old copy (quit gideon first).
@@ -239,7 +240,12 @@ builds the release binary and wraps it in a double-clickable `gideon.app`
 and a compressed drag-to-install disk image (`scripts/make-dmg.sh`: volume
 `gideon` with `gideon.app` and an `Applications` link). CI uploads the zip
 and the .dmg as the `gideon-desktop-macos-arm64` and
-`gideon-desktop-macos-arm64-dmg` artifacts.
+`gideon-desktop-macos-arm64-dmg` artifacts. Packaging signs ad-hoc unless
+given a Developer ID (`MACOS_SIGN_IDENTITY` or `--identity`); then it signs
+with the hardened runtime, and `scripts/notarize-macos.sh` notarizes and
+staples the .dmg. The release workflow does both when its signing secrets
+are set; the one-time setup is in
+[docs/MACOS_SIGNING.md](docs/MACOS_SIGNING.md).
 
 **Smoke-tested every release.** `ci/desktop-smoke.sh path/to/gideon.dmg`
 checks a .dmg the way a user installs it: `hdiutil verify`, mount read-only,
@@ -250,6 +256,9 @@ binary, then a real `open` launch under a scratch HOME that must log its
 start, create the default library and quit cleanly. CI runs it on every
 build; the release workflow runs it on the release's .dmg and publishes the
 release only if it passes (failure output is uploaded as an artifact).
+For a signed release it also runs with `--expect-notarized`: `stapler
+validate` and `spctl` must accept the .dmg, and `spctl` must report the app
+as `source=Notarized Developer ID`.
 
 Opened from Finder (no arguments), or with `browse` and no `--library`, it
 browses a library folder, the first of:
