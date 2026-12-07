@@ -864,6 +864,9 @@ test("an unrelated ?code link (no state) is left completely alone", async ({ pag
 
 test("scrubbing an OAuth return preserves the recovery-link hash", async ({ page }) => {
   await mockSends(page);
+  await page.route("**/auth/v1/user", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ email: "reader@example.com" }) })
+  );
   await page.route("**/rest/v1/reading_progress**", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
   );
@@ -873,9 +876,14 @@ test("scrubbing an OAuth return preserves the recovery-link hash", async ({ page
     "/?code=STRAY&state=whatever#access_token=rec-at&refresh_token=rec-rt&type=recovery&expires_in=3600"
   );
 
-  await expect(page.getByTestId("recovery-banner")).toBeVisible(); // hash survived
-  const session = await page.evaluate(() => JSON.parse(localStorage.getItem("gideon.session")));
-  expect(session.access_token).toBe("rec-at");
+  // The hash survived the scrub and was handed to the reset page, which asked
+  // Supabase who the token belongs to; the recovery token never becomes a
+  // stored dashboard session.
+  await expect(page.getByTestId("save-password")).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/reset.html");
+  expect(new URL(page.url()).hash).toBe(""); // tokens scrubbed from the URL
+  const stored = await page.evaluate(() => localStorage.getItem("gideon.session"));
+  expect(stored || "").not.toContain("rec-at");
 });
 
 test("a cross-browser OAuth return while signed out surfaces on the sign-in screen", async ({ page }) => {
