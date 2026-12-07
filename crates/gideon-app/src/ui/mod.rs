@@ -1909,6 +1909,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     /// The underlying display (for tests and headless screenshots).
+    #[cfg(test)]
+    pub(crate) fn display_mut(&mut self) -> &mut D {
+        &mut self.display
+    }
+
     pub fn display(&self) -> &D {
         &self.display
     }

@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Generate a small CBZ fixture library for CI smoke tests.
 
-Usage: make_fixture.py <output-dir>
+Usage: make_fixture.py <output-dir> [--rich]
 
 Creates <output-dir>/Sample Manga/vol1.cbz with three solid-gray PNG pages
 (named so natural sorting matters) and a ComicInfo.xml, plus a minimal EPUB
 beside the library at <output-dir>/../Books/Kurt Vonnegut/book-0001.epub.
+
+--rich adds what the desktop layout's screenshots and e2e scripts need: more
+series with coloured cover pages, several chapters each, reading progress,
+stored metadata (with `fetched_at` set, so nothing is fetched), and more
+books with covers. The default output is unchanged.
 """
 
+import json
 import os
 import struct
 import sys
+import time
 import zipfile
 import zlib
 
@@ -28,6 +35,160 @@ def png(width: int, height: int, value: int) -> bytes:
         + chunk(b"IDAT", zlib.compress(raw))
         + chunk(b"IEND", b"")
     )
+
+
+def png_rgb(width: int, height: int, top: tuple, bottom: tuple, band: tuple) -> bytes:
+    """A vertical gradient from `top` to `bottom` with a solid `band` across
+    the upper third and a dark title block: enough to read as a cover."""
+    rows = []
+    for y in range(height):
+        t = y / max(1, height - 1)
+        base = bytes(int(a + (b - a) * t) for a, b in zip(top, bottom))
+        if height * 0.18 < y < height * 0.30:
+            row = bytes(band) * width
+        elif height * 0.72 < y < height * 0.80:
+            margin = width // 8
+            row = base * margin + bytes((20, 20, 20)) * (width - 2 * margin) + base * margin
+        else:
+            row = base * width
+        rows.append(b"\x00" + row)
+    raw = b"".join(rows)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+# (directory, chapters, read through, status, score, genres, cover colours)
+RICH_SERIES = [
+    ("Harbor Lights", 12, 9, "Publishing", 8.61, ["Drama", "Slice of Life"],
+     ((40, 70, 120), (200, 220, 240), (230, 120, 60))),
+    ("Iron Orchard", 8, 8, "Finished", 8.12, ["Fantasy", "Adventure"],
+     ((60, 90, 40), (210, 230, 180), (240, 200, 60))),
+    ("Paper Comet", 6, 2, "Publishing", 7.74, ["Sci-Fi", "Mystery"],
+     ((30, 30, 60), (120, 120, 200), (250, 90, 120))),
+    ("The Quiet Kitchen", 10, 0, "Publishing", 8.03, ["Comedy", "Gourmet"],
+     ((150, 60, 40), (250, 220, 190), (60, 140, 120))),
+    ("Northbound", 5, 5, "Finished", 7.40, ["Action"],
+     ((90, 90, 90), (230, 230, 230), (200, 40, 40))),
+    ("Glasswing", 7, 3, "On Hiatus", 8.88, ["Romance", "Fantasy"],
+     ((110, 40, 110), (240, 200, 240), (80, 200, 220))),
+    ("Lantern Street", 4, 1, "Publishing", None, [],
+     ((160, 120, 30), (250, 240, 200), (40, 60, 120))),
+]
+
+RICH_BOOKS = [
+    ("Ada Marsh", "The Long Field", (60, 100, 70)),
+    ("Tomas Reyes", "Salt and Iron", (120, 50, 40)),
+    ("Ines Okafor", "A Map of Small Rooms", (40, 60, 110)),
+]
+
+
+def epub(path: str, title: str, author: str, cover: bytes = b"") -> None:
+    container = (
+        '<?xml version="1.0"?><container version="1.0" '
+        'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+        '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        "</rootfiles></container>"
+    )
+    cover_item = (
+        '<item id="cover" href="Images/cover.png" media-type="image/png" properties="cover-image"/>'
+        if cover
+        else ""
+    )
+    opf = (
+        '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0"><metadata>'
+        f"<dc:title>{title}</dc:title><dc:creator>{author}</dc:creator>"
+        "</metadata><manifest>"
+        '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+        '<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+        f"{cover_item}"
+        '</manifest><spine><itemref idref="c1"/></spine></package>'
+    )
+    nav = (
+        '<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol>'
+        '<li><a href="ch1.xhtml">One</a></li></ol></nav></body></html>'
+    )
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", container)
+        z.writestr("OEBPS/content.opf", opf)
+        z.writestr("OEBPS/nav.xhtml", nav)
+        z.writestr("OEBPS/ch1.xhtml", f"<html><body><h1>{title}</h1><p>Chapter one.</p></body></html>")
+        if cover:
+            z.writestr("OEBPS/Images/cover.png", cover)
+
+
+def rich(out_dir: str) -> None:
+    now = int(time.time())
+    progress = {}
+    last_opened = {}
+    index = {}
+    for n, (name, chapters, read, status, score, genres, (top, bottom, band)) in enumerate(RICH_SERIES):
+        series_dir = os.path.join(out_dir, name)
+        os.makedirs(series_dir, exist_ok=True)
+        cover = png_rgb(200, 300, top, bottom, band)
+        downloaded = {}
+        for ch in range(1, chapters + 1):
+            file = f"Chapter {ch}.cbz"
+            with zipfile.ZipFile(os.path.join(series_dir, file), "w") as z:
+                z.writestr("001.png", cover if ch == 1 else png(60, 90, 200))
+                for page in range(2, 15):
+                    z.writestr(f"{page:03}.png", png(60, 90, 230))
+            downloaded[f"ch-{ch}"] = file
+            key = f"{name}/{file}"
+            # Chapters before `read` are finished; `read` itself is part-way.
+            ago = 3_600 * (n * 20 + (chapters - ch) + 1)
+            if ch < read or (ch == read and read == chapters):
+                progress[key] = {"current_page": 13, "total_pages": 14, "last_read_at": now - ago}
+            elif ch == read:
+                progress[key] = {"current_page": 5, "total_pages": 14, "last_read_at": now - ago}
+                last_opened[name] = key
+        meta = {"genres": genres, "fetched_at": now}
+        if score is not None:
+            meta["score"] = score
+            meta["rank"] = 100 + n * 37
+        if status:
+            meta["status"] = status
+        index[name] = {
+            "source_id": "fixture.source",
+            "source_name": "Fixture Source",
+            "manga_id": f"m{n}",
+            "manga_title": name,
+            "downloaded": downloaded,
+            "meta": meta,
+        }
+    gideon = os.path.join(out_dir, ".gideon")
+    os.makedirs(gideon, exist_ok=True)
+    with open(os.path.join(gideon, "progress.json"), "w") as f:
+        json.dump({"progress": progress, "last_opened": last_opened}, f)
+    with open(os.path.join(gideon, "series.json"), "w") as f:
+        json.dump({"series": index}, f)
+    print(f"rich fixture: {len(RICH_SERIES)} series in {out_dir}")
+
+    books_root = os.path.join(os.path.dirname(out_dir.rstrip("/")), "Books")
+    places = {}
+    for i, (author, title, color) in enumerate(RICH_BOOKS):
+        d = os.path.join(books_root, author)
+        os.makedirs(d, exist_ok=True)
+        light = tuple(min(255, c + 150) for c in color)
+        name = title.lower().replace(" ", "-") + ".epub"
+        epub(os.path.join(d, name), title, author, png_rgb(200, 300, color, light, (240, 240, 230)))
+        if i == 0:
+            places[f"{author}/{name}"] = {
+                "chapter": 0, "block": 3, "line": 0, "chapters": 1, "updated_at": now - 7_200,
+            }
+    with open(os.path.join(books_root, ".gideon-places.json"), "w") as f:
+        json.dump({"places": places}, f)
+    print(f"rich fixture: {len(RICH_BOOKS)} more books in {books_root}")
 
 
 def main() -> None:
@@ -98,6 +259,9 @@ def main() -> None:
         # target too (decoded, scaled, drawn).
         z.writestr("OEBPS/Images/plate.png", png(120, 80, 64))
     print(f"fixture written to {epub_path}")
+
+    if "--rich" in sys.argv[2:]:
+        rich(out_dir)
 
 
 if __name__ == "__main__":

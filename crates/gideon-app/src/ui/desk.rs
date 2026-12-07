@@ -194,7 +194,7 @@ impl Geom {
             scale,
             mode,
             toolbar: Rect::new(0, 0, width, toolbar_h),
-            sidebar: Rect::new(0, toolbar_h, sidebar_w, height - toolbar_h),
+            sidebar: Rect::new(0, content_y, sidebar_w, height - content_y),
             content: Rect::new(content_x, content_y, width - content_x, height - content_y),
         }
     }
@@ -425,7 +425,7 @@ impl Entry {
         }
     }
 
-    fn title(&self) -> String {
+    pub(super) fn title(&self) -> String {
         match self {
             Entry::Series(card) => card.title(),
             Entry::Book(card) => card.title.clone(),
@@ -653,7 +653,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             )
     }
 
-    fn desk_view(&self) -> View {
+    pub(super) fn desk_view(&self) -> View {
         if self.load_settings().library_view == "list" {
             View::List
         } else {
@@ -735,7 +735,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// The selected item's index in `entries`: the remembered one, or the
     /// first when nothing (or something since deleted) was selected.
-    fn desk_selected_index(&self, entries: &[Entry]) -> Option<usize> {
+    pub(super) fn desk_selected_index(&self, entries: &[Entry]) -> Option<usize> {
         if entries.is_empty() {
             return None;
         }
@@ -757,7 +757,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
     }
 
-    fn desk_scroll(&self) -> u32 {
+    pub(super) fn desk_scroll(&self) -> u32 {
         let Some(desk) = self.desk.as_ref() else {
             return 0;
         };

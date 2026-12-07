@@ -2392,6 +2392,40 @@ mod tests {
     }
 
     #[test]
+    fn the_layout_defaults_to_kobo_for_an_emulated_panel_and_desktop_otherwise() {
+        let base = DesktopArgs::default;
+        assert_eq!(base().layout().unwrap(), Layout::Desktop, "a native window");
+        let sized = DesktopArgs {
+            size: Some("1440x900".into()),
+            script: Some("x.gdscript".into()),
+            ..base()
+        };
+        assert_eq!(sized.layout().unwrap(), Layout::Desktop);
+        // The existing e2e scripts: a scripted run on the Libra Colour.
+        let scripted = DesktopArgs {
+            script: Some("x.gdscript".into()),
+            ..base()
+        };
+        assert_eq!(scripted.layout().unwrap(), Layout::Kobo);
+        let device = DesktopArgs {
+            device: Some("clara".into()),
+            ..base()
+        };
+        assert_eq!(device.layout().unwrap(), Layout::Kobo);
+        let forced = DesktopArgs {
+            device: Some("clara".into()),
+            layout: Some("desktop".into()),
+            ..base()
+        };
+        assert_eq!(forced.layout().unwrap(), Layout::Desktop);
+        let bad = DesktopArgs {
+            layout: Some("tablet".into()),
+            ..base()
+        };
+        assert!(bad.layout().is_err());
+    }
+
+    #[test]
     fn device_profiles_parse() {
         let args = |d: &str| DesktopArgs {
             device: Some(d.into()),
