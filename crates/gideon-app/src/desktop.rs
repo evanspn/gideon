@@ -21,7 +21,14 @@
 //! and `bluetooth` already no-op (and report the network as usable, so
 //! source fetches go straight out over the Mac's connection) and no remote
 //! is ever reported connected.
+//!
+//! Opened as `gideon.app` (scripts/package-macos.sh) there is no terminal:
+//! output goes to `~/Library/Logs/gideon/gideon.log`, and with no arguments
+//! the app browses a library resolved by [`resolve_library`], asking for a
+//! folder (and remembering it) only when none is known.
 
+use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -61,6 +68,16 @@ pub struct DesktopArgs {
     pub eink: bool,
 }
 
+impl Default for DesktopArgs {
+    fn default() -> Self {
+        DesktopArgs {
+            device: "libra-colour".into(),
+            scale: None,
+            eink: false,
+        }
+    }
+}
+
 impl DesktopArgs {
     fn profile(&self) -> Result<DeviceProfile> {
         DeviceProfile::by_name(&self.device).ok_or_else(|| {
@@ -93,6 +110,185 @@ pub fn browse(
         Some(out) => screenshot_first_frame(library, profile, start, &out),
         None => run_window(library, profile, start, args),
     }
+}
+
+/// File in the data dir holding the library folder `gideon.app` was pointed
+/// at (one path, as text).
+const STORED_LIBRARY_FILE: &str = "desktop-library";
+/// The log is moved aside to `gideon.log.1` once it grows past this.
+const LOG_ROTATE_BYTES: u64 = 1 << 20;
+
+/// Running as `<something>.app/Contents/MacOS/<exe>`.
+pub fn in_app_bundle() -> bool {
+    std::env::current_exe()
+        .map(|exe| is_bundle_executable(&exe))
+        .unwrap_or(false)
+}
+
+fn is_bundle_executable(exe: &Path) -> bool {
+    let macos = exe.parent();
+    let contents = macos.and_then(Path::parent);
+    let bundle = contents.and_then(Path::parent);
+    macos.and_then(Path::file_name) == Some("MacOS".as_ref())
+        && contents.and_then(Path::file_name) == Some("Contents".as_ref())
+        && bundle.and_then(Path::extension) == Some("app".as_ref())
+}
+
+/// The command-line arguments, minus the `-psn_…` process serial number
+/// older macOS adds to Finder launches.
+pub fn user_args() -> Vec<OsString> {
+    std::env::args_os()
+        .skip(1)
+        .filter(|a| !a.to_string_lossy().starts_with("-psn_"))
+        .collect()
+}
+
+/// Opened from Finder or `open`, stderr is `/dev/null`: append stdout and
+/// stderr to `~/Library/Logs/gideon/gideon.log` instead. A terminal, pipe or
+/// file keeps the output (the CLI in the bundle works as usual).
+pub fn log_to_file() {
+    use std::os::fd::AsRawFd;
+    if std::io::stderr().is_terminal() || !stderr_is_char_device() {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let dir = PathBuf::from(home).join("Library/Logs/gideon");
+    let path = dir.join("gideon.log");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
+        let _ = std::fs::rename(&path, dir.join("gideon.log.1"));
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    // SAFETY: dup2 onto the standard descriptors; `file` stays open until
+    // the calls return and the duplicates outlive it.
+    unsafe {
+        libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO);
+        libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
+    }
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    eprintln!(
+        "--- gideon {} starting (pid {}, unix time {since_epoch}) ---",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
+}
+
+fn stderr_is_char_device() -> bool {
+    // SAFETY: fstat on the standard error descriptor into a zeroed struct.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::fstat(libc::STDERR_FILENO, &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFCHR
+    }
+}
+
+/// Where the library folder of a no-argument launch came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibrarySource {
+    /// `GIDEON_LIBRARY`.
+    Env,
+    /// The folder picked on an earlier launch ([`STORED_LIBRARY_FILE`]).
+    Stored,
+    /// `~/Documents/Manga`.
+    Documents,
+}
+
+/// The library for a no-argument launch, in order: `GIDEON_LIBRARY` (taken
+/// as given), the stored folder if it still exists, `~/Documents/Manga` if
+/// it exists. `None`: ask the user.
+fn resolve_library(
+    env: Option<PathBuf>,
+    stored: Option<PathBuf>,
+    home: Option<PathBuf>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<(PathBuf, LibrarySource)> {
+    if let Some(env) = env.filter(|p| !p.as_os_str().is_empty()) {
+        return Some((env, LibrarySource::Env));
+    }
+    if let Some(stored) = stored.filter(|p| is_dir(p)) {
+        return Some((stored, LibrarySource::Stored));
+    }
+    home.map(|h| h.join("Documents").join("Manga"))
+        .filter(|p| is_dir(p))
+        .map(|p| (p, LibrarySource::Documents))
+}
+
+fn read_stored_library(data_dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(data_dir.join(STORED_LIBRARY_FILE)).ok()?;
+    let line = text.trim();
+    (!line.is_empty()).then(|| PathBuf::from(line))
+}
+
+fn store_library(data_dir: &Path, library: &Path) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::write(
+        data_dir.join(STORED_LIBRARY_FILE),
+        format!("{}\n", library.display()),
+    )?;
+    Ok(())
+}
+
+/// Ask for a library folder with the native picker (AppleScript's `choose
+/// folder`, no extra dependency). `None` if the user cancels.
+fn pick_library() -> Result<Option<PathBuf>> {
+    let out = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "activate",
+            "-e",
+            "POSIX path of (choose folder with prompt \"Choose your manga library folder for gideon\")",
+        ])
+        .output()
+        .context("couldn't run osascript for the folder picker")?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || path.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PathBuf::from(path)))
+}
+
+/// `gideon.app` opened without arguments (from Finder): browse the
+/// library [`resolve_library`] finds, or one the user picks, in a window.
+pub fn app_main() -> Result<()> {
+    let data_dir = data_dir();
+    let resolved = resolve_library(
+        std::env::var_os("GIDEON_LIBRARY").map(PathBuf::from),
+        read_stored_library(&data_dir),
+        std::env::var_os("HOME").map(PathBuf::from),
+        Path::is_dir,
+    );
+    let library = match resolved {
+        Some((library, source)) => {
+            eprintln!("gideon: library {} ({source:?})", library.display());
+            library
+        }
+        None => match pick_library()? {
+            Some(library) => {
+                store_library(&data_dir, &library)?;
+                eprintln!("gideon: library {} (picked, stored)", library.display());
+                library
+            }
+            None => {
+                eprintln!("gideon: no library folder chosen; quitting");
+                return Ok(());
+            }
+        },
+    };
+    eprintln!("gideon: data dir {}", data_dir.display());
+    browse(library, None, None, DesktopArgs::default())
 }
 
 /// Fixed battery level shown on the desktop.
@@ -622,6 +818,71 @@ mod tests {
         assert_eq!(turn(KeyCode::PageUp), Some(UiEvent::RemotePrev));
         assert_eq!(turn(KeyCode::KeyA), None);
         assert_eq!(remote_key(KeyCode::Escape), None, "Esc closes instead");
+    }
+
+    #[test]
+    fn app_library_resolves_env_then_stored_then_documents() {
+        let p = PathBuf::from;
+        let home = Some(p("/Users/me"));
+        let docs = p("/Users/me/Documents/Manga");
+        let all_exist = |_: &Path| true;
+        let none_exist = |_: &Path| false;
+
+        // GIDEON_LIBRARY wins, even over a stored folder, and needn't exist.
+        assert_eq!(
+            resolve_library(
+                Some(p("/env")),
+                Some(p("/stored")),
+                home.clone(),
+                none_exist
+            ),
+            Some((p("/env"), LibrarySource::Env))
+        );
+        // An empty GIDEON_LIBRARY counts as unset.
+        assert_eq!(
+            resolve_library(Some(p("")), Some(p("/stored")), home.clone(), all_exist),
+            Some((p("/stored"), LibrarySource::Stored))
+        );
+        // The stored folder beats ~/Documents/Manga...
+        assert_eq!(
+            resolve_library(None, Some(p("/stored")), home.clone(), all_exist),
+            Some((p("/stored"), LibrarySource::Stored))
+        );
+        // ...unless it is gone (an unplugged drive).
+        let only_docs = |q: &Path| q == Path::new("/Users/me/Documents/Manga");
+        assert_eq!(
+            resolve_library(None, Some(p("/stored")), home.clone(), only_docs),
+            Some((docs, LibrarySource::Documents))
+        );
+        // Nothing known: ask.
+        assert_eq!(
+            resolve_library(None, Some(p("/stored")), home, none_exist),
+            None
+        );
+        assert_eq!(resolve_library(None, None, None, all_exist), None);
+    }
+
+    #[test]
+    fn stored_library_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        assert_eq!(read_stored_library(&data), None);
+        store_library(&data, Path::new("/Volumes/Drive/My Manga")).unwrap();
+        assert_eq!(
+            read_stored_library(&data),
+            Some(PathBuf::from("/Volumes/Drive/My Manga"))
+        );
+    }
+
+    #[test]
+    fn bundle_executable_is_detected() {
+        assert!(is_bundle_executable(Path::new(
+            "/Applications/gideon.app/Contents/MacOS/gideon"
+        )));
+        assert!(!is_bundle_executable(Path::new("target/release/gideon")));
+        assert!(!is_bundle_executable(Path::new(
+            "/tmp/gideon/Contents/MacOS/gideon"
+        )));
     }
 
     #[test]

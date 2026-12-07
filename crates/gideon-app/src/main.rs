@@ -215,6 +215,15 @@ enum MangaCommand {
 }
 
 fn main() -> Result<()> {
+    // Opened as gideon.app: log to a file, and with no arguments (a Finder
+    // launch) browse the user's library. With arguments the CLI is as usual.
+    #[cfg(all(feature = "desktop", target_os = "macos", not(feature = "kobo")))]
+    if desktop::in_app_bundle() {
+        desktop::log_to_file();
+        if desktop::user_args().is_empty() {
+            return desktop::app_main();
+        }
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Info { path } => cmd_info(path),
