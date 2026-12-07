@@ -1,11 +1,11 @@
 use dom_query::Document;
 use font_kit::{family_name::FamilyName, font::Font, properties::Properties, source::SystemSource};
 use image::ImageReader;
-use pared::sync::Parc;
 use raqote::DrawTarget;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Cursor,
+    sync::Arc,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -91,7 +91,111 @@ pub enum Value {
     NextListing(aidoku::Listing),
 }
 
-pub type ValueRef = Parc<Value>;
+/// A shared, read-only handle to a [`Value`], or to a value nested inside one
+/// (an entry of an object's `ValueMap`, or an element of an array).
+///
+/// Sources read deep JSON-like structures through `object_get` /
+/// `array_get`, so nested handles point into the parent's allocation instead
+/// of copying the subtree. This used to be `pared::sync::Parc<Value>` from a
+/// git fork that added `unwrap_or_clone`; that fork predates the fix for
+/// GHSA-vgmh-mqm4-8j88 and upstream pared 0.4 has no `unwrap_or_clone`, so
+/// the projection is now a path from an `Arc` root, in safe code.
+///
+/// The root is never mutated while shared (writers go through
+/// [`ValueRef::unwrap_or_clone`] and store a new handle), so a path that
+/// resolved when the handle was made keeps resolving.
+#[derive(Debug, Clone)]
+pub struct ValueRef {
+    root: Arc<Value>,
+    path: Vec<ValuePathSegment>,
+}
+
+#[derive(Debug, Clone)]
+enum ValuePathSegment {
+    Key(String),
+    Index(usize),
+}
+
+impl ValueRef {
+    pub fn new(value: Value) -> Self {
+        Self {
+            root: Arc::new(value),
+            path: Vec::new(),
+        }
+    }
+
+    fn resolve(&self) -> Option<&Value> {
+        let mut value = self.root.as_ref();
+        for segment in &self.path {
+            value = match (segment, value) {
+                (ValuePathSegment::Key(key), Value::Object(ObjectValue::ValueMap(map))) => {
+                    map.get(key)?
+                }
+                (ValuePathSegment::Index(index), Value::Array(array)) => array.get(*index)?,
+                _ => return None,
+            };
+        }
+        Some(value)
+    }
+
+    fn project(&self, segment: ValuePathSegment) -> Option<Self> {
+        let mut path = self.path.clone();
+        path.push(segment);
+        let projected = Self {
+            root: Arc::clone(&self.root),
+            path,
+        };
+        projected.resolve().is_some().then_some(projected)
+    }
+
+    /// A handle to `key` of this value, if it is an object backed by a
+    /// `ValueMap` that has that key.
+    pub fn project_key(&self, key: &str) -> Option<Self> {
+        self.project(ValuePathSegment::Key(key.to_owned()))
+    }
+
+    /// A handle to element `index` of this value, if it is an array that
+    /// long.
+    pub fn project_index(&self, index: usize) -> Option<Self> {
+        self.project(ValuePathSegment::Index(index))
+    }
+
+    /// The value itself: moved out when this is the only handle to a whole
+    /// root, cloned otherwise.
+    pub fn unwrap_or_clone(this: Self) -> Value {
+        if this.path.is_empty() {
+            Arc::unwrap_or_clone(this.root)
+        } else {
+            this.as_ref().clone()
+        }
+    }
+
+    /// How many handles share this value's root allocation.
+    pub fn strong_count(this: &Self) -> usize {
+        Arc::strong_count(&this.root)
+    }
+}
+
+impl std::ops::Deref for ValueRef {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        self.resolve()
+            .expect("ValueRef path was checked when projected and its root is immutable")
+    }
+}
+
+impl AsRef<Value> for ValueRef {
+    fn as_ref(&self) -> &Value {
+        self
+    }
+}
+
+impl From<Value> for ValueRef {
+    fn from(value: Value) -> Self {
+        Self::new(value)
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct RequestBuildingState {
@@ -785,5 +889,62 @@ impl From<SourceSettingValue> for Value {
             SourceSettingValue::Vec(v) => Value::Array(v.into_iter().map(Value::String).collect()),
             SourceSettingValue::Null => Value::Null,
         }
+    }
+}
+
+#[cfg(test)]
+mod value_ref_tests {
+    use super::*;
+
+    fn sample() -> ValueRef {
+        let mut map = ValueMap::new();
+        map.insert(
+            "chapters".to_owned(),
+            Value::Array(vec![Value::Int(1), Value::String("two".to_owned())]),
+        );
+        Value::Object(ObjectValue::ValueMap(map)).into()
+    }
+
+    #[test]
+    fn projections_read_nested_values_without_copying_the_root() {
+        let root = sample();
+        let chapters = root.project_key("chapters").expect("key exists");
+        let second = chapters.project_index(1).expect("index exists");
+        assert!(matches!(second.as_ref(), Value::String(s) if s == "two"));
+        // All three handles share one allocation.
+        assert_eq!(ValueRef::strong_count(&root), 3);
+    }
+
+    #[test]
+    fn projections_reject_missing_keys_indices_and_wrong_shapes() {
+        let root = sample();
+        assert!(root.project_key("missing").is_none());
+        assert!(root.project_index(0).is_none());
+        let chapters = root.project_key("chapters").unwrap();
+        assert!(chapters.project_index(2).is_none());
+        assert!(chapters.project_key("chapters").is_none());
+    }
+
+    #[test]
+    fn unwrap_or_clone_moves_a_unique_root_and_clones_otherwise() {
+        let root = sample();
+        let chapters = root.project_key("chapters").unwrap();
+
+        // A projection is always cloned; the parent keeps its data.
+        let Value::Array(mut owned) = ValueRef::unwrap_or_clone(chapters) else {
+            panic!("expected array");
+        };
+        owned.push(Value::Null);
+        let still = root.project_key("chapters").unwrap();
+        assert!(matches!(still.as_ref(), Value::Array(a) if a.len() == 2));
+        drop(still);
+
+        // A shared root is cloned, leaving the other handle intact.
+        let other = root.clone();
+        let _copy = ValueRef::unwrap_or_clone(other);
+        assert_eq!(ValueRef::strong_count(&root), 1);
+
+        // The only handle to a root gives its value up.
+        assert!(matches!(ValueRef::unwrap_or_clone(root), Value::Object(_)));
     }
 }

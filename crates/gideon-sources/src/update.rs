@@ -342,8 +342,9 @@ pub fn stage_update(
     // versioned directory).
     let entry_name = archive
         .file_names()
-        .find(|n| n == &"gideon" || n.ends_with("/gideon"))
-        .map(str::to_owned)
+        .filter_map(std::result::Result::ok)
+        .find(|n| n == "gideon" || n.ends_with("/gideon"))
+        .map(std::borrow::Cow::into_owned)
         .ok_or_else(|| Error::Fetch {
             url: release.asset_url.to_string(),
             message: "bundle does not contain a 'gideon' binary".into(),

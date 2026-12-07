@@ -58,7 +58,10 @@ fn download_real_source_package() {
     // .aix packages are zip archives containing the source's WASM payload.
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .expect("source package should be a valid zip");
-    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let names: Vec<String> = archive
+        .file_names()
+        .map(|n| n.expect("entry name decodes").into_owned())
+        .collect();
     assert!(
         names.iter().any(|n| n.ends_with(".wasm")),
         "package has no WASM payload: {names:?}"

@@ -10,6 +10,7 @@
 //! the sizes it names (ZIP64 extras honoured where the 32-bit fields
 //! overflow, ignored otherwise), and plain inflate.
 
+use std::borrow::Cow;
 use std::io::{self, Read, Seek, SeekFrom};
 
 /// One entry of the central directory.
@@ -213,7 +214,11 @@ impl<R: Read + Seek + Clone> ZipSource<R> {
 impl<R: Read + Seek> ZipSource<R> {
     pub fn names(&self) -> Vec<String> {
         match self {
-            ZipSource::Strict(a) => a.file_names().map(str::to_string).collect(),
+            ZipSource::Strict(a) => a
+                .file_names()
+                .filter_map(Result::ok)
+                .map(Cow::into_owned)
+                .collect(),
             ZipSource::Lenient(a) => a.names().map(str::to_string).collect(),
         }
     }

@@ -1,5 +1,6 @@
 //! CBZ (comic book zip) document handling.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,8 +39,11 @@ impl CbzDocument {
 
         let mut pages: Vec<String> = archive
             .file_names()
+            // zip 9 decodes names lazily; an entry whose name will not
+            // decode cannot be a page we could look up again anyway.
+            .filter_map(std::result::Result::ok)
             .filter(|name| is_page_entry(name))
-            .map(str::to_owned)
+            .map(Cow::into_owned)
             .collect();
         pages.sort_by(|a, b| natural_cmp(a, b));
 
@@ -160,12 +164,13 @@ fn is_page_entry(name: &str) -> bool {
 fn read_comic_info(archive: &mut ZipArchive<File>) -> Option<ComicInfo> {
     let entry_name = archive
         .file_names()
+        .filter_map(std::result::Result::ok)
         .find(|name| {
             name.rsplit('/')
                 .next()
                 .is_some_and(|base| base.eq_ignore_ascii_case("comicinfo.xml"))
         })?
-        .to_owned();
+        .into_owned();
 
     let mut entry = archive.by_name(&entry_name).ok()?;
     let mut xml = String::new();

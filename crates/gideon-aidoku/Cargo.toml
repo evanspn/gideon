@@ -38,7 +38,6 @@ html-escape = "0.2"
 log = "0.4"
 mozjpeg = { version = "0.10", default-features = false }
 num_enum = "0.7"
-pared = { git = "https://github.com/hanatsumi/pared.git", branch = "feat/unwrap-or-clone" }
 postcard = "1"
 raqote = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream"] }
@@ -46,7 +45,7 @@ semver = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 wasmi = "0.51.5"
-zip = { version = "6", default-features = false, features = ["deflate", "bzip2"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate", "bzip2"] }
 zune-core = "0.5"
 zune-jpeg = "0.5"
 zune-png = "0.5"
