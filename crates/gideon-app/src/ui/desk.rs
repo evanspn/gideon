@@ -3460,3 +3460,5 @@ mod placeholder_tests {
         assert!(!is_flat(&image::DynamicImage::ImageRgb8(busy)));
     }
 }
+
+// CI filter probe (throwaway PR, not for merge)
