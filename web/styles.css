@@ -135,6 +135,14 @@ button.primary {
 button.primary:disabled { opacity: 0.55; cursor: default; }
 .note { margin-top: 16px; font-size: 14px; color: var(--muted); }
 .note.ok { color: var(--accent); }
+/* Text links on the auth cards (Forgot password?, Back to sign in). */
+.ghost-link { color: var(--muted); font-size: 14px; text-decoration: underline; text-underline-offset: 3px; padding: 8px 4px; }
+.ghost-link:hover { color: var(--accent); }
+a.primary-link {
+  display: inline-block; text-decoration: none;
+  background: var(--accent); color: var(--accent-ink);
+  border-radius: 10px; padding: 12px 18px; font-weight: 600;
+}
 
 /* Continue reading list */
 .section-label {
