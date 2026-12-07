@@ -25,7 +25,7 @@ pub mod network;
 pub mod power;
 
 pub use input::{FakeInput, InputSource, TouchTransform, UiEvent};
-pub use light::{KoboFrontlight, LightControl};
+pub use light::{CoalescedLight, KoboFrontlight, LightControl, SystemClock};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -1264,6 +1264,49 @@ const IDLE_SUSPEND: std::time::Duration = std::time::Duration::from_secs(15 * 60
 /// How long each idle-detection poll waits between wall-clock checks.
 const IDLE_SUSPEND_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long an input wait may block: the idle tick, or less while a lamp
+/// adjustment has a hardware write or a settle coming due.
+fn light_wait(lights: &Option<Box<dyn LightControl>>) -> std::time::Duration {
+    lights
+        .as_ref()
+        .and_then(|l| l.due_in())
+        .map_or(IDLE_SUSPEND_TICK, |due| due.min(IDLE_SUSPEND_TICK))
+}
+
+/// Let a lamp adjustment do whatever has come due (see `CoalescedLight`).
+fn tick_lights(lights: &mut Option<Box<dyn LightControl>>) {
+    if let Some(l) = lights.as_mut() {
+        l.tick();
+    }
+}
+
+/// Input on the lamp has stopped: final level to the hardware, saved once.
+fn settle_lights(lights: &mut Option<Box<dyn LightControl>>) {
+    if let Some(l) = lights.as_mut() {
+        l.settle();
+    }
+}
+
+/// The input wait without a suspend hook (desktop, tests): block for the
+/// next event, polling only while a lamp adjustment has work coming due.
+fn wait_without_sleeper(
+    input: &mut impl InputSource,
+    lights: &mut Option<Box<dyn LightControl>>,
+) -> gideon_device::Result<UiEvent> {
+    loop {
+        let Some(due) = lights.as_ref().and_then(|l| l.due_in()) else {
+            return input.next_event();
+        };
+        let polled = input.poll_event(due);
+        tick_lights(lights);
+        match polled {
+            Ok(Some(event)) => return Ok(event),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// A handled event that took at least this long (render + e-ink refresh wait,
 /// IO, network) leaves the screen changed under any taps made meanwhile: they
 /// were aimed at the old screen, so they are dropped instead of firing late.
@@ -1891,10 +1934,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             // session (the reader runs inside the tap handler), and a
             // stale clock suspended the device seconds after the user
             // stopped flipping pages.
+            //
+            // A lamp adjustment in progress shortens the wait to its next
+            // due write (see `light_wait`), and every return from the wait
+            // ticks it, so the final level lands without another event.
             let event = if self.sleeper.is_some() {
                 let mut idle_since = std::time::Instant::now();
                 loop {
-                    match self.input.poll_event(IDLE_SUSPEND_TICK) {
+                    let polled = self.input.poll_event(light_wait(&self.lights));
+                    tick_lights(&mut self.lights);
+                    match polled {
                         Ok(Some(event)) => break Ok(event),
                         Ok(None) => {
                             if idle_since.elapsed() >= self.idle_suspend {
@@ -1908,7 +1957,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     }
                 }
             } else {
-                self.input.next_event()
+                wait_without_sleeper(&mut self.input, &mut self.lights)
             };
             let handling_started = std::time::Instant::now();
             // A finger in motion is never "stale": the input layer already
@@ -1943,7 +1992,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     };
                     let (x0, y0) = self.map_menu_point(x0, y0);
                     let (x1, y1) = self.map_menu_point(x1, y1);
-                    match self.drag_menu(x0, y0, x1, y1, released) {
+                    let flow = self.drag_menu(x0, y0, x1, y1, released);
+                    // Touch-up: a slider or edge slide's final level goes to
+                    // the lamp now, and is saved once.
+                    if released {
+                        settle_lights(&mut self.lights);
+                    }
+                    match flow {
                         Ok(Flow::Quit(exit)) => return Ok(exit),
                         Ok(Flow::Continue) => {}
                         Err(e) => self.show_error(&e)?,
@@ -2030,6 +2085,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if self.sleeper.is_none() || self.sleep_debounced() {
             return Ok(());
         }
+        // A lamp adjustment still settling lands and is saved before the
+        // power goes down.
+        settle_lights(&mut self.lights);
         // E-ink keeps its image with zero power: this stays on the panel
         // for the whole nap, and doubles as feedback that the cover close
         // / button press registered. The battery line answers "should I
@@ -3754,9 +3812,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 _ => lights.set_warmth(percent),
             }
         }
-        // The device's `LightControl` persists the level itself (see
-        // `PersistedLights` in main.rs), so there is nothing to save here —
-        // and nothing to forget to save.
+        // The device's `LightControl` throttles the hardware writes and
+        // persists the level once input stops (see `CoalescedLight`), so
+        // there is nothing to save here — and nothing to forget to save.
         // One slider's fill changed. Partial, and no flash.
         self.render_current(RefreshMode::Partial)?;
         Ok(())
@@ -6545,7 +6603,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 let event = if self.sleeper.is_some() {
                     let idle_since = std::time::Instant::now();
                     loop {
-                        match self.input.poll_event(IDLE_SUSPEND_TICK) {
+                        let polled = self.input.poll_event(light_wait(&self.lights));
+                        tick_lights(&mut self.lights);
+                        match polled {
                             Ok(Some(event)) => break Ok(event),
                             Ok(None) => {
                                 if idle_since.elapsed() >= self.idle_suspend {
@@ -6556,7 +6616,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         }
                     }
                 } else {
-                    self.input.next_event()
+                    wait_without_sleeper(&mut self.input, &mut self.lights)
                 };
                 // While the controls sheet is up, taps go to its rows; any
                 // other event closes it (Sleep still suspends below).
@@ -6890,19 +6950,25 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             EdgeLamp::Warmth => lights.warmth(),
                         });
                         let new = (base as i32 + delta).clamp(0, 100) as u8;
+                        // The finger is up: whatever the throttle held back
+                        // goes to the lamp now, and is saved once.
                         let banner = match lamp {
                             EdgeLamp::Brightness => {
                                 if new == lights.brightness() {
+                                    lights.settle();
                                     continue;
                                 }
                                 lights.set_brightness(new);
+                                lights.settle();
                                 format!("Brightness {new}%")
                             }
                             EdgeLamp::Warmth => {
                                 if new == lights.warmth() {
+                                    lights.settle();
                                     continue;
                                 }
                                 lights.set_warmth(new);
+                                lights.settle();
                                 format!("Night light {new}%")
                             }
                         };
@@ -6935,7 +7001,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             continue;
                         }
                         // Save the reading position before the power goes
-                        // down — a dead battery must not lose it.
+                        // down — a dead battery must not lose it. The lamp
+                        // level too, if an adjustment is still settling.
+                        settle_lights(&mut self.lights);
                         reader.save_progress(&mut store, key);
                         store.merge_save(&progress_file)?;
                         // …and get it off the device while there's still a
