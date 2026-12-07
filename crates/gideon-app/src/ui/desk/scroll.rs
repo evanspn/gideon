@@ -12,39 +12,127 @@
 //! The scroll offset belongs to the screen at its depth in the stack: a
 //! screen pushed on top starts at the top, and Back finds the list where
 //! it was left.
+//!
+//! The Kobo's title strip over the rows held the pager; with the pager
+//! gone it is blank, so the window starts at the first row. A list whose
+//! strip carries something of its own (Saved words' tabs) keeps it as a
+//! header that scrolls away with the rows. The Internet Archive's results
+//! and Saved words are two rows tall, and are paged from a footer on the
+//! Kobo: here they scroll like the rest, and the results fetch the next
+//! page of the search when the end comes into view.
 
 use super::*;
 
+/// How a scrolling list's rows sit on the Kobo pages it is composed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) struct ListGeom {
+    /// How many rows.
+    pub n: usize,
+    /// A strip of the first page kept over the rows (0: none).
+    pub head: u32,
+    /// Where the first row sits on a page.
+    pub top: u32,
+    pub row_h: u32,
+    /// Rows to a page.
+    pub per: usize,
+}
+
+impl ListGeom {
+    /// Where virtual row pixel `gy` (scrolled list coordinates) is drawn:
+    /// the page and the y on it. `None` past the last row.
+    fn locate(&self, gy: u32) -> Option<(usize, u32)> {
+        if gy < self.head {
+            return Some((0, gy));
+        }
+        let k = ((gy - self.head) / self.row_h) as usize;
+        if k >= self.n {
+            return None;
+        }
+        let off = (gy - self.head) % self.row_h;
+        Some((
+            k / self.per,
+            self.top + (k % self.per) as u32 * self.row_h + off,
+        ))
+    }
+}
+
 impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
-    /// How many rows the screen on top lists, when it is one of the lists
+    /// How the screen on top lays out its rows, when it is one of the lists
     /// that scroll on the desktop. `None` elsewhere, and always on a Kobo.
-    pub(in crate::ui) fn desk_list_rows(&self) -> Option<usize> {
+    pub(in crate::ui) fn desk_list_geom(&self) -> Option<ListGeom> {
         self.desk.as_ref()?;
+        let l = &self.layout;
+        let plain = |n: usize| ListGeom {
+            n,
+            head: 0,
+            top: l.title_h,
+            row_h: l.row_h.max(1),
+            per: l.rows_per_page().max(1),
+        };
         Some(match self.stack.last()? {
-            Screen::BookSeries { books, .. } => books.len(),
-            Screen::BookContents { entries, .. } => entries.len(),
-            Screen::BookBookmarks { entries, .. } => entries.len(),
-            Screen::BookHighlights { entries, .. } => entries.len(),
-            Screen::Sources { rows, .. } => rows.len(),
+            Screen::BookSeries { books, .. } => plain(books.len()),
+            Screen::BookContents { entries, .. } => plain(entries.len()),
+            Screen::BookBookmarks { entries, .. } => plain(entries.len()),
+            Screen::BookHighlights { entries, .. } => plain(entries.len()),
+            Screen::Sources { rows, .. } => plain(rows.len()),
+            Screen::Listings { .. } => plain(3),
             // The trailing "Search more sources" row.
-            Screen::SearchResults { results, .. } => results.len() + 1,
-            Screen::Popular { mangas, .. } => mangas.len(),
-            Screen::BookList { feed, .. } => book_rows(feed).len(),
-            Screen::MangaList { mangas, .. } => mangas.len(),
-            Screen::ChapterList { chapters, .. } => chapters.len(),
-            Screen::DownloadedChapters { entries, .. } => entries.len(),
+            Screen::SearchResults { results, .. } => plain(results.len() + 1),
+            Screen::Popular { mangas, .. } => plain(mangas.len()),
+            Screen::BookList { feed, .. } => plain(book_rows(feed).len()),
+            Screen::MangaList { mangas, .. } => plain(mangas.len()),
+            Screen::ChapterList { chapters, .. } => plain(chapters.len()),
+            Screen::DownloadedChapters { entries, .. } => plain(entries.len()),
+            // The empty and error states are a message and a button.
+            Screen::BookResults { feed, error, .. }
+                if error.is_none() && !feed.entries.is_empty() =>
+            {
+                ListGeom {
+                    n: feed.entries.len(),
+                    head: 0,
+                    top: l.content_top(),
+                    row_h: book_search::result_row_h(l).max(1),
+                    per: book_search::results_per_page(l),
+                }
+            }
+            Screen::Words {
+                entries,
+                book,
+                this_book,
+                ..
+            } => {
+                let n = entries
+                    .iter()
+                    .filter(|w| !*this_book || book.as_deref() == Some(w.book.as_str()))
+                    .count();
+                if n == 0 {
+                    return None;
+                }
+                ListGeom {
+                    n,
+                    // The tabs and the count.
+                    head: l.title_h,
+                    top: l.content_top(),
+                    row_h: words::word_row_h(l).max(1),
+                    per: words::words_per_page(l),
+                }
+            }
             _ => return None,
         })
+    }
+
+    /// How many rows the scrolling list on top has.
+    pub(in crate::ui) fn desk_list_rows(&self) -> Option<usize> {
+        self.desk_list_geom().map(|g| g.n)
     }
 
     /// The tallest the list's scroll goes: the last row, and half a row of
     /// margin under it, at the window's bottom edge.
     pub(in crate::ui) fn desk_list_max_scroll(&self) -> u32 {
-        let Some(n) = self.desk_list_rows() else {
+        let Some(lg) = self.desk_list_geom() else {
             return 0;
         };
-        let l = &self.layout;
-        (l.title_h + n as u32 * l.row_h + l.row_h / 2).saturating_sub(l.height)
+        (lg.head + lg.n as u32 * lg.row_h + lg.row_h / 2).saturating_sub(self.layout.height)
     }
 
     /// How far the list on top is scrolled, in pixels.
@@ -90,7 +178,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             | Screen::BookList { page, .. }
             | Screen::MangaList { page, .. }
             | Screen::ChapterList { page, .. }
-            | Screen::DownloadedChapters { page, .. },
+            | Screen::DownloadedChapters { page, .. }
+            | Screen::BookResults { page, .. }
+            | Screen::Words { page, .. },
         ) = self.stack.last_mut()
         {
             *page = to;
@@ -100,26 +190,26 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// The list on top, scrolled: `None` when the screen is not one of the
     /// scrolling lists.
     pub(in crate::ui) fn compose_desk_list(&mut self) -> Result<Option<RgbPage>> {
-        let Some(n) = self.desk_list_rows() else {
+        let Some(lg) = self.desk_list_geom() else {
             return Ok(None);
         };
-        let (width, height, title_h, row_h) = (
-            self.layout.width,
-            self.layout.height,
-            self.layout.title_h,
-            self.layout.row_h.max(1),
-        );
-        let per = self.layout.rows_per_page().max(1);
-        let pages = n.div_ceil(per).max(1);
+        let (width, height) = (self.layout.width, self.layout.height);
         let scroll = self.desk_list_scroll();
-        let first_row = (scroll.saturating_sub(title_h) / row_h) as usize;
-        let last_row = ((scroll + height).saturating_sub(title_h) / row_h) as usize;
-        let (first, last) = (first_row / per, (last_row / per).min(pages - 1));
+        let pages: Vec<usize> = {
+            let mut v: Vec<usize> = (0..height)
+                .step_by(lg.row_h.max(1) as usize / 2 + 1)
+                .chain(std::iter::once(height - 1))
+                .filter_map(|y| lg.locate(scroll + y).map(|(p, _)| p))
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
         let was = self.current_page();
         // The sheet goes over the finished frame, not over each page.
         let sheet = self.sheet.take();
         let mut composed = Vec::new();
-        for p in first..=last.max(first) {
+        for &p in &pages {
             self.desk_set_list_page(p);
             match self.compose_final() {
                 Ok(page) => composed.push((p, page)),
@@ -136,27 +226,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let mut out = RgbPage::new_white(width, height);
         let stride = width as usize * 3;
         for y in 0..height {
-            let gy = scroll + y;
-            let src = if gy < title_h {
-                // Only the first page's strip is ever in view.
-                composed
-                    .iter()
-                    .find(|(p, _)| *p == 0)
-                    .map(|(_, page)| (page, gy))
-            } else {
-                let k = ((gy - title_h) / row_h) as usize;
-                let off = (gy - title_h) % row_h;
-                if k >= n {
-                    None
-                } else {
-                    let p = k / per;
-                    composed
-                        .iter()
-                        .find(|(q, _)| *q == p)
-                        .map(|(_, page)| (page, title_h + (k - p * per) as u32 * row_h + off))
-                }
+            let Some((p, sy)) = lg.locate(scroll + y) else {
+                continue;
             };
-            let Some((page, sy)) = src else {
+            let Some((_, page)) = composed.iter().find(|(q, _)| *q == p) else {
                 continue;
             };
             if sy >= page.height || page.width != width {
@@ -175,23 +248,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Points on a screen that is not a scrolling list come back as they
     /// were.
     pub(in crate::ui) fn desk_list_point(&mut self, x: u32, y: u32) -> Option<(u32, u32)> {
-        let Some(n) = self.desk_list_rows() else {
+        let Some(lg) = self.desk_list_geom() else {
             return Some((x, y));
         };
-        let (title_h, row_h) = (self.layout.title_h, self.layout.row_h.max(1));
-        let per = self.layout.rows_per_page().max(1);
-        let gy = self.desk_list_scroll() + y;
-        if gy < title_h {
-            self.desk_set_list_page(0);
-            return Some((x, gy));
-        }
-        let k = ((gy - title_h) / row_h) as usize;
-        if k >= n {
-            return None;
-        }
-        self.desk_set_list_page(k / per);
-        let off = (gy - title_h) % row_h;
-        Some((x, title_h + (k % per) as u32 * row_h + off))
+        let (page, y) = lg.locate(self.desk_list_scroll() + y)?;
+        self.desk_set_list_page(page);
+        Some((x, y))
     }
 
     /// A long press (or right-click) at `at` in the content area, mapped
@@ -217,6 +279,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             self.desk_set_list_scroll(next);
             self.render_current(RefreshMode::Partial)?;
         }
+        // The Internet Archive's results: the end in view fetches the next
+        // page of the search, under it.
+        if dy > 0 && next + self.layout.row_h * 2 >= max && self.load_more_book_results()? {
+            self.render_current(RefreshMode::Partial)?;
+        }
         Ok(Flow::Continue)
     }
 
@@ -224,10 +291,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Space) a window less a row, Home and End to the ends. `None` for a
     /// key the list does not use.
     pub(in crate::ui) fn desk_list_key(&mut self, key: DeskKey) -> Option<Result<Flow>> {
-        self.desk_list_rows()?;
+        let lg = self.desk_list_geom()?;
         let l = &self.layout;
-        let row = l.row_h as i32;
-        let page = (l.height.saturating_sub(l.title_h + l.row_h) as i32).max(row);
+        let row = lg.row_h as i32;
+        let page = (l.height.saturating_sub(lg.row_h) as i32).max(row);
         let max = self.desk_list_max_scroll() as i32;
         let dy = match key {
             DeskKey::Down => row,
@@ -239,5 +306,132 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             _ => return None,
         };
         Some(self.desk_scroll_list(dy))
+    }
+}
+
+/// Discover scrolls too: its cards, then every installed source as a row.
+/// The page is composed as tall as it needs (the Kobo clips the sources at
+/// its nav bar) and the window shows it from just under the blank strip.
+impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
+    fn desk_discover_active(&self) -> bool {
+        self.desk.is_some()
+            && self.sheet.is_none()
+            && matches!(self.stack.last(), Some(Screen::Home))
+    }
+
+    /// How tall Discover's page is, the blank strip included.
+    fn desk_discover_height(&self) -> u32 {
+        let l = &self.layout;
+        let n = self
+            .gateway
+            .installed_sources()
+            .map(|s| s.len())
+            .unwrap_or(0)
+            .max(1) as u32;
+        let head_h = l.row_h * 2 / 3;
+        self.discover_sources_top() + head_h + l.pad / 2 + n * self.discover_source_line_h() + l.pad
+    }
+
+    pub(in crate::ui) fn desk_discover_max_scroll(&self) -> u32 {
+        self.desk_discover_height()
+            .saturating_sub(self.layout.title_h + self.layout.height)
+    }
+
+    pub(in crate::ui) fn desk_discover_scroll(&self) -> u32 {
+        self.desk
+            .as_ref()
+            .map_or(0, |d| d.discover_scroll)
+            .min(self.desk_discover_max_scroll())
+    }
+
+    /// Discover, scrolled: `None` on any other screen.
+    pub(in crate::ui) fn compose_desk_discover(&mut self) -> Option<RgbPage> {
+        if !self.desk_discover_active() {
+            return None;
+        }
+        let (width, height) = (self.layout.width, self.layout.height);
+        let tall = self.desk_discover_height() + self.layout.nav_h;
+        let saved = self.layout;
+        self.layout.height = tall.max(height);
+        let page = self.compose_discover();
+        self.layout = saved;
+        let origin = self.layout.title_h + self.desk_discover_scroll();
+        let mut out = RgbPage::new_white(width, height);
+        let stride = width as usize * 3;
+        let end = self.desk_discover_height();
+        for y in 0..height {
+            let sy = origin + y;
+            // Past the last row: the nav bar the Kobo draws stays out.
+            if sy >= end || sy >= page.height {
+                break;
+            }
+            let (d, s) = (y as usize * stride, sy as usize * stride);
+            out.pixels[d..d + stride].copy_from_slice(&page.pixels[s..s + stride]);
+        }
+        Some(out)
+    }
+
+    /// A click on Discover at (`x`, `y`) in the content area: a source row
+    /// opens its listings here; anything else goes to the Kobo screen at
+    /// the point on its page.
+    pub(in crate::ui) fn desk_discover_tap(&mut self, x: u32, y: u32) -> Option<Routed> {
+        if !self.desk_discover_active() {
+            return None;
+        }
+        let vy = y + self.layout.title_h + self.desk_discover_scroll();
+        if vy >= self.desk_discover_height() {
+            return Some(Routed::Done(Ok(Flow::Continue)));
+        }
+        if let Some(source) = self.discover_source_at(vy) {
+            return Some(Routed::Done(
+                self.push(Screen::Listings { source })
+                    .map(|_| Flow::Continue),
+            ));
+        }
+        if vy >= self.layout.nav_top() {
+            return Some(Routed::Done(Ok(Flow::Continue)));
+        }
+        Some(Routed::Pass(UiEvent::Tap { x, y: vy }))
+    }
+
+    /// The wheel (or a key) over Discover. `None` on any other screen.
+    pub(in crate::ui) fn desk_discover_scroll_by(&mut self, dy: i32) -> Option<Result<Flow>> {
+        if !self.desk_discover_active() {
+            return None;
+        }
+        let now = self.desk_discover_scroll();
+        let max = self.desk_discover_max_scroll();
+        let next = (i64::from(now) + i64::from(dy)).clamp(0, i64::from(max)) as u32;
+        if next == now {
+            return Some(Ok(Flow::Continue));
+        }
+        if let Some(desk) = self.desk.as_mut() {
+            desk.discover_scroll = next;
+        }
+        Some(
+            self.render_current(RefreshMode::Partial)
+                .map(|_| Flow::Continue),
+        )
+    }
+
+    /// ↑↓, Page Up/Down, Space, Home and End on Discover.
+    pub(in crate::ui) fn desk_discover_key(&mut self, key: DeskKey) -> Option<Result<Flow>> {
+        if !self.desk_discover_active() {
+            return None;
+        }
+        let l = &self.layout;
+        let row = l.row_h as i32;
+        let page = (l.height.saturating_sub(l.row_h) as i32).max(row);
+        let max = self.desk_discover_max_scroll() as i32;
+        let dy = match key {
+            DeskKey::Down => row,
+            DeskKey::Up => -row,
+            DeskKey::PageDown | DeskKey::Space => page,
+            DeskKey::PageUp => -page,
+            DeskKey::Home => -max,
+            DeskKey::End => max,
+            _ => return None,
+        };
+        self.desk_discover_scroll_by(dy)
     }
 }

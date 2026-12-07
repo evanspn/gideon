@@ -35,11 +35,13 @@ use chrome::SENDS_MENU;
 pub(super) mod appearance;
 mod book;
 mod chrome;
+pub(super) mod dialog;
 pub(super) mod extras;
 pub(super) mod field;
 pub(super) mod prefs;
 pub(super) mod reader;
 pub(super) mod scroll;
+pub(super) mod sheets;
 pub(super) mod today;
 pub(super) mod window;
 
@@ -430,7 +432,7 @@ pub(super) enum Entry {
 
 impl Entry {
     /// What the selection remembers: survives re-sorting and rescans.
-    fn key(&self) -> String {
+    pub(super) fn key(&self) -> String {
         match self {
             Entry::Series(card) => card
                 .series
@@ -477,6 +479,12 @@ pub(super) enum MenuAction {
     NameDefault,
     /// The queue the web sent: find this one (index into `cached_sends`).
     Send(usize),
+    /// Row `i` of the Kobo sheet the menu stands in for (`tap_sheet_row`).
+    SheetRow(usize),
+    /// Choice `i` of the highlight menu (`highlight_pick`).
+    Highlight(usize),
+    /// Open the book's file in the Mac's default app for it (a PDF).
+    OpenFile,
 }
 
 /// An open context menu: the Kobo long-press sheet's actions at the
@@ -496,6 +504,8 @@ pub(super) struct Menu {
 /// Something the pointer can be over, for hover tints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hot {
+    /// A typed screen's sheet: its Cancel button.
+    DialogCancel,
     Dest(Dest),
     Source(usize),
     Profile,
@@ -570,6 +580,14 @@ pub(super) struct DeskState {
     /// How far each scrolling Kobo list is scrolled, in pixels, by its
     /// depth in the stack (see `scroll`).
     pub list_scroll: Vec<u32>,
+    /// Where the last click (or the end of a drag) was, in frame pixels:
+    /// a menu standing in for a Kobo sheet opens there.
+    pub last_press: Option<(u32, u32)>,
+    /// The Kobo sheet a menu stands in for (`sheets`), restored for the
+    /// row the menu runs.
+    pub menu_sheet: Option<Sheet>,
+    /// How far Discover is scrolled, in pixels.
+    pub discover_scroll: u32,
     /// Manga series and books, for the sidebar counts.
     counts: (usize, usize),
     /// A ⌘ shortcut that ended a reading session, to be handled by the
@@ -637,6 +655,9 @@ impl DeskState {
             last_click: None,
             scroll_carry: 0,
             list_scroll: Vec::new(),
+            last_press: None,
+            menu_sheet: None,
+            discover_scroll: 0,
             counts: (0, 0),
             pending_key: None,
             opening_book: false,
@@ -1004,6 +1025,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     pub(super) fn render_desk(&mut self, mode: RefreshMode) -> Result<()> {
         self.desk_sync_layout();
+        self.desk_sheet_to_menu();
         if let Some(desk) = self.desk.as_ref() {
             desk.sends
                 .set(crate::sync::cached_sends(&self.library_dir).len());
@@ -1029,22 +1051,31 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if let Some(content) = content {
             copy_into_rgb(&mut frame, &content, g.content.x, g.content.y);
         }
+        // Under a typed screen's sheet, the window's chrome is that of the
+        // screen it covers.
+        let dialog = self.desk_dialog_open().then(|| self.stack.pop()).flatten();
         self.draw_desk_toolbar(&mut frame, &g);
         self.draw_desk_sidebar(&mut frame, &g);
+        if let Some(top) = dialog {
+            self.stack.push(top);
+        }
         self.draw_desk_notice(&mut frame, &g);
         self.draw_desk_text_popover(&mut frame, &g);
+        self.draw_desk_sheet_popover(&mut frame, &g);
         if let Some(menu) = self.desk.as_ref().and_then(|d| d.menu.clone()) {
             self.draw_desk_menu(&mut frame, &g, &menu);
         }
         if let Some(tab) = self.desk_prefs_open() {
             self.draw_desk_prefs(&mut frame, &g, tab);
         }
+        self.draw_desk_dialog(&mut frame, &g);
         if self.desk_dark() {
             appearance::to_dark(&mut frame);
         }
         if let Some(tab) = self.desk_prefs_open() {
             self.draw_desk_prefs_backdrop(&mut frame, &g, tab);
         }
+        self.draw_desk_dialog_backdrop(&mut frame, &g);
         self.display.blit_rgb(&frame, 0)?;
         self.display.flush(mode)?;
         Ok(())
@@ -1054,6 +1085,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// the stack laid out at the content's size (`self.layout`), with any
     /// open sheet over either.
     fn compose_desk_content(&mut self) -> Result<RgbPage> {
+        // A typed screen is a sheet over the window that was showing: that
+        // is what is composed under it.
+        if self.desk_dialog_open() {
+            let top = self.stack.pop().expect("a dialog is on top");
+            let under = self.compose_desk_content();
+            self.stack.push(top);
+            return under;
+        }
         clear_screen_title();
         if matches!(self.stack.last(), Some(Screen::Home)) {
             self.home_offline = !self.is_online();
@@ -1077,6 +1116,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         if let Some(list) = self.compose_desk_list()? {
             return Ok(list);
+        }
+        if let Some(discover) = self.compose_desk_discover() {
+            return Ok(discover);
         }
         let mut canvas = match self.compose_final() {
             Ok(canvas) => canvas,
@@ -2413,6 +2455,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 desk.notice = None;
             }
         }
+        // Where a menu standing in for a Kobo sheet will open.
+        let pressed = match event {
+            UiEvent::Tap { x, y }
+            | UiEvent::LongPress { x, y }
+            | UiEvent::ContextClick { x, y }
+            | UiEvent::Swipe { x1: x, y1: y, .. } => Some((x, y)),
+            _ => None,
+        };
+        if let (Some(at), Some(desk)) = (pressed, self.desk.as_mut()) {
+            desk.last_press = Some(at);
+        }
         let local = |x: u32, y: u32| -> Option<(u32, u32)> {
             g.content
                 .contains(x, y)
@@ -2423,6 +2476,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 return Routed::Pass(event);
             }
             return Routed::Done(self.desk_prefs_event(&g, tab, event));
+        }
+        if self.desk_dialog_open() {
+            if let UiEvent::Resize { .. } = event {
+                return Routed::Pass(event);
+            }
+            return Routed::Done(self.desk_dialog_event(&g, event));
         }
         let clamp = |x: u32, y: u32| -> (u32, u32) {
             (
@@ -2451,6 +2510,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 if let Some(r) = self.desk_text_popover_rect(&g) {
                     return Routed::Done(self.desk_tap_text_popover(r, x, y));
                 }
+                if let Some(result) = self.desk_tap_sheet_popover(&g, x, y) {
+                    return Routed::Done(result);
+                }
                 if g.sidebar.contains(x, y) {
                     return Routed::Done(self.desk_tap_sidebar(&g, x, y));
                 }
@@ -2468,6 +2530,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 if self.desk_today_active() && self.sheet.is_none() {
                     return Routed::Done(self.desk_tap_today(&g, lx, ly));
+                }
+                if self.sheet.is_none() {
+                    if let Some(routed) = self.desk_discover_tap(lx, ly) {
+                        return routed;
+                    }
                 }
                 if self.sheet.is_none() && self.screen_has_nav() && ly >= self.layout.nav_top() {
                     return Routed::Done(Ok(Flow::Continue));
@@ -2853,9 +2920,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 if book.format == "epub" {
                     self.book_file_action(book, Some("Read"))
                 } else {
-                    self.sheet = Some(Sheet::BookFile { book });
-                    self.render_current(RefreshMode::Partial)?;
-                    Ok(Flow::Continue)
+                    // gideon does not read it: a menu at the item, led by
+                    // opening it in the Mac's own app.
+                    self.desk_open_book_file(entry)
                 }
             }
         }
@@ -2961,7 +3028,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if let Some(desk) = self.desk.as_mut() {
             desk.menu = None;
         }
-        self.render_current(RefreshMode::Partial)?;
+        let selected = self.selection.is_some();
+        self.desk_menu_dismissed();
+        // A selection the menu was about is cleared from the page under it.
+        let mode = if selected && self.selection.is_none() {
+            RefreshMode::Full
+        } else {
+            RefreshMode::Partial
+        };
+        self.render_current(mode)?;
         Ok(Flow::Continue)
     }
 
@@ -2982,8 +3057,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// Carry out menu row `i`, through the same code the Kobo sheet runs.
     pub(super) fn desk_menu_activate(&mut self, menu: &Menu, i: usize) -> Result<Flow> {
+        // What the row leads to (a delete to confirm) opens at the row.
+        let row = self.desk_geom().map(|g| menu_row_rect(menu, &g, i));
         if let Some(desk) = self.desk.as_mut() {
             desk.menu = None;
+            if let Some(row) = row.filter(|r| !r.is_empty()) {
+                desk.last_press = Some((row.x, row.y));
+            }
         }
         let Some((_, _, action)) = menu.rows.get(i).cloned() else {
             return self
@@ -2991,6 +3071,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 .map(|_| Flow::Continue);
         };
         if let Some(result) = self.desk_window_menu_action(&action) {
+            return result;
+        }
+        if let Some(result) = self.desk_sheet_menu_action(&action) {
             return result;
         }
         let Some(entry) = self
@@ -3013,6 +3096,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 None => Ok(Flow::Continue),
             },
             (MenuAction::ShowInFinder, _) => self.desk_show_in_finder(&entry),
+            (MenuAction::OpenFile, _) => self.desk_open_file(&entry),
             (MenuAction::MarkSeriesRead, Entry::Series(card)) => self.desk_mark_series_read(card),
             (MenuAction::DownloadNext(n), Entry::Series(card)) => self.desk_download_next(card, n),
             _ => self
@@ -3127,9 +3211,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if !g.content.contains(x, y) || self.sheet.is_some() {
             return Ok(Flow::Continue);
         }
-        // The long lists scroll, by the pixel.
+        // The long lists scroll, by the pixel, and so does Discover.
         if self.desk_list_rows().is_some() {
             return self.desk_scroll_list(dy);
+        }
+        if let Some(result) = self.desk_discover_scroll_by(dy) {
+            return result;
         }
         // Any other Kobo screen that pages: half a content area of travel
         // turns one page, so a flick does not race through them.
@@ -3275,6 +3362,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
         if self.sheet.is_none() {
             if let Some(result) = self.desk_list_key(key) {
+                return result;
+            }
+            if let Some(result) = self.desk_discover_key(key) {
                 return result;
             }
         }

@@ -189,7 +189,10 @@ fn a_tap_in_the_content_reaches_a_kobo_screen_in_its_own_coordinates() {
     // Discover is a Kobo screen in the content area (Today is the desktop's).
     app.desk_goto(Dest::Discover).unwrap();
     match app.desk_event(UiEvent::Tap { x: 300, y: 200 }) {
-        desk::Routed::Pass(UiEvent::Tap { x, y }) => assert_eq!((x, y), (300 - 211, 200 - 45)),
+        // Discover scrolls, from under the Kobo's blank title strip.
+        desk::Routed::Pass(UiEvent::Tap { x, y }) => {
+            assert_eq!((x, y), (300 - 211, 200 - 45 + app.layout.title_h))
+        }
         _ => panic!("passed on"),
     }
     // The Kobo nav bar's strip is empty here: its taps go nowhere.
@@ -387,12 +390,12 @@ fn a_right_click_opens_the_kobo_long_press_actions_at_the_pointer() {
             mods: Mods::NONE,
         },
     );
-    assert!(app.desk.as_ref().unwrap().menu.is_none());
-    assert!(
-        matches!(app.sheet, Some(Sheet::ConfirmDelete { .. })),
-        "{:?}",
-        app.sheet.is_some()
-    );
+    // The confirmation is a menu where the choice was made, standing in
+    // for the Kobo's sheet.
+    let desk = app.desk.as_ref().unwrap();
+    assert_eq!(desk.menu.as_ref().unwrap().key, desk::sheets::SHEET_MENU);
+    assert!(matches!(desk.menu_sheet, Some(Sheet::ConfirmDelete { .. })));
+    assert!(app.sheet.is_none());
     // Esc backs out of it without deleting.
     key(&mut app, DeskKey::Escape, Mods::NONE);
     assert!(app.sheet.is_none());

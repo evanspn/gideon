@@ -19,11 +19,11 @@ use super::*;
 const CONTEXT_CHARS: usize = 220;
 
 /// A word's row is two list rows tall: the word, its gloss, where from.
-fn word_row_h(l: &UiLayout) -> u32 {
+pub(super) fn word_row_h(l: &UiLayout) -> u32 {
     l.row_h * 2
 }
 
-fn words_per_page(l: &UiLayout) -> usize {
+pub(super) fn words_per_page(l: &UiLayout) -> usize {
     ((l.content_height() / word_row_h(l)).max(1)) as usize
 }
 
@@ -200,7 +200,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             cw + 1,
             false,
         );
-        super::book_search::fill_gray(&mut ink, (0, l.title_h - 1, l.width, 1), 0x00);
+        // The desktop's lists part their rows with a hairline, and its
+        // title is the toolbar's.
+        let rule = if l.desk { 0xE3 } else { 0x00 };
+        if l.desk {
+            desk::set_screen_title("Words");
+        }
+        super::book_search::fill_gray(&mut ink, (0, l.title_h - 1, l.width, 1), rule);
 
         // Rows.
         let rh = word_row_h(l);
@@ -222,7 +228,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             let source = format!("{} · {}", w.title, when(w.saved_at, now));
             draw_text(&mut ink, x, y, spx, &source, tw, false);
             if top + rh < l.nav_top() {
-                super::book_search::fill_gray(&mut ink, (0, top + rh - 1, l.width, 1), 0x00);
+                super::book_search::fill_gray(&mut ink, (0, top + rh - 1, l.width, 1), rule);
             }
         }
 
@@ -382,7 +388,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     /// The sheet's text: definition lines and the sentence's lines.
-    fn word_sheet_text(&self, w: &gideon_core::SavedWord) -> (Vec<String>, Vec<String>) {
+    pub(super) fn word_sheet_text(&self, w: &gideon_core::SavedWord) -> (Vec<String>, Vec<String>) {
         let l = &self.layout;
         let px = l.text_px * 0.85;
         let max_w = l.width.saturating_sub(l.pad * 6);

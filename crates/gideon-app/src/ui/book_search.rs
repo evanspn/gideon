@@ -550,6 +550,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             _ if error.is_none() => format!("{} books", feed.entries.len()),
             _ => String::new(),
         };
+        // The desktop's title is its toolbar's, and its rows start at the
+        // top of the window (`desk::scroll`).
+        if l.desk {
+            desk::set_screen_title(&if count.is_empty() {
+                format!("\u{201C}{query}\u{201D}")
+            } else {
+                format!("\u{201C}{query}\u{201D} \u{B7} {count}")
+            });
+        }
         let small = l.text_px * 0.8;
         let cw = measure_text(small, &count, false);
         draw_text(
@@ -727,7 +736,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 draw_text(&mut ink, text_x, y + 2, by_px, &by, text_w, false);
             }
             if top + rh < l.nav_top() {
-                fill_gray(&mut ink, (0, top + rh - 1, l.width, 1), 0x00);
+                // The desktop's lists part their rows with a hairline.
+                let rule = if l.desk { 0xE3 } else { 0x00 };
+                fill_gray(&mut ink, (0, top + rh - 1, l.width, 1), rule);
             }
         }
         p.ink = ink;
@@ -823,6 +834,41 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.set_results_page(to)
     }
 
+    /// The desktop's results scroll rather than page: when their end comes
+    /// into view, fetch the search's next page onto them. Whether any rows
+    /// came.
+    pub(super) fn load_more_book_results(&mut self) -> Result<bool> {
+        let Some(Screen::BookResults { feed, .. }) = self.stack.last() else {
+            return Ok(false);
+        };
+        if feed.next.is_none() || !self.is_online() {
+            return Ok(false);
+        }
+        let feed = feed.clone();
+        let next = match self.gateway.book_next_page(&feed) {
+            Ok(next) => next,
+            Err(e) => {
+                eprintln!("gideon: next results page failed: {e:#}");
+                return Ok(false);
+            }
+        };
+        let Some(Screen::BookResults { feed, .. }) = self.stack.last_mut() else {
+            return Ok(false);
+        };
+        Ok(match next {
+            Some(next) => {
+                let more = !next.entries.is_empty();
+                feed.entries.extend(next.entries);
+                feed.next = next.next;
+                more
+            }
+            None => {
+                feed.next = None;
+                false
+            }
+        })
+    }
+
     // --- the book sheet --------------------------------------------------
 
     /// Raise the sheet for one result. A book already on the Kobo opens
@@ -903,7 +949,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// The sheet's buttons for its state: (secondary, primary), or none
     /// while it is busy.
-    fn book_sheet_buttons(state: &DownloadState) -> Option<(&'static str, &'static str)> {
+    pub(super) fn book_sheet_buttons(
+        state: &DownloadState,
+    ) -> Option<(&'static str, &'static str)> {
         match state {
             DownloadState::Checking | DownloadState::Downloading => None,
             DownloadState::Ready => Some(("Cancel", "Download")),
