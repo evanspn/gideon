@@ -248,6 +248,8 @@ pub fn parse_metadata_match(body: &[u8], query: &str) -> Result<Option<SeriesMet
     }
     #[derive(Deserialize)]
     struct Entry {
+        #[serde(default, deserialize_with = "lenient")]
+        mal_id: Option<u32>,
         title: Option<String>,
         title_english: Option<String>,
         title_japanese: Option<String>,
@@ -317,6 +319,8 @@ pub fn parse_metadata_match(body: &[u8], query: &str) -> Result<Option<SeriesMet
             // Stamped by whoever stores it, not by the parse: this function
             // says what MyAnimeList knows, not when we asked.
             fetched_at: None,
+            // What progress sync keys the series by on MyAnimeList.
+            mal_id: entry.mal_id.filter(|id| *id > 0),
         };
         // An entry that matched but knows nothing is still no metadata.
         return Ok((!meta.is_empty()).then_some(meta));
@@ -743,6 +747,8 @@ mod tests {
         assert_eq!(meta.rank, Some(1));
         // 0 chapters means "still running", not zero.
         assert_eq!(meta.total_chapters, None);
+        // The id is what MyAnimeList progress sync keys the series by.
+        assert_eq!(meta.mal_id, Some(2));
 
         // A near-miss title is not a match: no metadata beats wrong metadata.
         assert_eq!(

@@ -480,7 +480,7 @@ pub(crate) fn cache_series_metadata_locked(
     if series
         .meta
         .as_ref()
-        .is_some_and(|meta| !meta.is_empty() && !meta.is_stale(now_unix(), METADATA_MAX_AGE))
+        .is_some_and(|meta| meta.is_fresh(now_unix(), METADATA_MAX_AGE))
     {
         return; // cached and still fresh: never pay for it twice
     }
@@ -562,7 +562,7 @@ pub(crate) fn backfill_series_metadata_locked(
         if existing.as_ref().is_some_and(|s| {
             s.meta
                 .as_ref()
-                .is_some_and(|m| !m.is_empty() && !m.is_stale(now_unix(), METADATA_MAX_AGE))
+                .is_some_and(|m| m.is_fresh(now_unix(), METADATA_MAX_AGE))
         }) {
             continue; // cached and still fresh: never pay for it twice
         }
@@ -1481,9 +1481,12 @@ mod series_metadata_tests {
         // a score and a genre list do not move, and re-fetching them every
         // time the library opens is a burst of requests for nothing.
         let dir = tempfile::tempdir().unwrap();
+        // Fresh means it also carries the MyAnimeList id progress sync keys
+        // by; metadata cached before the id was recorded refreshes once.
         let cached = gideon_core::SeriesMeta {
             score: Some(8.5),
             fetched_at: Some(now_unix()),
+            mal_id: Some(1),
             ..gideon_core::SeriesMeta::default()
         };
         library_with(dir.path(), "Vagabond", Some(cached.clone()));
