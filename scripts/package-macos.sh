@@ -1,6 +1,7 @@
 #!/bin/sh
-# Build gideon.app (the `desktop` feature as a double-clickable macOS app)
-# and zip it as gideon-desktop-macos-arm64.zip.
+# Build gideon.app (the `desktop` feature as a double-clickable macOS app),
+# zip it as gideon-desktop-macos-arm64.zip and wrap it in a drag-to-install
+# disk image, gideon-desktop-macos-arm64.dmg (scripts/make-dmg.sh).
 #
 #   scripts/package-macos.sh [out-dir]       # default out-dir: dist/
 #
@@ -81,4 +82,5 @@ zip_path="$out/gideon-desktop-macos-arm64.zip"
 rm -f "$zip_path"
 # ditto keeps the bundle and its signature intact; no AppleDouble ._ files.
 ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip_path"
-echo "Built $app (version $version) and $zip_path"
+scripts/make-dmg.sh "$app" "$out/gideon-desktop-macos-arm64.dmg"
+echo "Built $app (version $version), $zip_path and $out/gideon-desktop-macos-arm64.dmg"
