@@ -1,69 +1,83 @@
 # gideon
 
-**gideon** is a manga e-reader for Kobo devices, written in Rust — a
-from-scratch take on what [KOReader](https://github.com/koreader/koreader)
-does, focused on manga. It is the standalone sibling of
-[bobo](https://github.com/evanspn/bobo-koreader), the KOReader manga plugin:
-where bobo lives inside KOReader, gideon *is* the reader.
+[![CI](https://github.com/evanspn/gideon/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/evanspn/gideon/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/evanspn/gideon)](https://github.com/evanspn/gideon/releases/latest)
+[![License: AGPL-3.0](https://img.shields.io/github/license/evanspn/gideon)](LICENSE)
+
+**gideon** is a reading environment for Kobo e-readers, written in Rust. It
+replaces the stock reading interface with its own library, EPUB reader and
+reading statistics, and lets you send a book from your phone to the device:
+upload it on the web dashboard, and the Kobo's next sync verifies the file and
+places it in the library. Reading progress syncs offline-first, so a page
+already reached is never lost.
+
+<p align="center">
+  <img src="docs/images/gideon-library.png" alt="gideon's Library, Books tab, listing eight public-domain novels with reading progress" width="360">
+</p>
 
 gideon is licensed AGPL-3.0 (the source runtime is ported from
-bobo/rakuyomi, which are AGPL).
+[bobo](https://github.com/evanspn/bobo-koreader) and rakuyomi, which are AGPL).
 
-## Status: v0
+## Features
 
-The core pipeline works end to end:
-
-- **CBZ documents** — open `.cbz` archives, natural page ordering
-  (`page2` before `page10`), junk filtering (`__MACOSX/`, dotfiles,
-  `Thumbs.db`), `ComicInfo.xml` metadata
-- **E-ink rendering** — scale-to-fit (contain / fit-width / fit-height),
-  grayscale, Floyd–Steinberg dithering to the 16 gray levels Kobo panels
-  display
-- **Library** — recursive scanning, JSON-backed reading progress with
-  resume
-- **Manga sources from GitHub (preinstalled, fully working)** — the
-  [Aidoku](https://github.com/Aidoku/Aidoku) WASM source runtime (ported
-  from bobo): install any source from the community list, then search,
-  browse chapters and download manga straight into the library
-  (`gideon source install` / `gideon manga search|chapters|download`)
-- **Kobo display backend** — Linux framebuffer with mxcfb e-ink refresh
-  ioctls (full/partial refresh policy), behind the `kobo` feature
-- **Input** — touch (tap / swipe / long-press), the Libra's physical page
-  buttons, accelerometer auto-rotation, and **Bluetooth page-turn remotes**
-  (volume / arrow / page keys → page turns), hot-plugged via inotify so a
-  remote paired or reconnected after launch just works (`GIDEON_BT_REMOTE=0`
-  to disable)
-- **Chapter downloads** — fetched pages are packed into `.cbz` for offline
-  reading, with atomic writes, a configurable storage budget and
-  least-recently-read eviction, plus a pre-download engine
-- **Books** — the Discover → Books card browses OPDS catalogues (Project
-  Gutenberg out of the box) and downloads EPUBs into `/mnt/onboard/Books`,
-  where the Kobo's own reader picks them up the next time Nickel starts —
-  which is what exiting gideon does. The Library has two tabs, **Manga**
-  and **Books**: the Books tab lists everything in that folder by its own
-  title and author. Tap a book and *Read* opens it in gideon's own reader —
-  the EPUB's chapters flowed as text, pages turned by tap, bezel button or
-  remote, text size from the middle-tap menu, your place kept by paragraph
-  — so reading a novel does not mean leaving the app. *Read in the Kobo
-  reader* (closes gideon) is still there for PDFs and for books that are
-  pictures rather than text. Add your own catalogue — a Calibre content
-  server's address is enough, its OPDS feed is at `/opds` — under *Book
-  catalogues* on the web dashboard; it reaches the Kobo on its next sync.
-  (`book_catalogs` in `settings.json` still works for a device-only entry.)
-- **Send a file from your phone** — the dashboard's *Send to Kobo* panel
+- **Books** — the Library's **Books** tab lists every EPUB and PDF in
+  `/mnt/onboard/Books` by its own title and author. Tap a book and *Read*
+  opens it in gideon's own reader — the EPUB's chapters flowed as text, pages
+  turned by tap, bezel button or remote, text size from the middle-tap menu,
+  your place kept by paragraph — so reading a novel does not mean leaving the
+  app. *Read in the Kobo reader* (closes gideon) hands PDFs, and books that
+  are pictures rather than text, to the stock reader. The Discover → Books
+  card browses OPDS catalogues (Project Gutenberg out of the box) and
+  downloads EPUBs into the same folder. Add your own catalogue — a Calibre
+  content server's address is enough, its OPDS feed is at `/opds` — under
+  *Book catalogues* on the web dashboard; it reaches the Kobo on its next
+  sync. (`book_catalogs` in `settings.json` still works for a device-only
+  entry.)
+- **Send a book from your phone** — the dashboard's *Send to Kobo* panel
   takes an EPUB, PDF or CBZ (up to 50 MB). It is checked on the phone (does
-  the file start like what its extension says?) and again on the device
-  (the ZIP is opened: EPUB container or comic pages), then placed where its
-  reader looks: EPUB/PDF in the Kobo's library for Nickel, CBZ in gideon's
-  manga library. A file the device refuses stays listed on the phone with
-  the reason. Files travel through a private, owner-scoped storage bucket
-  and are deleted once placed.
-- **Settings** — `settings.json` (source lists, languages, book catalogues,
-  storage limit, pre-download count, auto-update), parsed leniently
+  the file start like what its extension says?), uploaded to a private,
+  owner-scoped Supabase Storage bucket and queued; the device's next sync
+  downloads it, checks it again (the ZIP is opened: EPUB container or comic
+  pages) and places it where its reader looks: EPUB/PDF in the Kobo's
+  library, CBZ in gideon's comics library. A file the device refuses stays
+  listed on the phone with the reason. Files are deleted from storage once
+  placed.
+- **Sync** — reading progress and book places sync through Supabase,
+  offline-first: the local store stays authoritative and works without a
+  network, and merges are furthest-position-wins, so progress never rewinds
+  whichever device synced last.
+- **Automatic storage cleanup** — downloads you have finished are removed
+  once they have been finished long enough (48 hours by default), never the
+  one you are on and never your reading progress. A dry run shows what a
+  cleanup would remove before anything is deleted, and a storage budget with
+  least-recently-read eviction is the last resort when the disk is full.
+- **Reading statistics** — the Today screen shows streaks, totals and an
+  activity heatmap computed from the device's own progress store, so it is
+  right offline; a calendar shows which book was read on which day.
+- **Its own UI component library** — `gideon-render` provides design tokens,
+  widgets and panels (stat tiles, heatmap, calendar, cover shelf) and the
+  e-ink pipeline: scale-to-fit (contain / fit-width / fit-height), grayscale,
+  Floyd–Steinberg dithering to the 16 gray levels Kobo panels display. The
+  cover view is pixel-tested so nothing can overflow its cell.
 - **OTA updates** — `gideon update` checks GitHub releases, downloads the
-  bundle and swaps the binary atomically with a rollback copy
-- **Library cover view** — `gideon shelf` renders a cover grid with
-  progress bars, pixel-tested so nothing can overflow its cell
+  bundle and swaps the binary atomically with a rollback copy.
+- **Kobo display and input** — Linux framebuffer with mxcfb e-ink refresh
+  ioctls (full/partial refresh policy), behind the `kobo` feature. Touch
+  (tap / swipe / long-press), the Libra's physical page buttons,
+  accelerometer auto-rotation, and **Bluetooth page-turn remotes** (volume /
+  arrow / page keys → page turns), hot-plugged via inotify so a remote paired
+  or reconnected after launch just works (`GIDEON_BT_REMOTE=0` to disable).
+- **Settings** — `settings.json` (source lists, languages, book catalogues,
+  storage limit, pre-download count, auto-update), parsed leniently.
+- **Comics (CBZ) and catalog sources** — open `.cbz` archives with natural
+  page ordering (`page2` before `page10`), junk filtering (`__MACOSX/`,
+  dotfiles, `Thumbs.db`) and `ComicInfo.xml` metadata, in the Library's
+  Manga tab with JSON-backed progress and resume. Catalog sources use the
+  [Aidoku](https://github.com/Aidoku/Aidoku) WASM source runtime (ported from
+  bobo): install any source from the community list, then search, browse
+  chapters and download straight into the library (`gideon source install` /
+  `gideon manga search|chapters|download`); fetched pages are packed into
+  `.cbz` for offline reading, with atomic writes and a pre-download engine.
 
 ## Try it
 
