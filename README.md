@@ -12,7 +12,7 @@ places it in the library. Reading progress syncs offline-first, so a page
 already reached is never lost.
 
 <p align="center">
-  <img src="docs/images/gideon-library.png" alt="gideon's Library, Books tab, listing eight public-domain novels with reading progress" width="360">
+  <img src="docs/images/gideon-activity.png" alt="gideon's Today screen: an 18-week reading-activity heatmap and the book in progress" width="640">
 </p>
 
 gideon is licensed AGPL-3.0 (the source runtime is ported from
