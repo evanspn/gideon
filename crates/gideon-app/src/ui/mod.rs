@@ -8054,6 +8054,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // Two rows tall: a tile stacks a value, a label and a qualifier,
         // and a single row height clips the bottom two away.
         let tile_h = l.row_h * 2;
+        let middle = middle_stat_tile(&stats);
         widgets::draw_stat_tiles(
             &mut canvas,
             l.pad,
@@ -8067,9 +8068,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     sub: &format!("best {}", stats.longest_streak),
                 },
                 widgets::StatTile {
-                    value: &stats.chapters_finished.to_string(),
-                    label: "chapters",
-                    sub: &format!("{} series", stats.series_count),
+                    value: &middle.0,
+                    label: middle.1,
+                    sub: &middle.2,
                 },
                 widgets::StatTile {
                     value: &stats.pages_read.to_string(),
@@ -13218,6 +13219,29 @@ fn human_size(bytes: u64) -> String {
 }
 
 /// The month a local day index falls in, as the calendar widget needs it.
+/// The middle Today tile: chapters for a reader with manga progress, books
+/// otherwise, so a books-only library does not show "0 chapters".
+fn middle_stat_tile(stats: &gideon_core::stats::ReadingStats) -> (String, &'static str, String) {
+    if stats.chapters_tracked == 0 && stats.books_read > 0 {
+        let label = if stats.books_read == 1 {
+            "book"
+        } else {
+            "books"
+        };
+        (
+            stats.books_read.to_string(),
+            label,
+            "being read or read".to_string(),
+        )
+    } else {
+        (
+            stats.chapters_finished.to_string(),
+            "chapters",
+            format!("{} series", stats.series_count),
+        )
+    }
+}
+
 fn month_of(day: i64) -> calendar::Month {
     use gideon_core::stats::{civil_from_days, days_from_civil, weekday};
     let (year, month, _) = civil_from_days(day);
