@@ -27,7 +27,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "aidoku"
 version = "0.3.0"
-source = "git+https://github.com/Aidoku/aidoku-rs?branch=main#a0624d4b899fbec54a6ad99400a18ec9202ea9d3"
+source = "git+https://github.com/Aidoku/aidoku-rs?branch=main#ae6485e3c14ecd1fd5497d170eae884c68d04a87"
 dependencies = [
  "euclid",
  "hashbrown 0.16.1",
