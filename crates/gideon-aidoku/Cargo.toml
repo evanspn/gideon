@@ -34,7 +34,7 @@ derive_more = { version = "2", features = ["from", "try_unwrap", "deref"] }
 dom_query = { version = "0.24", features = ["atomic"] }
 font-kit = "0.14"
 futures = "0.3"
-html-escape = "0.2"
+html-escape = "0.3"
 log = "0.4"
 mozjpeg = { version = "0.10", default-features = false }
 num_enum = "0.7"
