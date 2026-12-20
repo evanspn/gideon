@@ -13216,7 +13216,6 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-/// The month a local day index falls in, as the calendar widget needs it.
 /// The middle Today tile: chapters for a reader with manga progress, books
 /// otherwise, so a books-only library does not show "0 chapters".
 fn middle_stat_tile(stats: &gideon_core::stats::ReadingStats) -> (String, &'static str, String) {
@@ -13240,6 +13239,7 @@ fn middle_stat_tile(stats: &gideon_core::stats::ReadingStats) -> (String, &'stat
     }
 }
 
+/// The month a local day index falls in, as the calendar widget needs it.
 fn month_of(day: i64) -> calendar::Month {
     use gideon_core::stats::{civil_from_days, days_from_civil, weekday};
     let (year, month, _) = civil_from_days(day);
