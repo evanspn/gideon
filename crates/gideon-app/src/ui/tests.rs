@@ -14843,3 +14843,20 @@ fn shelf_view_tap_on_a_cover_cell_opens_that_series() {
 
     assert_eq!(opened_chapters(&lib), vec![order[2].clone()]);
 }
+
+#[test]
+fn middle_stat_tile_shows_books_when_there_is_no_manga_progress() {
+    let mut stats = gideon_core::stats::ReadingStats::from_store(&ProgressStore::default());
+    stats.books_read = 3;
+    assert_eq!(middle_stat_tile(&stats).0, "3");
+    assert_eq!(middle_stat_tile(&stats).1, "books");
+    stats.books_read = 1;
+    assert_eq!(middle_stat_tile(&stats).1, "book");
+    stats.chapters_tracked = 2;
+    stats.chapters_finished = 1;
+    stats.series_count = 1;
+    assert_eq!(
+        middle_stat_tile(&stats),
+        ("1".to_string(), "chapters", "1 series".to_string())
+    );
+}
