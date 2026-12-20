@@ -14,9 +14,15 @@ use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
 
 use gideon_aidoku::source::Source;
-use gideon_sources::UreqFetcher;
+use gideon_sources::update::UpdateAsset;
+use gideon_sources::{catalog, opds};
+use gideon_sources::{Fetcher, Transfer, UreqFetcher};
+use url::Url;
 
 use crate::manga;
+
+pub use gideon_core::BookCatalog;
+pub use gideon_sources::{BookEntry, BookFeed, BookOpened, EpubLink, SearchLink};
 
 /// A source as shown in the Sources screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,11 +151,103 @@ pub trait SourceGateway {
         None
     }
 
+    /// The fetcher best-effort MyAnimeList metadata lookups go through, run on
+    /// the app's metadata thread. `None` (the default) turns the lookups off,
+    /// which keeps every test gateway off the real network; a test that wants
+    /// them injects a fake here.
+    fn metadata_fetcher(&self) -> Option<Box<dyn Fetcher + Send>> {
+        None
+    }
+
+    // --- books (OPDS catalogues) ---
+    //
+    // Books are not manga: they come from OPDS catalogues rather than Aidoku
+    // sources, and they are not read here — an EPUB is dropped into the
+    // Kobo's own library for Nickel to index and read after gideon exits.
+    // Every method has a default so gateways that know nothing about books
+    // (tests for other screens) keep compiling.
+
+    /// The configured OPDS catalogues, in display order.
+    fn book_catalogs(&self) -> Vec<BookCatalog> {
+        Vec::new()
+    }
+
+    /// Fetch and parse the feed at `url`.
+    fn book_feed(&self, _url: &Url) -> Result<BookFeed> {
+        Err(anyhow::anyhow!("books are not supported by this gateway"))
+    }
+
+    /// The page after `feed`, if it has one.
+    fn book_next_page(&self, _feed: &BookFeed) -> Result<Option<BookFeed>> {
+        Ok(None)
+    }
+
+    /// Search a catalogue. `Ok(None)` when it cannot be searched.
+    fn book_search(&self, _search: &SearchLink, _query: &str) -> Result<Option<BookFeed>> {
+        Ok(None)
+    }
+
+    /// Open an entry: the book behind it, or the sub-catalogue it lists.
+    fn book_open(&self, _entry: &BookEntry) -> Result<BookOpened> {
+        Err(anyhow::anyhow!("books are not supported by this gateway"))
+    }
+
+    /// Download `epub` under `books_dir` as `Author/Title.epub`. Returns the
+    /// path and whether the file was already there (nothing fetched).
+    fn book_download(
+        &self,
+        _epub: &Url,
+        _books_dir: &Path,
+        _author: Option<&str>,
+        _title: &str,
+    ) -> Result<(PathBuf, bool)> {
+        Err(anyhow::anyhow!("books are not supported by this gateway"))
+    }
+
+    /// The bytes at `url`: a dictionary download. Nothing book-shaped is
+    /// assumed about them.
+    fn fetch(&self, _url: &Url) -> Result<Vec<u8>> {
+        Err(anyhow::anyhow!(
+            "downloads are not supported by this gateway"
+        ))
+    }
+
     /// Check for app updates.
     fn check_updates(&self) -> Result<UpdateCheck>;
 
     /// Download and install the available update; returns a status line.
     fn install_update(&self) -> Result<String>;
+
+    /// Desktop: is a newer release's macOS disk image published?
+    fn check_dmg_update(&self) -> Result<DmgCheck> {
+        anyhow::bail!("desktop updates are not supported by this gateway")
+    }
+
+    /// Desktop: download the newest release's disk image into ~/Downloads
+    /// and open it. Returns the version and the saved file.
+    fn download_dmg_update(&self) -> Result<(String, PathBuf)> {
+        anyhow::bail!("desktop updates are not supported by this gateway")
+    }
+
+    /// Desktop: the same download, as a job to run off the UI thread. It
+    /// reports its progress into the [`Transfer`] it is given and stops,
+    /// with [`gideon_sources::Error::Cancelled`], once that is cancelled.
+    fn dmg_update_job(&self) -> DmgJob {
+        Box::new(|_| anyhow::bail!("desktop updates are not supported by this gateway"))
+    }
+}
+
+/// A desktop update download to run on its own thread (see
+/// [`SourceGateway::dmg_update_job`]): the version and the saved file.
+pub type DmgJob = Box<dyn FnOnce(&Transfer) -> Result<(String, PathBuf)> + Send>;
+
+/// Result of a desktop (.dmg) update check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DmgCheck {
+    /// The running version.
+    pub current: String,
+    /// A newer release with a disk image, if any.
+    pub latest: Option<String>,
 }
 
 /// Result of an update check.
@@ -226,10 +324,18 @@ impl SourceGateway for AidokuGateway {
 
     fn available_sources(&self) -> Result<Vec<SourceEntry>> {
         let lists = manga::configured_lists(&self.data_dir)?;
+        // The language filter belongs here rather than at the call sites:
+        // both the Sources screen and a widened search read this list, and a
+        // widen that installs whatever is alphabetically next is exactly how
+        // a search for an English manga comes back in Turkish.
+        let languages = gideon_core::Settings::load(&self.data_dir)
+            .unwrap_or_default()
+            .languages;
         let fetcher = UreqFetcher::new();
         let sources = lists.available_sources(&fetcher)?;
         Ok(sources
             .into_iter()
+            .filter(|s| s.serves_language(&languages))
             .map(|s| SourceEntry {
                 id: s.id,
                 name: s.name,
@@ -240,6 +346,50 @@ impl SourceGateway for AidokuGateway {
     fn install_source(&self, source_id: &str) -> Result<()> {
         manga::install_source(&self.data_dir, source_id)?;
         Ok(())
+    }
+
+    fn book_catalogs(&self) -> Vec<BookCatalog> {
+        let mut catalogs = gideon_core::Settings::load(&self.data_dir)
+            .unwrap_or_default()
+            .book_catalogs;
+        // The Internet Archive is built in: settings.json keeps whatever
+        // catalogue list a device first saved, so adding it only to the
+        // defaults would leave it off every device already set up.
+        with_internet_archive(&mut catalogs);
+        catalogs
+    }
+
+    fn book_feed(&self, url: &Url) -> Result<BookFeed> {
+        Ok(catalog::fetch_feed(&UreqFetcher::new(), url)?)
+    }
+
+    fn book_next_page(&self, feed: &BookFeed) -> Result<Option<BookFeed>> {
+        Ok(catalog::fetch_next(&UreqFetcher::new(), feed)?)
+    }
+
+    fn book_search(&self, search: &SearchLink, query: &str) -> Result<Option<BookFeed>> {
+        Ok(catalog::search(&UreqFetcher::new(), search, query)?)
+    }
+
+    fn book_open(&self, entry: &BookEntry) -> Result<BookOpened> {
+        Ok(catalog::open_entry(&UreqFetcher::new(), entry)?)
+    }
+
+    fn book_download(
+        &self,
+        epub: &Url,
+        books_dir: &Path,
+        author: Option<&str>,
+        title: &str,
+    ) -> Result<(PathBuf, bool)> {
+        let fetcher: &dyn Fetcher = &UreqFetcher::new();
+        Ok(opds::download_epub(
+            fetcher, epub, books_dir, author, title,
+        )?)
+    }
+
+    fn fetch(&self, url: &Url) -> Result<Vec<u8>> {
+        Ok(UreqFetcher::new().get(url)?)
     }
 
     fn uninstall_source(&self, source_id: &str) -> Result<()> {
@@ -398,6 +548,16 @@ impl SourceGateway for AidokuGateway {
     fn install_update(&self) -> Result<String> {
         use gideon_sources::update;
 
+        // The release is the Kobo (ARM) build, swapped in for the running
+        // binary: anywhere else that leaves a binary that cannot exec. The
+        // desktop UI never offers updates; this is the last line.
+        if cfg!(all(feature = "desktop", not(feature = "kobo"))) {
+            anyhow::bail!(
+                "Updates are Kobo-only — download the newest .dmg from \
+                 github.com/evanspn/gideon/releases."
+            );
+        }
+
         let Some(release) = latest_release()? else {
             return Ok("Already up to date.".to_string());
         };
@@ -423,6 +583,42 @@ impl SourceGateway for AidokuGateway {
         ))
     }
 
+    fn check_dmg_update(&self) -> Result<DmgCheck> {
+        let current = desktop_version();
+        let latest = latest_release_for(UpdateAsset::MacDmg, &current)?.map(|r| r.version);
+        Ok(DmgCheck { current, latest })
+    }
+
+    fn download_dmg_update(&self) -> Result<(String, PathBuf)> {
+        (self.dmg_update_job())(&Transfer::new())
+    }
+
+    fn dmg_update_job(&self) -> DmgJob {
+        Box::new(|transfer| {
+            use gideon_sources::update;
+            let Some(release) = latest_release_for(UpdateAsset::MacDmg, &desktop_version())? else {
+                anyhow::bail!("no newer release to download");
+            };
+            let home = std::env::var_os("HOME").context("HOME is not set")?;
+            let dir = update::downloads_dir(Path::new(&home));
+            let bytes = UreqFetcher::new().get_with_transfer(&release.asset_url, transfer)?;
+            if transfer.is_cancelled() {
+                return Err(gideon_sources::Error::Cancelled.into());
+            }
+            let path = update::save_dmg(&release, &bytes, &dir)?;
+            // Finder mounts it and shows the drag-to-Applications window. The
+            // app wrote the file itself, so it carries no quarantine flag.
+            if let Err(e) = std::process::Command::new("open").arg(&path).spawn() {
+                eprintln!("gideon: couldn't open {}: {e}", path.display());
+            }
+            Ok((release.version, path))
+        })
+    }
+
+    fn metadata_fetcher(&self) -> Option<Box<dyn Fetcher + Send>> {
+        Some(Box::new(manga::metadata_fetcher()))
+    }
+
     fn background_clone(&self) -> Option<Box<dyn SourceGateway + Send>> {
         // A fresh gateway over the same data dir: it loads its own WASM
         // sources and HTTP client lazily, sharing no mutable state with the
@@ -433,18 +629,54 @@ impl SourceGateway for AidokuGateway {
 
 /// The newest published release, via the VERSION asset with API fallback.
 fn latest_release() -> Result<Option<gideon_sources::update::ReleaseInfo>> {
+    latest_release_for(UpdateAsset::KoboZip, env!("CARGO_PKG_VERSION"))
+}
+
+/// The version the desktop updater compares against: this build's, unless
+/// `GIDEON_UPDATE_CURRENT_VERSION` pretends otherwise (manual testing).
+fn desktop_version() -> String {
+    std::env::var("GIDEON_UPDATE_CURRENT_VERSION")
+        .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// The newest published release shipping `asset` and newer than `current`.
+/// `GIDEON_UPDATE_FEED` names a local GitHub releases-list JSON to read
+/// instead of the network (offline tests).
+fn latest_release_for(
+    asset: UpdateAsset,
+    current: &str,
+) -> Result<Option<gideon_sources::update::ReleaseInfo>> {
     use gideon_sources::update;
+    if let Some(feed) = std::env::var_os("GIDEON_UPDATE_FEED") {
+        let body = std::fs::read(&feed)?;
+        return Ok(update::parse_release_list_for(&body, current, asset)?);
+    }
     let repo = std::env::var("GIDEON_UPDATE_REPO")
         .unwrap_or_else(|_| update::DEFAULT_UPDATE_REPO.to_string());
-    let current = env!("CARGO_PKG_VERSION");
     let fetcher = UreqFetcher::new();
     let base = update::release_base();
     // Primary: enumerate the release list and take the highest version, so a
     // stale/cached GitHub "latest" pointer can't hide a newer release. Fall
     // back to the latest-release VERSION asset (no API, no rate limits), then
     // the latest-release API.
-    let release = update::check_update_via_list(&fetcher, &repo, current)
-        .or_else(|_| update::check_update_via_assets(&fetcher, &base, &repo, current))
-        .or_else(|_| update::check_update(&fetcher, &repo, current))?;
+    let release = update::check_update_via_list_for(&fetcher, &repo, current, asset)
+        .or_else(|_| update::check_update_via_assets_for(&fetcher, &base, &repo, current, asset))
+        .or_else(|_| update::check_update_for(&fetcher, &repo, current, asset))?;
     Ok(release)
+}
+
+/// Append the built-in Internet Archive catalogue unless the list already
+/// has one at that address (a user who typed it in keeps their own name).
+pub fn with_internet_archive(catalogs: &mut Vec<BookCatalog>) {
+    let ia = BookCatalog::internet_archive();
+    let same = |c: &BookCatalog| {
+        Url::parse(c.url.trim())
+            .map(|u| gideon_sources::archive::is_archive(&u) && matches!(u.path(), "" | "/"))
+            .unwrap_or(false)
+    };
+    if !catalogs.iter().any(same) {
+        // First: one search over every free catalogue is what most visits
+        // want; the single catalogues below it are for browsing.
+        catalogs.insert(0, ia);
+    }
 }

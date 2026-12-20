@@ -1,0 +1,79 @@
+# Dependabot: weekly, grouped dependency updates.
+#
+# Every merge to main that touches the shipped code cuts a release (see
+# release.yml), so one grouped PR a week per ecosystem means at most one
+# patch release a week from dependencies, instead of one per crate.
+# Minor and patch bumps share a PR; a major bump (which usually needs code
+# changes) gets its own PR so it cannot hold the safe ones back. Security
+# updates are grouped the same way.
+#
+# Commit messages follow Conventional Commits: build(deps) for what ships
+# or builds the app, ci(deps) for GitHub Actions.
+version: 2
+
+updates:
+  # The Rust workspace: everything that ships on the Kobo and the desktop.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      cargo-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+      cargo-security:
+        applies-to: security-updates
+        update-types: [minor, patch]
+
+  # The MCP server (mcp/). Not part of the Kobo or desktop bundle.
+  - package-ecosystem: npm
+    directory: /mcp
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      mcp-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+      mcp-security:
+        applies-to: security-updates
+        update-types: [minor, patch]
+
+  # The web dashboard's Playwright tests (web/). Deployed by
+  # deploy-web.yml, not shipped in the bundle.
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      web-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+      web-security:
+        applies-to: security-updates
+        update-types: [minor, patch]
+
+  # Workflow actions, all bumps (majors included) in one PR: an action's
+  # major usually only moves its Node runtime, and CI exercises the result.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      github-actions:
+        patterns: ["*"]

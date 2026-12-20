@@ -1,0 +1,26 @@
+# Long-press a library item: its menu (All chapters, Mark as unread,
+# Delete ..., Close) slides up; dismiss it with Close, deleting nothing.
+
+tap 158 1625
+wait-frame
+expect-pixel 300 272 #cccccc 8
+shot library.png
+
+hold 300 200
+wait-frame
+# A sheet over a still list: Partial. Its top rule is at y=1069.
+expect-flush partial
+expect-changed
+expect-pixel 632 1069 #000000 8
+shot menu.png
+
+# "Close", the last entry.
+tap 66 1625
+wait-frame
+expect-changed
+expect-pixel 632 1069 #ffffff
+# The row is still there.
+expect-pixel 300 272 #cccccc 8
+expect-pixel 158 1675 #a85f38 8
+shot dismissed.png
+quit

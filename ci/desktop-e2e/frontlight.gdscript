@@ -1,0 +1,23 @@
+# Quick settings' brightness slider: a drag across it moves the level with
+# the finger and settles (CoalescedLight) when released, repainting only
+# the bounded slider region: Partial flushes, never a flash.
+
+tap 1106 1625
+wait-frame
+expect-flush partial
+# Brightness starts at 20%: the fill ends near x=260.
+expect-pixel 600 1010 #d9d9d9 12
+shot sheet.png
+
+swipe 260 1010 1100 1010 600
+wait-frame 3000
+expect-flushes partial
+expect-changed
+# The fill now reaches past x=1000.
+expect-pixel 1000 1010 #a85f38 8
+shot dragged.png
+
+# Nothing left to settle: no further flush arrives.
+wait 600
+expect-flushes partial
+quit

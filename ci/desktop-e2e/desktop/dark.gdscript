@@ -1,0 +1,66 @@
+# Dark appearance at 1440x900. Appearance defaults to System, so macOS
+# turning dark (the window's ThemeChanged) repaints the window dark at once:
+# #1c1c1e paper, #e8e8e8 ink, the accent lightened. Covers and pages keep
+# their own colours. Then every main view, dark, and back to light.
+
+# Light first: the sidebar's paper is white.
+expect-pixel 100 600 #ffffff 4
+appearance dark
+wait-frame
+expect-flush full
+expect-changed
+# Sidebar paper dark; the toolbar's rule is light ink.
+expect-pixel 100 600 #1c1c1e 4
+expect-pixel 600 44 #e8e8e8 8
+shot today.png
+
+dkey cmd+2
+wait-frame
+expect-pixel 100 600 #1c1c1e 4
+shot library-list.png
+dkey cmd+g
+wait-frame
+shot library-grid.png
+rclick 300 140
+wait-frame
+shot context-menu.png
+dkey esc
+wait-frame
+tap 300 450
+wait-frame
+shot library-grid-inspector.png
+
+dkey cmd+4
+wait-frame
+shot discover.png
+dkey cmd+comma
+wait-frame
+shot settings.png
+
+# The manga reader: pages in their own colours on a dark surround.
+dkey cmd+2
+wait-frame
+dkey cmd+l
+wait-frame
+dkey enter
+wait-frame
+shot reader-spread.png
+dkey esc
+wait-frame
+
+# A book: light text on dark paper.
+dkey cmd+3
+wait-frame
+dkey enter
+wait-frame
+shot book-spread.png
+dkey esc
+wait-frame
+
+# macOS back to light: the window follows.
+appearance light
+wait-frame
+expect-changed
+expect-pixel 100 600 #ffffff 4
+shot light-again.png
+quit

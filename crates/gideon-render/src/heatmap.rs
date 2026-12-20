@@ -168,9 +168,10 @@ impl HeatmapLayout {
 /// Draw the grid onto `canvas`.
 ///
 /// `grid` is one entry per week-column, each holding seven intensity levels
-/// (0..=4, clamped). Extra columns beyond `layout.weeks` are ignored and a
-/// short history simply draws fewer columns — the caller never has to pad or
-/// truncate to match the layout.
+/// (0..=4, clamped), oldest first. Handed more than `layout.weeks` columns
+/// it draws the NEWEST ones — the last column is the week holding today, and
+/// that is the one a reader looks for. A short history simply draws fewer
+/// columns — the caller never has to pad or truncate to match the layout.
 ///
 /// Nothing is drawn outside the layout's own box or outside the canvas, so
 /// this is safe to call with any geometry.
@@ -183,7 +184,8 @@ pub fn draw_heatmap(
     if layout.cell == 0 {
         return;
     }
-    for (col, week) in grid.iter().take(layout.weeks as usize).enumerate() {
+    let skip = grid.len().saturating_sub(layout.weeks as usize);
+    for (col, week) in grid.iter().skip(skip).enumerate() {
         let cell_x = layout.x + col as u32 * (layout.cell + layout.gap);
         for (row, &level) in week.iter().enumerate() {
             let cell_y = layout.y + row as u32 * (layout.cell + layout.gap);
@@ -380,6 +382,37 @@ mod tests {
             canvas.pixel(4, 0),
             [0xFF, 0xFF, 0xFF],
             "third column not drawn"
+        );
+    }
+
+    #[test]
+    fn a_longer_history_keeps_the_newest_weeks_so_today_is_drawn() {
+        // The grid runs oldest to newest, so the column that holds today is
+        // the last one. Handed one week more than the layout holds, the
+        // widget must drop the OLDEST week, not today's.
+        let layout = HeatmapLayout {
+            x: 0,
+            y: 0,
+            weeks: 18,
+            cell: 2,
+            gap: 0,
+        };
+        let mut history = grid(19, 0);
+        history[0] = [1; 7]; // the week that should fall off
+        let today_row = 3; // a Wednesday
+        history[18][today_row] = 4;
+        let mut canvas = RgbPage::new_white(36, 14);
+        draw_heatmap(&mut canvas, &layout, &history, &Palette::INK_RUST);
+        let last_x = (layout.weeks - 1) * layout.cell;
+        assert_eq!(
+            canvas.pixel(last_x, today_row as u32 * layout.cell),
+            Palette::INK_RUST.steps[4],
+            "today's cell must carry its activity colour"
+        );
+        assert_eq!(
+            canvas.pixel(0, 0),
+            Palette::INK_RUST.steps[0],
+            "the oldest week is the one dropped"
         );
     }
 

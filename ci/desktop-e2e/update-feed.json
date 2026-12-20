@@ -1,0 +1,18 @@
+[
+  {
+    "tag_name": "v99.0.0",
+    "body": "A release far in the future, so the check always finds it.",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "gideon-kobo-v99.0.0.zip",
+        "browser_download_url": "https://example.invalid/gideon-kobo-v99.0.0.zip"
+      },
+      {
+        "name": "gideon-desktop-macos-arm64-v99.0.0.dmg",
+        "browser_download_url": "https://example.invalid/gideon-desktop-macos-arm64-v99.0.0.dmg"
+      }
+    ]
+  }
+]

@@ -10,11 +10,24 @@
 //!   the configured (GitHub-hosted) source lists
 //! * `gideon read <file.cbz>` — read on the device framebuffer (Kobo
 //!   builds) or interactively in the terminal (desktop builds)
+//! * `gideon browse` — the touch UI: on the Kobo panel (`kobo` feature), in
+//!   a macOS window (`desktop` feature), or headless with `--screenshot`
 
 // Like `ui`, the MyAnimeList client is only reachable from the on-device
 // browse UI, so it looks dead in non-kobo builds (still exercised by tests).
 #[cfg_attr(not(feature = "kobo"), allow(dead_code))]
 mod mal;
+// The macOS window backend for `browse` (fast UI iteration; exercises none
+// of the Kobo device paths).
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+mod desktop;
+// `browse --script`: drive the desktop build from a script (e2e checks).
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+mod desktop_menu;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+mod desktop_script;
+#[cfg(any(test, feature = "desktop"))]
+mod import;
 mod manga;
 mod reader;
 // Reading-progress sync wiring (gideon-sync bridge). Exercised by tests and the
@@ -73,6 +86,16 @@ enum Command {
     /// Scan a library directory for CBZ files and show progress.
     Library { dir: PathBuf },
 
+    /// List the books (EPUB/PDF) on the shelf the Library's Books tab shows.
+    Books {
+        /// The Books folder (/mnt/onboard/Books on a Kobo).
+        dir: PathBuf,
+    },
+
+    /// Show what gideon's reader makes of an EPUB: its chapters and the
+    /// opening lines of each.
+    Book { path: PathBuf },
+
     /// List manga sources available from configured source lists.
     Sources {
         /// Additional source list URLs (on top of the preinstalled ones).
@@ -119,15 +142,25 @@ enum Command {
         major: bool,
     },
 
-    /// Browse the library and manga sources on the device's touch screen.
+    /// Browse the library and manga sources on the device's touch screen
+    /// (or, in `desktop` builds, in a window with the mouse as the finger).
     Browse {
-        /// Library directory.
-        #[arg(long, default_value = "/mnt/onboard/Manga")]
-        library: PathBuf,
-        /// Render the home screen to a PNG and exit (headless desktop
+        /// Library directory. Default: /mnt/onboard/Manga; desktop builds:
+        /// GIDEON_LIBRARY, else the folder used last, else ~/Documents/Manga
+        /// if it exists, else ~/Documents/gideon/Manga (created).
+        #[arg(long)]
+        library: Option<PathBuf>,
+        /// Render a screen to a PNG and exit (headless desktop
         /// verification; no device needed).
         #[arg(long)]
         screenshot: Option<PathBuf>,
+        /// Which screen `--screenshot` renders: today, library, books, or
+        /// reader (the first EPUB on the shelf, open at its first page).
+        /// Default: library (desktop builds: the app's own landing screen).
+        #[arg(long)]
+        screen: Option<String>,
+        #[command(flatten)]
+        desktop: DesktopArgs,
     },
 
     /// Open a CBZ for reading.
@@ -138,6 +171,23 @@ enum Command {
         progress_file: Option<PathBuf>,
     },
 }
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+use desktop::DesktopArgs;
+
+/// `browse` without `--library`: the Kobo's library folder, or on the
+/// desktop the resolved (and, the first time, created) one.
+fn default_browse_library() -> Result<PathBuf> {
+    #[cfg(all(feature = "desktop", target_os = "macos", not(feature = "kobo")))]
+    return desktop::default_library();
+    #[cfg(not(all(feature = "desktop", target_os = "macos", not(feature = "kobo"))))]
+    Ok(PathBuf::from("/mnt/onboard/Manga"))
+}
+
+/// Desktop-window options; none outside `desktop` builds on macOS.
+#[cfg(not(all(feature = "desktop", target_os = "macos")))]
+#[derive(clap::Args, Debug, Clone)]
+struct DesktopArgs {}
 
 #[derive(Subcommand)]
 enum SourceCommand {
@@ -183,6 +233,18 @@ enum MangaCommand {
 }
 
 fn main() -> Result<()> {
+    // Opened as gideon.app: log to a file. With no arguments (a Finder
+    // launch, or the desktop binary run bare) browse the user's library in a
+    // window. With arguments the CLI is as usual.
+    #[cfg(all(feature = "desktop", target_os = "macos", not(feature = "kobo")))]
+    {
+        if desktop::in_app_bundle() {
+            desktop::log_to_file();
+        }
+        if desktop::user_args().is_empty() {
+            return desktop::app_main();
+        }
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Info { path } => cmd_info(path),
@@ -232,10 +294,20 @@ fn main() -> Result<()> {
             } => manga::cmd_manga_download(&data_dir(), &source, &manga_id, &chapter_id, &library),
         },
         Command::Update { check, major } => cmd_update(check, major),
+        Command::Books { dir } => cmd_books(dir),
+        Command::Book { path } => cmd_book(path),
         Command::Browse {
             library,
             screenshot,
-        } => cmd_browse(library, screenshot),
+            screen,
+            desktop,
+        } => {
+            let library = match library {
+                Some(library) => library,
+                None => default_browse_library()?,
+            };
+            cmd_browse(library, screenshot, screen.as_deref(), desktop)
+        }
         Command::Read {
             path,
             progress_file,
@@ -367,6 +439,70 @@ fn cmd_library(dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn cmd_books(dir: PathBuf) -> Result<()> {
+    let books = gideon_core::books::scan(&dir)
+        .with_context(|| format!("couldn't read the Books folder {}", dir.display()))?;
+    if books.is_empty() {
+        println!("No books in {}.", dir.display());
+        return Ok(());
+    }
+    println!("{} book(s) in {}\n", books.len(), dir.display());
+    for book in books {
+        println!(
+            "  [{:>4}] {} ({})",
+            book.format,
+            book.label(),
+            book.relative_path
+        );
+    }
+    Ok(())
+}
+
+fn cmd_book(path: PathBuf) -> Result<()> {
+    use std::io::Write as _;
+
+    let text = gideon_core::epub::load(&path)
+        .with_context(|| format!("couldn't open {}", path.display()))?;
+    let pictures = text
+        .chapters
+        .iter()
+        .flat_map(|c| c.blocks.iter())
+        .filter(|b| matches!(b, gideon_core::BookBlock::Image(_)))
+        .count();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{} — {}\n",
+        text.title.as_deref().unwrap_or("(untitled)"),
+        text.author.as_deref().unwrap_or("(unknown author)")
+    ));
+    out.push_str(&format!(
+        "{} chapter(s), {} paragraph(s), {} picture(s), {} contents entr{}\n\n",
+        text.chapters.len(),
+        text.block_count() - pictures,
+        pictures,
+        text.toc.len(),
+        if text.toc.len() == 1 { "y" } else { "ies" }
+    ));
+    for (i, chapter) in text.chapters.iter().enumerate() {
+        out.push_str(&format!(
+            "  {:>3}. {} ({} paragraphs)\n",
+            i + 1,
+            chapter.title.as_deref().unwrap_or("(no heading)"),
+            chapter.blocks.len()
+        ));
+        if let Some(first) = chapter.blocks.iter().find_map(|b| match b {
+            gideon_core::BookBlock::Paragraph(p) => Some(p.text()),
+            _ => None,
+        }) {
+            let preview: String = first.chars().take(72).collect();
+            out.push_str(&format!("       {preview}\n"));
+        }
+    }
+    // A closed pipe (`| head`) is not an error worth a panic.
+    let _ = std::io::stdout().write_all(out.as_bytes());
+    Ok(())
+}
+
 fn cmd_sources(add_lists: Vec<Url>, no_defaults: bool) -> Result<()> {
     let mut lists = if no_defaults {
         SourceLists::new(Vec::new())
@@ -420,10 +556,18 @@ fn reader_settings() -> (FitMode, u32) {
 }
 
 /// Data directory holding settings.json: $GIDEON_DATA_DIR if set (the Kobo
-/// install uses .adds/gideon/data), otherwise ~/.config/gideon.
+/// install uses .adds/gideon/data), otherwise ~/.config/gideon — or, in the
+/// macOS desktop build, ~/Library/Application Support/gideon.
 fn data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("GIDEON_DATA_DIR") {
         return PathBuf::from(dir);
+    }
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("gideon");
     }
     std::env::var("HOME")
         .map(|home| PathBuf::from(home).join(".config").join("gideon"))
@@ -565,17 +709,26 @@ fn cmd_update(check_only: bool, allow_major: bool) -> Result<()> {
     Ok(())
 }
 
-/// Render the browse home screen headlessly to a PNG (desktop builds and
-/// CI smoke tests).
-fn browse_screenshot(library: PathBuf, out: PathBuf) -> Result<()> {
+/// Render one browse screen headlessly to a PNG (desktop builds and CI
+/// smoke tests).
+#[cfg_attr(all(feature = "desktop", target_os = "macos"), allow(dead_code))]
+fn browse_screenshot(library: PathBuf, out: PathBuf, screen: Option<&str>) -> Result<()> {
     use gideon_device::{Display as _, FakeInput, MemoryDisplay};
+
+    let screen = screen.unwrap_or("library");
+    let start = parse_start_screen(screen)?;
 
     let display = MemoryDisplay::new(1072, 1448);
     let input = FakeInput::new(Vec::new());
     let gateway = ui::AidokuGateway::new(data_dir());
     let settings = gideon_core::Settings::load(&data_dir()).unwrap_or_default();
-    let mut app =
-        ui::UiApp::new(display, input, gateway, library).with_profile(&settings.active_profile);
+    // The settings dir too, so a screenshot shows the views the device's
+    // settings pick (the Library's shelf or list, the reader's typography).
+    let mut app = ui::UiApp::new(display, input, gateway, library.clone())
+        .with_books_dir(ui::books_dir_for(&library))
+        .with_profile(&settings.active_profile)
+        .with_settings_dir(data_dir())
+        .with_start(start);
     app.render_once()?;
 
     let display = app.display();
@@ -583,18 +736,36 @@ fn browse_screenshot(library: PathBuf, out: PathBuf) -> Result<()> {
         image::GrayImage::from_raw(display.width(), display.height(), display.buffer.clone())
             .context("screen buffer has unexpected size")?;
     gray.save(&out)?;
-    println!("Rendered home screen to {}", out.display());
+    println!("Rendered the {screen} screen to {}", out.display());
     Ok(())
 }
 
+/// The `browse --screen` names.
+fn parse_start_screen(screen: &str) -> Result<ui::StartScreen> {
+    Ok(match screen {
+        "today" => ui::StartScreen::Today,
+        "library" | "manga" => ui::StartScreen::Library,
+        "books" => ui::StartScreen::Books,
+        "reader" => ui::StartScreen::Reader,
+        other => {
+            anyhow::bail!("unknown screen {other:?}: expected today, library, books or reader")
+        }
+    })
+}
+
 #[cfg(feature = "kobo")]
-fn cmd_browse(library: PathBuf, screenshot: Option<PathBuf>) -> Result<()> {
+fn cmd_browse(
+    library: PathBuf,
+    screenshot: Option<PathBuf>,
+    screen: Option<&str>,
+    _desktop: DesktopArgs,
+) -> Result<()> {
     use gideon_device::kobo::KoboDisplay;
     use gideon_device::kobo_input::KoboTouch;
     use gideon_device::{Display as _, TouchTransform};
 
     if let Some(out) = screenshot {
-        return browse_screenshot(library, out);
+        return browse_screenshot(library, out, screen);
     }
 
     // Capture the executable path FIRST, before anything else can run: an
@@ -656,17 +827,21 @@ fn cmd_browse(library: PathBuf, screenshot: Option<PathBuf>) -> Result<()> {
     // TODO: `saved.auto_check_updates` is persisted by the Settings screen
     // but nothing acts on it yet. When wiring it up, run the check on an
     // idle Home repaint — a network call here would delay the first paint.
-    // Frontlight: restore the saved levels, persist every change from the
-    // reader's edge slides.
+    // Frontlight: restore the saved levels. Changes from the sliders and
+    // edge slides are coalesced: the lamp gets the newest level at most
+    // every 100 ms while a finger moves, and the final level (plus one
+    // settings save) when input stops.
     let mut frontlight = gideon_device::KoboFrontlight::new(
         saved.frontlight_brightness.min(100) as u8,
         saved.frontlight_warmth.min(100) as u8,
     );
     frontlight.apply();
-    let lights = Box::new(PersistedLights {
-        inner: frontlight,
-        data_dir: data_dir.clone(),
-    });
+    let lights_dir = data_dir.clone();
+    let lights = Box::new(gideon_device::CoalescedLight::new(
+        frontlight,
+        Box::new(gideon_device::SystemClock),
+        Box::new(move |b, w| persist_frontlight(&lights_dir, b, w)),
+    ));
     // Power button / sleep cover: suspend to RAM via the Nickel/KOReader
     // sysfs dance. The call blocks until the device wakes up.
     let sleeper: ui::SleepFn = Box::new(|| {
@@ -682,7 +857,8 @@ fn cmd_browse(library: PathBuf, screenshot: Option<PathBuf>) -> Result<()> {
     display.set_color_post_process(gideon_device::ColorPostProcess::from_setting(
         &saved.color_post_process,
     ));
-    let result = ui::UiApp::new(display, input, gateway, library)
+    let result = ui::UiApp::new(display, input, gateway, library.clone())
+        .with_books_dir(ui::books_dir_for(&library))
         .with_profile(&saved.active_profile)
         .with_reader_settings(fit, rotation)
         .with_sleeper(sleeper)
@@ -726,48 +902,84 @@ fn cmd_browse(library: PathBuf, screenshot: Option<PathBuf>) -> Result<()> {
         }
         Ok(ui::Exit::Close) => {}
     }
+    // Back to the launcher — unless that launcher is an older copy whose
+    // exit path would restart Nickel in place on MTK (see below).
+    if let Some(bin_dir) = restart_exe.as_deref().and_then(std::path::Path::parent) {
+        stale_launcher_exit(bin_dir);
+    }
     result.map(|_| ())
 }
 
-/// Frontlight wrapper that writes every change through to settings.json,
-/// so brightness and warmth survive restarts.
+/// The session was started by a launcher that an in-app update has since
+/// replaced on disk (`manga::LAUNCHER_STALE_MARKER` is present). The shell
+/// waiting for us still runs the OLD script, and before v1.0.37 that
+/// script's exit path restarts Nickel in place — which on MTK Kobos panics
+/// the kernel inside NickelMenu's failsafe window and removes NickelMenu
+/// (koreader/koreader#12739; see `is_mtk_platform` in gideon-launch.sh).
+/// So on MTK, do what the current launcher does instead: put a parked
+/// NickelMenu library back, then reboot. The old launcher is stopped first
+/// so it cannot start Nickel while the reboot is under way. Elsewhere, or
+/// without the marker, this returns and the launcher takes over as usual.
 #[cfg(feature = "kobo")]
-struct PersistedLights {
-    inner: gideon_device::KoboFrontlight,
-    data_dir: PathBuf,
-}
-
-#[cfg(feature = "kobo")]
-impl PersistedLights {
-    fn persist(&self) {
-        use gideon_device::LightControl as _;
-        let mut settings = gideon_core::Settings::load(&self.data_dir).unwrap_or_default();
-        settings.frontlight_brightness = u32::from(self.inner.brightness());
-        settings.frontlight_warmth = u32::from(self.inner.warmth());
-        if let Err(e) = settings.save(&self.data_dir) {
-            eprintln!("gideon: couldn't persist frontlight settings: {e}");
+fn stale_launcher_exit(bin_dir: &std::path::Path) {
+    let marker = bin_dir.join(manga::LAUNCHER_STALE_MARKER);
+    if !should_reboot_past_stale_launcher(
+        marker.exists(),
+        std::env::var("PLATFORM").ok().as_deref(),
+        std::path::Path::new("/dev/wmtWifi").exists(),
+    ) {
+        return;
+    }
+    eprintln!(
+        "gideon: launcher was replaced this session (MTK); rebooting instead of returning to it"
+    );
+    let _ = std::fs::remove_file(&marker);
+    let lib = std::path::Path::new("/usr/local/Kobo/imageformats/libnm.so");
+    let parked = lib.with_extension("so.failsafe");
+    if parked.exists() && !lib.exists() {
+        let _ = std::fs::rename(&parked, lib);
+    }
+    // Freeze the old launcher (our parent) so its in-place Nickel restart
+    // can never run; the reboot's final SIGKILL still ends it.
+    let _ = std::process::Command::new("kill")
+        .args(["-STOP", &std::os::unix::process::parent_id().to_string()])
+        .status();
+    let _ = std::process::Command::new("sync").status();
+    if std::process::Command::new("reboot").status().is_ok() {
+        // Wait for init to take the system down; returning would only hand
+        // control back to the (stopped) launcher.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
         }
     }
+    // reboot itself failed: let the old launcher carry on rather than
+    // leave the screen dead.
+    let _ = std::process::Command::new("kill")
+        .args(["-CONT", &std::os::unix::process::parent_id().to_string()])
+        .status();
 }
 
-#[cfg(feature = "kobo")]
-impl gideon_device::LightControl for PersistedLights {
-    fn brightness(&self) -> u8 {
-        self.inner.brightness()
-    }
+/// Whether gideon must reboot the device itself at exit: only when the
+/// launcher waiting for it is stale AND the device is an MTK Kobo (the
+/// same test as `is_mtk_platform` in gideon-launch.sh).
+#[cfg_attr(not(feature = "kobo"), allow(dead_code))]
+fn should_reboot_past_stale_launcher(
+    marker: bool,
+    platform: Option<&str>,
+    wmt_wifi_node: bool,
+) -> bool {
+    marker && (platform.is_some_and(|p| p.starts_with("mt")) || wmt_wifi_node)
+}
 
-    fn set_brightness(&mut self, percent: u8) {
-        self.inner.set_brightness(percent);
-        self.persist();
-    }
-
-    fn warmth(&self) -> u8 {
-        self.inner.warmth()
-    }
-
-    fn set_warmth(&mut self, percent: u8) {
-        self.inner.set_warmth(percent);
-        self.persist();
+/// Save the frontlight levels to settings.json, so brightness and warmth
+/// survive restarts. Called once per settled adjustment, not per step.
+#[cfg(any(feature = "kobo", all(feature = "desktop", target_os = "macos")))]
+fn persist_frontlight(data_dir: &std::path::Path, brightness: u8, warmth: u8) {
+    let mut settings = gideon_core::Settings::load(data_dir).unwrap_or_default();
+    settings.frontlight_brightness = u32::from(brightness);
+    settings.frontlight_warmth = u32::from(warmth);
+    if let Err(e) = settings.save(data_dir) {
+        eprintln!("gideon: couldn't persist frontlight settings: {e}");
     }
 }
 
@@ -821,14 +1033,30 @@ fn show_fatal_on_display(display: &mut impl gideon_device::Display, message: &st
     std::thread::sleep(std::time::Duration::from_secs(20));
 }
 
-#[cfg(not(feature = "kobo"))]
-fn cmd_browse(library: PathBuf, screenshot: Option<PathBuf>) -> Result<()> {
+#[cfg(all(feature = "desktop", target_os = "macos", not(feature = "kobo")))]
+fn cmd_browse(
+    library: PathBuf,
+    screenshot: Option<PathBuf>,
+    screen: Option<&str>,
+    desktop: DesktopArgs,
+) -> Result<()> {
+    desktop::browse(library, screenshot, screen, desktop)
+}
+
+#[cfg(not(any(feature = "kobo", all(feature = "desktop", target_os = "macos"))))]
+fn cmd_browse(
+    library: PathBuf,
+    screenshot: Option<PathBuf>,
+    screen: Option<&str>,
+    _desktop: DesktopArgs,
+) -> Result<()> {
     match screenshot {
-        Some(out) => browse_screenshot(library, out),
+        Some(out) => browse_screenshot(library, out, screen),
         None => {
             println!(
                 "gideon browse drives the e-ink display and touch screen, which need \
-                 a Kobo device build (--features kobo).\nUse --screenshot out.png to \
+                 a Kobo device build (--features kobo), or a macOS window \
+                 (--features desktop).\nUse --screenshot out.png to \
                  render the home screen headlessly instead."
             );
             Ok(())
@@ -922,6 +1150,30 @@ fn run_reader<D: gideon_device::Display>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_launcher_reboots_only_on_mtk_with_the_marker() {
+        // Libra Colour / Clara BW-Colour report mt8113t-ntx.
+        assert!(should_reboot_past_stale_launcher(
+            true,
+            Some("mt8113t-ntx"),
+            false
+        ));
+        assert!(should_reboot_past_stale_launcher(true, None, true));
+        // Current launcher (no marker): it handles the exit itself.
+        assert!(!should_reboot_past_stale_launcher(
+            false,
+            Some("mt8113t-ntx"),
+            true
+        ));
+        // Non-MTK Kobos keep the in-place restart even with an old launcher.
+        assert!(!should_reboot_past_stale_launcher(
+            true,
+            Some("mx6sll-ntx"),
+            false
+        ));
+        assert!(!should_reboot_past_stale_launcher(true, None, false));
+    }
 
     #[test]
     fn sanitize_exe_path_strips_the_deleted_marker() {

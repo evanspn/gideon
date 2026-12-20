@@ -1,0 +1,32 @@
+# The desktop Today at 1440x900 (one pixel per point): stats and a year of
+# heatmap on the left, Continue with a Resume button and Waiting for you
+# on the right. Ink & Rust accent #a85f38 (#8e502f under the pointer).
+expect-flush full
+shot today.png
+
+# Resume is an accent button at the right column's Continue card.
+expect-pixel 1152 177 #a85f38 8
+expect-pixel 2 96 #a85f38 8
+
+# Hover darkens the button, and only repaints partially.
+hover 1152 177
+wait-frame
+expect-flush partial
+expect-pixel 1152 177 #8e502f 8
+
+# The wheel does nothing on Today.
+scroll 600 400 300
+hover 600 600
+wait-frame
+expect-flush partial
+
+# Resume opens what Continue names (the fixture's book), Esc comes back.
+tap 1152 177
+wait-frame
+expect-changed
+shot today-resumed.png
+dkey esc
+wait-frame
+expect-pixel 2 96 #a85f38 8
+expect-pixel 1152 177 #a85f38 8
+quit

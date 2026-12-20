@@ -18,16 +18,37 @@ name: Release
 # works with no bypass. The release is only published after the full
 # quality gate and the QEMU integration tests pass against the exact
 # binaries being shipped.
+#
+# Speed: after `version`, three jobs run side by side and `publish` waits
+# for all of them — the quality gate (`gate`), the Kobo bundle (`kobo`) and
+# the macOS .dmg (`macos`). A release takes as long as the slowest of the
+# three, not their sum. Every job builds and tests the exact commit the tag
+# will point at (github.sha), never a later main.
 on:
   push:
     branches: [main]
-    # A docs-only merge ships no new binary, so it should not cut a release.
-    # Safe to filter here (unlike CI) because this workflow is not a required
-    # status check — skipping it blocks nothing.
+    # A merge that ships no new binary should not cut a release. The web
+    # dashboard is deployed by deploy-web.yml, not shipped in the bundle, so
+    # a web-only merge used to mint a version, a tag and an OTA VERSION for
+    # a byte-identical binary — every device offered an update with nothing
+    # in it. Safe to filter here (unlike CI) because this workflow is not a
+    # required status check — skipping it blocks nothing. paths-ignore skips
+    # only when EVERY changed file matches, so a merge that touches both the
+    # dashboard and a crate still releases.
     paths-ignore:
+      - 'web/**'
+      - 'api/**'
+      - 'vercel.json'
       - 'docs/**'
       - '**/*.md'
       - 'LICENSE'
+      # Other workflows and repo metadata: no shipped byte depends on them.
+      # (release.yml itself is deliberately NOT listed: a change to it
+      # should be exercised by a real release.)
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/post-merge.yml'
+      - '.github/workflows/deploy-web.yml'
+      - '.github/CODEOWNERS'
   workflow_dispatch:
     inputs:
       bump:
@@ -51,19 +72,26 @@ env:
   FONTCONFIG_NO_PKG_CONFIG: "1"
 
 jobs:
-  release:
-    name: Build and publish release
+  # The release version, decided once and shared by the Kobo and macOS
+  # builds. Skipping this job ([skip release]) skips everything after it.
+  version:
+    name: Determine release version
     runs-on: ubuntu-latest
-    # Slowest observed end-to-end: 5m07 (build + QEMU tests + publish).
-    timeout-minutes: 20
+    timeout-minutes: 5
     if: >
       github.event_name == 'workflow_dispatch' ||
       !contains(github.event.head_commit.message, '[skip release]')
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      bump: ${{ steps.version.outputs.bump }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          # Tags are needed to find the highest release. The commit being
+          # released, not main's tip: a run that waited in the `release`
+          # queue must not version (or build) a later merge's tree.
           fetch-depth: 0
-          ref: main
+          ref: ${{ github.sha }}
 
       - name: Determine release version
         id: version
@@ -77,7 +105,7 @@ jobs:
         run: |
           level="$BUMP_INPUT"
           if [ -z "$level" ]; then
-            level=patch
+            level="patch"
             case "$COMMIT_MSG" in
               *"[major]"*) level=major ;;
               *"[minor]"*) level=minor ;;
@@ -90,44 +118,43 @@ jobs:
           echo "bump=$bump" >> "$GITHUB_OUTPUT"
           echo "Releasing v$version (bump: $bump, level: $level)"
 
-      # Bake the release version into the build (runner-local only; never
-      # committed) so the binary's --version and OTA comparisons match the
-      # published release.
+  # fmt, clippy, the workspace tests and the installer tests, at the
+  # release version. Its own job so it runs alongside the builds instead
+  # of in front of them; publish needs it, so a failure still blocks the
+  # release.
+  #
+  # Deliberately NOT skipped when CI already passed on this commit: CI tests
+  # Cargo.toml's version, this tests the bumped release version, and
+  # behaviour can depend on it (CARGO_PKG_VERSION reaches the UI, the
+  # updater's version comparisons and, before it was masked, pinned frame
+  # hashes). Off the critical path it costs no wall-clock time anyway.
+  gate:
+    name: Quality gate (release version)
+    needs: version
+    runs-on: ubuntu-latest
+    # Warm: ~3 minutes. Cold cache: ~6.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
       - name: Apply version bump (build-only)
-        if: steps.version.outputs.bump == 'yes'
+        if: needs.version.outputs.bump == 'yes'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          version="${{ steps.version.outputs.version }}"
           current=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          sed -i "0,/^version = \"$current\"/s//version = \"$version\"/" Cargo.toml
+          sed -i "0,/^version = \"$current\"/s//version = \"$VERSION\"/" Cargo.toml
+          grep -m1 '^version' Cargo.toml
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: armv7-unknown-linux-musleabihf
       - uses: Swatinem/rust-cache@v2
-      # Bounded and retried: an unreachable apt mirror used to hang this step
-      # for tens of minutes with no signal, holding up every release behind it.
-      # Three short attempts fail in ~5 minutes with a clear message instead.
-      - name: Install QEMU
-        timeout-minutes: 6
-        run: |
-          for attempt in 1 2 3; do
-            if timeout 60 sudo apt-get update \
-              && timeout 60 sudo apt-get install -y qemu-user-static; then
-              exit 0
-            fi
-            echo "apt attempt $attempt failed; retrying" >&2
-            sleep 15
-          done
-          echo "could not install qemu-user-static after 3 attempts" >&2
-          exit 1
-      - name: Install cross
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cross
 
       - name: Refresh Cargo.lock after bump
-        if: steps.version.outputs.bump == 'yes'
+        if: needs.version.outputs.bump == 'yes'
         run: cargo update --workspace
 
       - name: Quality gate (fmt, clippy, tests, installer)
@@ -137,18 +164,103 @@ jobs:
           cargo test --workspace
           ./ci/installer_test.sh
 
-      - name: Build Kobo binaries (armv7)
+  # The Kobo bundle: armv7 builds, QEMU tests, assets. Its assets are handed
+  # to the publish job, which also waits for the gate and the macOS .dmg, so
+  # nothing is released unless all three pass.
+  kobo:
+    name: Build Kobo release assets
+    needs: version
+    runs-on: ubuntu-latest
+    # Warm: ~3.5 minutes. Cold cache (both armv7 target dirs): ~8.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      # Bake the release version into the build (runner-local only; never
+      # committed) so the binary's --version and OTA comparisons match the
+      # published release.
+      - name: Apply version bump (build-only)
+        if: needs.version.outputs.bump == 'yes'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cross build --release --features gideon-app/kobo --target armv7-unknown-linux-musleabihf
+          current=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          sed -i "0,/^version = \"$current\"/s//version = \"$VERSION\"/" Cargo.toml
+          grep -m1 '^version' Cargo.toml
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      # Caches target/ including the nested target/plain (see below);
+      # rust-cache recurses into nested target dirs.
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Refresh Cargo.lock after bump
+        if: needs.version.outputs.bump == 'yes'
+        run: cargo update --workspace
+
+      # Both armv7 binaries, and QEMU, at once. Each build spends most of
+      # its time in a single rustc (gideon-app, codegen-units = 1), so on a
+      # 4-core runner they barely slow each other down. The plain build
+      # gets its own target dir: one cargo per target dir, or they
+      # serialise on cargo's lock. The plain binary is never shipped — it
+      # only drives the memory-display half of the QEMU tests.
+      - name: Build Kobo binaries (armv7) and install QEMU
+        run: |
+          # Bounded and retried: an unreachable apt mirror used to hang the
+          # install for tens of minutes with no signal. qemu-user-static is
+          # a virtual package on Ubuntu 26.04 runners, provided by
+          # qemu-user-binfmt; try the real name, then the provider.
+          install_qemu() {
+            for attempt in 1 2 3; do
+              if timeout 60 sudo apt-get update \
+                && { timeout 60 sudo apt-get install -y qemu-user-static \
+                     || timeout 60 sudo apt-get install -y qemu-user-binfmt; }; then
+                return 0
+              fi
+              echo "apt attempt $attempt failed; retrying" >&2
+              sleep 15
+            done
+            echo "could not install qemu-user-static after 3 attempts" >&2
+            return 1
+          }
+          install_qemu > "$RUNNER_TEMP/qemu-install.log" 2>&1 &
+          qemu_pid=$!
+          cross build --release --target armv7-unknown-linux-musleabihf \
+            --target-dir target/plain > "$RUNNER_TEMP/build-plain.log" 2>&1 &
+          plain_pid=$!
+
+          kobo_rc=0
+          cross build --release --features gideon-app/kobo \
+            --target armv7-unknown-linux-musleabihf || kobo_rc=$?
+          plain_rc=0
+          wait "$plain_pid" || plain_rc=$?
+          qemu_rc=0
+          wait "$qemu_pid" || qemu_rc=$?
+
+          echo "::group::plain armv7 build (exit $plain_rc)"
+          cat "$RUNNER_TEMP/build-plain.log"
+          echo "::endgroup::"
+          echo "::group::QEMU install (exit $qemu_rc)"
+          cat "$RUNNER_TEMP/qemu-install.log"
+          echo "::endgroup::"
+          [ "$kobo_rc" -eq 0 ] || { echo "::error::Kobo armv7 build failed (exit $kobo_rc)"; exit 1; }
+          [ "$plain_rc" -eq 0 ] || { echo "::error::plain armv7 build failed (exit $plain_rc)"; exit 1; }
+          [ "$qemu_rc" -eq 0 ] || { echo "::error::could not install QEMU"; exit 1; }
           cp target/armv7-unknown-linux-musleabihf/release/gideon /tmp/gideon-kobo
-          cross build --release --target armv7-unknown-linux-musleabihf
 
       - name: Run QEMU integration tests against the release binaries
-        run: ./ci/qemu_integration.sh /tmp/gideon-kobo target/armv7-unknown-linux-musleabihf/release/gideon
+        run: ./ci/qemu_integration.sh /tmp/gideon-kobo target/plain/armv7-unknown-linux-musleabihf/release/gideon
 
       - name: Assemble versioned bundle
         run: |
-          version="${{ steps.version.outputs.version }}"
+          version="${{ needs.version.outputs.version }}"
           mkdir -p "/tmp/gideon-kobo-v${version}"
           cp /tmp/gideon-kobo "/tmp/gideon-kobo-v${version}/gideon"
           cp installer/install.sh installer/gideon-launch.sh installer/nickelmenu-gideon installer/INSTALL.md "/tmp/gideon-kobo-v${version}/"
@@ -161,20 +273,274 @@ jobs:
           mkdir -p /tmp/release-assets
           cp "/tmp/gideon-kobo-v${version}/VERSION" /tmp/release-assets/VERSION
 
+      # The book reader's offline dictionary: WordNet 3.1 (Princeton), as
+      # StarDict. Devices fetch releases/latest/download/wordnet-3.1-stardict.zip
+      # when a reader presses a word with no dictionary installed. Built per
+      # release so the asset is always there; a failed download of the source
+      # data must not block the app release.
+      - name: Build the WordNet dictionary asset
+        continue-on-error: true
+        run: |
+          mkdir -p /tmp/wordnet-src /tmp/wordnet-out
+          curl -sSfL --retry 3 -o /tmp/wordnet-src/wn3.1.dict.tar.gz https://wordnetcode.princeton.edu/wn3.1.dict.tar.gz
+          tar -xzf /tmp/wordnet-src/wn3.1.dict.tar.gz -C /tmp/wordnet-src
+          python3 -I scripts/wn2stardict.py /tmp/wordnet-src/dict /tmp/wordnet-out/wordnet
+          (cd /tmp/wordnet-out && zip -r /tmp/release-assets/wordnet-3.1-stardict.zip wordnet)
+          ls -la /tmp/release-assets
+
       - name: Smoke-test the bundle installer
         run: |
-          version="${{ steps.version.outputs.version }}"
+          version="${{ needs.version.outputs.version }}"
           mkdir -p /tmp/fake-kobo/.kobo /tmp/fake-kobo/.adds/nm
           sh "/tmp/gideon-kobo-v${version}/install.sh" --root /tmp/fake-kobo
           grep -F "gideon ${version}" /tmp/fake-kobo/.adds/gideon/VERSION
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      # Everything the publish job attaches, in one place.
+      - name: Collect release assets
+        run: |
+          version="${{ needs.version.outputs.version }}"
+          cp "/tmp/gideon-kobo-v${version}.zip" /tmp/release-assets/
+          ls -la /tmp/release-assets
+      - uses: actions/upload-artifact@v7
         with:
-          tag_name: v${{ steps.version.outputs.version }}
+          name: kobo-release-assets
+          path: /tmp/release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The macOS desktop app as a drag-to-install .dmg, built at the release's
+  # version and smoke-tested (ci/desktop-smoke.sh) before it is handed to
+  # the publish job. A failing smoke fails this job, which blocks the whole
+  # release: publish needs it.
+  #
+  # Signing (docs/MACOS_SIGNING.md): with the MACOS_CERT_P12 secret set, the
+  # app and .dmg are signed with the Developer ID certificate (hardened
+  # runtime), the .dmg is notarized and stapled, and the smoke also requires
+  # Gatekeeper to accept both as notarized. Without it the build is ad-hoc
+  # signed, as before. Secrets reach this workflow only on pushes to main
+  # and manual runs; it has no pull_request trigger, and CI's PR `desktop`
+  # job never uses them.
+  macos:
+    name: Build and smoke-test the macOS .dmg
+    needs: version
+    runs-on: macos-latest
+    # Signed, warm: ~3.5 minutes (release build ~2.5, notarization ~30s
+    # overlapped with the ~45s smoke). The budget covers a cold cache and a
+    # slow notary queue.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The commit the release tag will point at (target_commitish).
+          ref: ${{ github.sha }}
+
+      # Same runner-local bump as the Kobo job, so Info.plist and
+      # `gideon --version` carry the release version. BSD sed has no
+      # `0,/re/` address; awk replaces only the first `version =` line.
+      - name: Apply version bump (build-only)
+        if: needs.version.outputs.bump == 'yes'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '!done && /^version = "/ { print "version = \"" v "\""; done=1; next } { print }' \
+            Cargo.toml > Cargo.toml.new
+          mv Cargo.toml.new Cargo.toml
+          grep -m1 '^version' Cargo.toml
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Refresh Cargo.lock after bump
+        if: needs.version.outputs.bump == 'yes'
+        run: cargo update --workspace
+
+      # Secrets can't be tested in `if:`; this step decides once.
+      - name: Check for signing credentials
+        id: creds
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          if [ -z "$MACOS_CERT_P12" ]; then
+            echo "::notice title=macOS signing::unsigned build: MACOS_CERT_P12 not set (ad-hoc signed, not notarized)"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A signed but un-notarized .dmg is still blocked by Gatekeeper:
+          # with the certificate present, a missing notary secret is an error.
+          missing=""
+          for name in MACOS_CERT_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            eval "value=\${$name}"
+            [ -n "$value" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=macOS signing::MACOS_CERT_P12 is set but these secrets are not:$missing"
+            exit 1
+          fi
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      # A throwaway keychain holding only the Developer ID certificate,
+      # deleted in the always() step below.
+      - name: Import the Developer ID certificate
+        id: keychain
+        if: steps.creds.outputs.signed == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set +x
+          keychain="$RUNNER_TEMP/gideon-signing.keychain-db"
+          kc_pass="$(openssl rand -base64 32)"
+          echo "::add-mask::$kc_pass"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          p12="$RUNNER_TEMP/developer-id.p12"
+          (umask 077 && printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$p12")
+          security import "$p12" -k "$keychain" -f pkcs12 -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain" > /dev/null
+          # The Developer ID G2 intermediate, so the identity validates even
+          # if the runner image lacks it and the .p12 holds only the leaf.
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
+            https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" || true
+          # Prepend to the user search list so codesign finds the identity.
+          # shellcheck disable=SC2046 # one path per word, as security prints them
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$keychain"
+          line="$(security find-identity -v -p codesigning "$keychain" | grep '"Developer ID Application: ' | head -n 1)"
+          if [ -z "$line" ]; then
+            echo "::error title=macOS signing::no valid 'Developer ID Application' identity in MACOS_CERT_P12"
+            exit 1
+          fi
+          # Sign by SHA-1 hash: unambiguous even if a name repeats.
+          hash="$(echo "$line" | awk '{print $2}')"
+          name="${line#*\"}"
+          name="${name%\"*}"
+          echo "identity=$hash" >> "$GITHUB_OUTPUT"
+          echo "Signing with $name ($hash)"
+
+      - name: Build gideon.app and the .dmg
+        env:
+          # Empty when unsigned: package-macos.sh then signs ad-hoc.
+          MACOS_SIGN_IDENTITY: ${{ steps.keychain.outputs.identity }}
+        run: scripts/package-macos.sh "$RUNNER_TEMP/dist"
+
+      # Notarization (Apple's queue: ~30s typically, minutes at worst) runs
+      # in the background while the full smoke — mount, signature, first
+      # frame, every e2e script, launching the app — runs on a copy of the
+      # same .dmg. Stapling only appends the ticket to the .dmg; it never
+      # touches the app inside. The stapled .dmg then gets the quick checks
+      # (--checks-only): stapler, spctl on the .dmg and on the app
+      # ("Notarized Developer ID"), signature, versions, and the app's
+      # content hash must equal the one the full smoke exercised.
+      - name: Notarize the .dmg and smoke-test it
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SIGNED: ${{ steps.creds.outputs.signed }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          dmg="$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.dmg"
+          smoke="$RUNNER_TEMP/desktop-smoke"
+          if [ "$SIGNED" != true ]; then
+            unset NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID
+            ci/desktop-smoke.sh "$dmg" "$smoke/full" --expect-version "$VERSION"
+            exit 0
+          fi
+
+          # The smoke mounts its own copy, so stapling can write the
+          # original while the copy is attached.
+          mkdir -p "$RUNNER_TEMP/smoke-copy"
+          cp "$dmg" "$RUNNER_TEMP/smoke-copy/gideon-desktop-macos-arm64.dmg"
+          scripts/notarize-macos.sh "$dmg" > "$RUNNER_TEMP/notarize.log" 2>&1 &
+          notary_pid=$!
+          # The notary already has its copy; the smoke (which runs the app)
+          # gets no secrets.
+          unset NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID
+
+          smoke_rc=0
+          ci/desktop-smoke.sh "$RUNNER_TEMP/smoke-copy/gideon-desktop-macos-arm64.dmg" \
+            "$smoke/full" --expect-version "$VERSION" || smoke_rc=$?
+          notary_rc=0
+          wait "$notary_pid" || notary_rc=$?
+          echo "::group::notarization (exit $notary_rc)"
+          cat "$RUNNER_TEMP/notarize.log"
+          echo "::endgroup::"
+          [ "$notary_rc" -eq 0 ] || { echo "::error title=macOS notarization::notarization or stapling failed"; exit 1; }
+          [ "$smoke_rc" -eq 0 ] || { echo "::error title=desktop smoke::the .dmg smoke failed"; exit 1; }
+
+          ci/desktop-smoke.sh "$dmg" "$smoke/notarized" --expect-version "$VERSION" \
+            --expect-notarized --checks-only \
+            --expect-app-sha256 "$(cat "$smoke/full/app.sha256")"
+
+      - name: Delete the signing keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/gideon-signing.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain"
+            echo "deleted the signing keychain"
+          fi
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: desktop-smoke-release
+          path: ${{ runner.temp }}/desktop-smoke
+          if-no-files-found: ignore
+
+      # Only reached when the smoke passed. Named like the Kobo bundle
+      # (gideon-kobo-v<version>.zip).
+      - name: Stage the versioned .dmg
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/macos-asset"
+          cp "$RUNNER_TEMP/dist/gideon-desktop-macos-arm64.dmg" \
+            "$RUNNER_TEMP/macos-asset/gideon-desktop-macos-arm64-v${VERSION}.dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-release-assets
+          path: ${{ runner.temp }}/macos-asset/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes only when the gate has passed AND the Kobo assets AND the
+  # smoke-tested .dmg are ready: a failure in any of them leaves this
+  # skipped and no release (or tag) is created.
+  publish:
+    name: Publish GitHub Release
+    needs: [version, gate, kobo, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kobo-release-assets
+          path: /tmp/release-assets
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-release-assets
+          path: /tmp/release-assets
+      - name: List release assets
+        run: ls -la /tmp/release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
           target_commitish: ${{ github.sha }}
-          name: gideon v${{ steps.version.outputs.version }}
+          name: gideon v${{ needs.version.outputs.version }}
           generate_release_notes: true
           files: |
-            /tmp/gideon-kobo-v${{ steps.version.outputs.version }}.zip
+            /tmp/release-assets/gideon-kobo-v${{ needs.version.outputs.version }}.zip
             /tmp/release-assets/VERSION
+            /tmp/release-assets/wordnet-3.1-stardict.zip
+            /tmp/release-assets/gideon-desktop-macos-arm64-v${{ needs.version.outputs.version }}.dmg

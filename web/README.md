@@ -9,15 +9,42 @@ It is **read-only** for progress: the device is the writer, so the web can't
 rewind your place. The Supabase anon key is embedded on purpose (public by
 design — RLS, keyed to `auth.uid()`, is what scopes every row to its owner).
 
+The landing page is **Today**, ported from the device's Today screen: the
+chapter you're mid-way through, then a **month calendar** of what you read.
+A series read three evenings running is ONE bar three days wide — the
+heatmap on Stats answers "how much, over months"; this answers "what was I
+reading, and for how long". Monday-first columns, lanes so two series on one
+day stack instead of overlapping, and a run that wraps a week keeps its fill
+but drops the accent edge so it reads as a continuation, not a new book
+(`crates/gideon-render/src/calendar.rs` is the original). Bars open where
+that series was left off, ‹ › page through months, and Today comes home.
+
 Two write paths exist, both through `send_queue`: the **Send to Kobo** box on
-Stats, and the **Discover** tab — point it at a public **MyAnimeList**
-username and it recommends manga from your anime list (the source manga
-of your top-rated anime, plus community picks seeded from those), each with a
-one-tap Send to Kobo. The tab also carries a manga search box and Trending /
-Top-rated browse rows — every card shows its community ★ score — and library
-titles get a rating chip (resolved via Jikan search, cached in localStorage
-for a week). Outages surface as retryable error states, and missing ratings
-just don't render.
+Stats, and the **Discover** tab.
+
+Discover is **one** left-to-right library rail, and a row of preference pills
+decides what fills it: **For you** (recommendations from a connected
+MyAnimeList — the source manga of your top-rated anime, plus community picks
+seeded from those and from what you have read), **Trending**, **Top rated**,
+and a pill per genre. Every card carries its community ★ score and a one-tap
+Send to Kobo. Genre pills filter one cached 200-title top-manga fetch —
+MAL's API has no genre query, so a request per pill tap would be the only
+alternative. The tab also carries a manga search box, whose results replace
+the rail until cleared, and library titles get a rating chip (resolved via a
+MAL search, cached in localStorage for a week). Outages surface as retryable
+error states, and missing ratings just don't render.
+
+Tapping a card's cover or title (or **Title details** in a library book's
+action sheet, which resolves the id by title) opens the **digest**: a
+full-screen view of everything MyAnimeList knows about that manga — cover,
+English/Japanese titles, authors, run and status, length, genres, the
+description, and the score/rank/popularity/members tiles — across three tabs
+(Overview · Details · Community) filled by a **single** `manga/{id}` fetch,
+cached by id. The Community tab also carries the community's own
+recommendations, each opening its own digest; Back unwinds one hop at a time
+and hands the dashboard back with its pill, rail and "Sent ✓" states intact.
+MAL's public API serves no reviews or comments (Jikan did, and that mirror is
+deliberately out of this stack), so the tab says so rather than leaving a gap.
 
 All MAL data is first-party, through the same-origin serverless proxy
 `api/mal.js` (browsers can't call MAL directly — no CORS). One-time
@@ -56,9 +83,36 @@ Live at **https://gideon-sync.vercel.app**.
 
 ## Stack
 
-Plain static files — `index.html`, `app.js`, `styles.css`. No build step and no
-SDK: `app.js` talks to Supabase's Auth + REST endpoints with plain `fetch`, so
-there's no CDN dependency at runtime.
+Plain static files — `index.html`, `app.js`, `tokens.css`, `styles.css`,
+`theme.js`. No build step and no SDK: `app.js` talks to Supabase's Auth + REST
+endpoints with plain `fetch`, so there's no CDN dependency at runtime.
+
+## Design
+
+The site wears the desktop app's design system: the toolbar and source-list
+sidebar (an icon rail from 640px, a Kobo-style bottom nav bar on phones),
+wash section headers with the accent block, library rows, flat square
+buttons, compact fields, the heatmap and the sheets. Class names follow the
+app's `draw_*` functions (`.sh` = `draw_section_header`, `.lrow` =
+`draw_library_row`, `.sheet` = `draw_sheet`, …).
+
+* **Colours live only in `tokens.css`** — the Ink & Rust profile in light,
+  and dark as each light value through the desktop's dark mapping.
+  `styles.css` uses `var(--…)` for every colour; `tests/shell.spec.js` fails
+  on a raw hex or rgb() value there.
+* **Appearance** is System / Light / Dark (account sheet), stored per browser
+  as `gideon.theme`; System leaves `data-theme` off and follows
+  `prefers-color-scheme`. `theme.js` applies it in `<head>`, before paint.
+* **Font**: DejaVu Sans, as on the device and the desktop app, self-hosted
+  from `fonts/` as a Latin-subset woff2 (regular + bold, ~45 KB together),
+  with Verdana and system fallbacks. Licence: `fonts/DEJAVU-LICENSE`
+  (Bitstream Vera / DejaVu; subsetting keeps the name free of "Bitstream"
+  and "Vera", as the licence requires). Regenerate with fontTools:
+  `pyftsubset crates/gideon-render/assets/DejaVuSans.ttf --flavor=woff2
+  --layout-features=kern,liga --unicodes=U+0020-007E,U+00A0-00FF,…`.
+* **Library inspector**: at 1200px and up the list view selects a row into
+  an inspector (click), and a double-click or Enter opens the reader; below
+  that a tap expands the chapter list, as before.
 
 ## Deploy (Vercel)
 

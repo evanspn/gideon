@@ -1,0 +1,49 @@
+# Open the first "Waiting for you" item from Today (Sample Manga, whose
+# three pages are solid white, mid gray and black), turn pages by tap and
+# by key, then centre-tap back to Today, which now shows Continue.
+
+# Today: the "Sample Manga" row under "Waiting for you".
+tap 300 1105
+wait-frame
+expect-flush full
+expect-changed
+expect-pixel 632 840 #ffffff
+shot page1.png
+
+# Right part of the page: next. Left part: previous.
+tap 1100 840
+wait-frame
+expect-changed
+expect-pixel 632 840 #888888 8
+shot page2.png
+tap 160 840
+wait-frame
+expect-changed
+expect-pixel 632 840 #ffffff
+shot page1-again.png
+
+# Remote keys: right / pagedown forward, left / pageup back.
+key right
+wait-frame
+expect-pixel 632 840 #888888 8
+key pagedown
+wait-frame
+expect-pixel 632 840 #000000 8
+shot page3.png
+key left
+wait-frame
+expect-pixel 632 840 #888888 8
+key pageup
+wait-frame
+expect-pixel 632 840 #ffffff
+
+# Centre tap leaves the reader for Today, which now leads with Continue
+# (its ink-rust progress bar sits at y~1125).
+tap 632 840
+wait-frame
+expect-flush full
+expect-changed
+expect-pixel 474 1675 #a85f38 8
+expect-pixel 100 1125 #a85f38 8
+shot today-continue.png
+quit

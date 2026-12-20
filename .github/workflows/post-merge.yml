@@ -6,6 +6,39 @@ name: Post-merge integration
 on:
   push:
     branches: [main]
+    # A web-only merge changes no binary, so cross-compiling armv7 and
+    # booting QEMU for it is four minutes spent proving nothing. Safe to
+    # filter at this level (unlike CI) because this workflow is not a
+    # required status check — skipping it blocks nothing. paths-ignore skips
+    # only when EVERY changed file matches, so a merge that touches both the
+    # dashboard and a crate still runs in full.
+    paths-ignore:
+      - 'web/**'
+      - 'api/**'
+      - 'vercel.json'
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+      # Desktop-only code and tooling. The macOS build never runs on the
+      # Kobo, and these files are either cfg'd out of the armv7 binary or
+      # only reached when the desktop layout is on, so QEMU proves nothing
+      # new for them. CI's desktop job and Kobo frame-hash tests still run.
+      - 'crates/gideon-app/src/desktop.rs'
+      - 'crates/gideon-app/src/desktop_script.rs'
+      - 'crates/gideon-app/src/desktop/**'
+      - 'crates/gideon-app/src/ui/desk.rs'
+      - 'crates/gideon-app/src/ui/desk/**'
+      - 'crates/gideon-app/src/ui/tests/desk_*.rs'
+      - 'crates/gideon-device/src/desktop.rs'
+      - 'ci/desktop-e2e/**'
+      - 'ci/desktop-smoke.sh'
+      - 'ci/png_colors.py'
+      - 'scripts/desktop.sh'
+      - 'scripts/install-macos.sh'
+      - 'scripts/make-dmg.sh'
+      - 'scripts/make-icon.py'
+      - 'scripts/notarize-macos.sh'
+      - 'scripts/package-macos.sh'
   workflow_dispatch:
 
 env:
@@ -20,13 +53,20 @@ jobs:
     name: QEMU armv7 integration tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: armv7-unknown-linux-musleabihf
       - uses: Swatinem/rust-cache@v2
+      # ubuntu-latest moved to Ubuntu 26.04, where qemu-user-static is a
+      # virtual package ("no installation candidate") provided by
+      # qemu-user-binfmt. Ask for the real name first (older images), then the
+      # provider; ci/qemu_integration.sh finds whichever qemu-arm that gives.
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static \
+            || sudo apt-get install -y qemu-user-binfmt
       - name: Install cross
         uses: taiki-e/install-action@v2
         with:
@@ -54,7 +94,7 @@ jobs:
           test -x /tmp/fake-kobo/.adds/gideon/bin/gideon
           cmp /tmp/bundle/gideon /tmp/fake-kobo/.adds/gideon/bin/gideon
       - name: Upload Kobo install bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gideon-kobo-bundle
           path: /tmp/bundle/
@@ -64,7 +104,7 @@ jobs:
     name: Live GitHub source integration tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run online integration tests (3 attempts)

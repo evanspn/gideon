@@ -8,9 +8,13 @@ repository.workspace = true
 
 [dependencies]
 gideon-core = { path = "../gideon-core" }
+# The Internet Archive client lives in its own repo (split out of this
+# workspace in PR #186); pinned to a commit so builds are reproducible.
+archivist = { git = "https://github.com/evanspn/Grand-Archives", rev = "469db6cdff295a4d8517a1242b4f5c5a11fbbbe9" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+quick-xml.workspace = true
 url.workspace = true
 ureq.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

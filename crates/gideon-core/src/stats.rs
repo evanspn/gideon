@@ -47,6 +47,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::books::BookPlaces;
 use crate::library::{ProgressStore, ReadingProgress};
 
 /// Seconds in a day. Local days are exactly this long *in local time*; DST
@@ -379,6 +380,14 @@ fn parse_block(cur: &mut Cursor<'_>, head: &TzifHeader, time_width: usize) -> Op
 /// (`"Series/vol3.cbz"` → `"Series"`), or the whole key for a loose file in the
 /// library root. Mirrors `series_key_of` in the app UI so the series count here
 /// matches the number of cards on the Home screen.
+/// A readable title from a book's path, for a place saved before titles
+/// were recorded: the file name without its extension or " -- author" tail.
+fn title_of_path(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    stem.split(" -- ").next().unwrap_or(stem).trim().to_string()
+}
+
 fn series_key_of(chapter_key: &str) -> &str {
     chapter_key.split('/').next().unwrap_or(chapter_key)
 }
@@ -394,6 +403,24 @@ fn pages_of(p: &ReadingProgress) -> usize {
 }
 
 /// Everything the stats screen needs, computed in one pass over the store.
+/// An unbroken run of days one series was read on: the calendar's bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingSpan {
+    pub series: String,
+    /// First local day of the run, inclusive.
+    pub start_day: i64,
+    /// Last local day of the run, inclusive. Equal to `start_day` for a
+    /// single day.
+    pub end_day: i64,
+}
+
+impl ReadingSpan {
+    /// How many days the run covers, at least 1.
+    pub fn days(&self) -> i64 {
+        (self.end_day - self.start_day + 1).max(1)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadingStats {
     /// Chapters with a progress row (started or finished).
@@ -423,6 +450,13 @@ pub struct ReadingStats {
     /// Local day index → pages read that day. Sorted, so the first key is
     /// [`Self::first_day`] and iteration draws left-to-right.
     pub by_day: BTreeMap<i64, usize>,
+    /// Series name → the local days it was read on. What the calendar view
+    /// draws: a title, and which squares it belongs in.
+    pub series_days: BTreeMap<String, BTreeSet<i64>>,
+    /// Books with at least one reading day. Their pages and days are in
+    /// [`Self::pages_read`], [`Self::by_day`] and [`Self::series_days`]
+    /// alongside the manga's, so the heatmap and calendar show both.
+    pub books_read: usize,
     /// The local day the statistics were computed on. Anchors both the current
     /// streak and the right-hand edge of [`Self::heatmap`], and keeps the whole
     /// struct a pure function of its inputs (which is what makes it testable).
@@ -454,6 +488,7 @@ impl ReadingStats {
         let mut pages_read = 0usize;
         let mut series = BTreeSet::new();
         let mut by_day: BTreeMap<i64, usize> = BTreeMap::new();
+        let mut series_days: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
 
         for (key, progress) in entries {
             chapters_tracked += 1;
@@ -465,6 +500,14 @@ impl ReadingStats {
             }
             let day = tz.day_index(progress.last_read_at as i64);
             *by_day.entry(day).or_insert(0) += pages;
+            // Which series was read on which day, for the calendar. A day
+            // with no pages still counts as a day you opened the book: the
+            // calendar is about "did I read this, and for how many days in a
+            // row", not about volume.
+            series_days
+                .entry(series_key_of(key).to_owned())
+                .or_default()
+                .insert(day);
         }
 
         let today = tz.day_index(now_unix);
@@ -481,8 +524,72 @@ impl ReadingStats {
             current_streak,
             longest_streak,
             by_day,
+            series_days,
+            books_read: 0,
             today,
         }
+    }
+
+    /// [`Self::from_store`] plus the books' reading days, in the device's
+    /// local zone.
+    pub fn from_store_and_books(store: &ProgressStore, books: &BookPlaces) -> Self {
+        let tz = LocalTimeZone::system();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self::compute(store.entries(), &tz, now).with_books(books, &tz)
+    }
+
+    /// Fold the books' reading days in: each day's pages join the heatmap,
+    /// each book is a bar on the calendar under its title, and streaks count
+    /// a day with only book reading. A book read before the daily log
+    /// existed still has its place, whose timestamp is one day it was read.
+    pub fn with_books(mut self, books: &BookPlaces, tz: &LocalTimeZone) -> Self {
+        let mut read = BTreeSet::new();
+        for (path, activity) in &books.activity {
+            let title = if activity.title.is_empty() {
+                title_of_path(path)
+            } else {
+                activity.title.clone()
+            };
+            for day in &activity.days {
+                self.add_book_day(&title, tz.day_index(day.at as i64), day.pages as usize);
+                read.insert(path.as_str());
+            }
+        }
+        for (path, place) in &books.places {
+            if place.updated_at == 0 || books.activity.contains_key(path) {
+                continue;
+            }
+            self.add_book_day(
+                &title_of_path(path),
+                tz.day_index(place.updated_at as i64),
+                0,
+            );
+            read.insert(path.as_str());
+        }
+        self.books_read = read.len();
+        let (current, longest) = streaks(&self.by_day, self.today);
+        self.current_streak = current;
+        self.longest_streak = longest;
+        self.active_days = self.by_day.len();
+        self.first_day = self.by_day.keys().next().map(|&d| d.max(0) as u64);
+        self
+    }
+
+    fn add_book_day(&mut self, title: &str, day: i64, pages: usize) {
+        if day > self.today {
+            return; // a clock that jumped back: don't paint the future
+        }
+        // At least one page, so a day the book was only opened still shades
+        // a heatmap square; the calendar counts it either way.
+        *self.by_day.entry(day).or_insert(0) += pages.max(1);
+        self.pages_read += pages;
+        self.series_days
+            .entry(title.to_owned())
+            .or_default()
+            .insert(day);
     }
 
     /// The busiest day's page count, the denominator the heatmap shades
@@ -492,6 +599,20 @@ impl ReadingStats {
     }
 
     /// Pages read on a given local day index.
+    /// The three cut points the heatmap shades against: the 25th, 50th and
+    /// 75th percentile of the days that had any reading, ascending. All zeros
+    /// when nothing has been read.
+    pub fn heatmap_thresholds(&self) -> [usize; 3] {
+        let mut counts: Vec<usize> = self.by_day.values().copied().filter(|&v| v > 0).collect();
+        if counts.is_empty() {
+            return [0; 3];
+        }
+        counts.sort_unstable();
+        let n = counts.len();
+        let at = |pct: usize| counts[(pct * n / 100).min(n - 1)];
+        [at(25), at(50), at(75)]
+    }
+
     pub fn pages_on(&self, day_index: i64) -> usize {
         self.by_day.get(&day_index).copied().unwrap_or(0)
     }
@@ -499,22 +620,29 @@ impl ReadingStats {
     /// The last `weeks` weeks as a GitHub-style intensity grid: one entry per
     /// week column, each holding seven levels in `0..=4`, index 0 = Sunday.
     ///
-    /// Laid out exactly like `heatmapHtml` in `web/app.js`: the window starts
-    /// `weeks * 7 - 1` days before today and is then rounded *back* to the
-    /// preceding Sunday, so columns are whole weeks and the last column holds
-    /// today. Cells before the window's start and after today are level 0 —
-    /// the caller draws the trailing ones as padding if it wants to, using
+    /// Exactly `weeks` whole Sunday-first columns, the last one holding
+    /// today (see [`Self::heatmap_start`]). Cells after today are level 0 —
+    /// the caller draws them as padding if it wants to, using
     /// [`Self::heatmap_start`] to work out which dates the cells stand for.
+    /// (`heatmapHtml` in `web/app.js` rounds its start back to a Sunday after
+    /// counting `weeks * 7 - 1` days, so it can show one extra, partial
+    /// leading week; it scrolls, so nothing is lost there.)
     ///
-    /// Quantisation matches the web: 0 pages is level 0, anything else is
-    /// `ceil(pages / max_day * 4)` capped at 4 — a relative scale, so the
-    /// busiest day is always the darkest square no matter how much the reader
-    /// reads. Integer `ceil` here, not floating point, so the levels are
+    /// Quantisation is by *rank*, not by fraction of the busiest day, and
+    /// `heatmapHtml` in `web/app.js` does the same so both surfaces shade a
+    /// day identically. Scaling against the maximum reads well in theory and
+    /// terribly in practice: one binge — a 400-page afternoon against a
+    /// habit of 30 — drags the thresholds so far up that every ordinary day
+    /// lands on level 1, and the grid becomes a single pale wash with one
+    /// dark square. Instead the days that had reading are sorted and split at
+    /// their 25th, 50th and 75th percentiles, so the levels describe this
+    /// reader against themselves and roughly a quarter of active days lands
+    /// in each. Integer arithmetic throughout, so the levels are
     /// bit-identical on every device.
     pub fn heatmap(&self, weeks: usize) -> Vec<[u8; 7]> {
-        let max = self.max_day();
+        let levels = self.heatmap_thresholds();
         let start = self.heatmap_start(weeks);
-        let mut grid = Vec::with_capacity(weeks + 1);
+        let mut grid = Vec::with_capacity(weeks);
         let mut col_start = start;
         while col_start <= self.today {
             let mut col = [0u8; 7];
@@ -523,7 +651,7 @@ impl ReadingStats {
                 *cell = if day > self.today {
                     0 // future padding
                 } else {
-                    quantise(self.pages_on(day), max)
+                    quantise(self.pages_on(day), &levels)
                 };
             }
             grid.push(col);
@@ -532,23 +660,80 @@ impl ReadingStats {
         grid
     }
 
+    /// Unbroken runs of days a series was read, clipped to `first_day ..=
+    /// last_day`, ordered by start day and then by title.
+    ///
+    /// This is the calendar's whole point: three evenings in a row with the
+    /// same book is ONE bar three days wide, not three separate marks. A gap
+    /// of even one day ends the run and starts another, because that is what
+    /// the reader did.
+    pub fn spans(&self, first_day: i64, last_day: i64) -> Vec<ReadingSpan> {
+        let mut spans = Vec::new();
+        for (series, days) in &self.series_days {
+            let mut run: Option<(i64, i64)> = None;
+            for &day in days.range(first_day..=last_day) {
+                run = match run {
+                    Some((start, end)) if day == end + 1 => Some((start, day)),
+                    Some((start, end)) => {
+                        spans.push(ReadingSpan {
+                            series: series.clone(),
+                            start_day: start,
+                            end_day: end,
+                        });
+                        Some((day, day))
+                    }
+                    None => Some((day, day)),
+                };
+            }
+            if let Some((start, end)) = run {
+                spans.push(ReadingSpan {
+                    series: series.clone(),
+                    start_day: start,
+                    end_day: end,
+                });
+            }
+        }
+        spans.sort_by(|a, b| {
+            a.start_day
+                .cmp(&b.start_day)
+                .then_with(|| a.series.cmp(&b.series))
+        });
+        spans
+    }
+
     /// The local day index of the first cell (a Sunday) of a `weeks`-wide
     /// [`Self::heatmap`] grid, for labelling months and tooltips.
+    ///
+    /// It is the Sunday `weeks - 1` whole weeks before the Sunday that opens
+    /// today's week, so the grid is exactly `weeks` columns and the last one
+    /// holds today. Counting back `weeks * 7 - 1` days and *then* rounding to
+    /// a Sunday gave `weeks + 1` columns on every day but Saturday, and the
+    /// device, which draws `weeks` columns, lost the one holding today.
     pub fn heatmap_start(&self, weeks: usize) -> i64 {
-        let span = (weeks as i64 * 7 - 1).max(0);
-        let start = self.today - span;
-        start - weekday(start) as i64
+        let this_week = self.today - weekday(self.today) as i64;
+        this_week - (weeks as i64 - 1).max(0) * 7
     }
 }
 
-/// Intensity level `0..=4` for `pages` against the busiest day's `max`.
-fn quantise(pages: usize, max: usize) -> u8 {
-    if pages == 0 || max == 0 {
+/// Intensity level `0..=4` for `pages` against the reader's own quartiles.
+///
+/// `levels` are the three cut points from [`ReadingStats::heatmap_thresholds`],
+/// ascending. All three equal means every active day read the same amount:
+/// there is nothing to rank, so they share one mid tone rather than all
+/// collapsing onto the palest.
+fn quantise(pages: usize, levels: &[usize; 3]) -> u8 {
+    if pages == 0 {
         return 0;
     }
-    // ceil(pages * 4 / max), capped — integer arithmetic, no float rounding.
-    let level = pages.saturating_mul(4).div_ceil(max);
-    level.min(4) as u8
+    if levels[0] == levels[2] {
+        return 3;
+    }
+    match pages {
+        p if p <= levels[0] => 1,
+        p if p <= levels[1] => 2,
+        p if p <= levels[2] => 3,
+        _ => 4,
+    }
 }
 
 /// Current and longest runs of consecutive active days.
@@ -828,13 +1013,59 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_is_exactly_n_weeks_ending_with_today_on_every_weekday() {
+        // The device draws `weeks` columns and nothing more, so a grid with
+        // an extra leading column pushed today's column off the end: Today
+        // said "1 day streak" over an empty heatmap on every day but
+        // Saturday. Pin the shape for each weekday with a fixed clock.
+        let tz = LocalTimeZone::fixed(0);
+        const WEEKS: usize = 18;
+        // 2026-08-16 is a Sunday; walk it through Saturday.
+        let sunday = days_from_civil(2026, 8, 16);
+        assert_eq!(weekday(sunday), 0);
+        for offset in 0..7i64 {
+            let today = sunday + offset;
+            let now = (today * SECS_PER_DAY + 12 * 3600) as u64;
+            let at = (today * SECS_PER_DAY + 10 * 3600) as u64;
+            let s = stats(&[("S/v1.cbz", progress(0, 1, at))], &tz, now);
+            assert_eq!(s.pages_on(today), 1);
+
+            let grid = s.heatmap(WEEKS);
+            assert_eq!(
+                grid.len(),
+                WEEKS,
+                "weekday {offset}: the grid must be exactly {WEEKS} weeks"
+            );
+            let last = grid.last().unwrap();
+            assert!(
+                last[weekday(today) as usize] > 0,
+                "weekday {offset}: today's reading must be in the last column"
+            );
+            assert!(
+                grid[..WEEKS - 1].iter().flatten().all(|&l| l == 0),
+                "weekday {offset}: nothing else was read"
+            );
+
+            // heatmap_start names the first cell, so callers can date cells.
+            let start = s.heatmap_start(WEEKS);
+            assert_eq!(weekday(start), 0, "columns start on a Sunday");
+            assert_eq!(
+                start + (WEEKS as i64 - 1) * 7 + weekday(today) as i64,
+                today,
+                "weekday {offset}: today is in the last column's row for its weekday"
+            );
+        }
+    }
+
+    #[test]
     fn heatmap_grid_shape_and_quantisation() {
         let tz = LocalTimeZone::fixed(0);
         let today = days_from_civil(2026, 8, 17); // a Monday
         let now = (today * SECS_PER_DAY + 12 * 3600) as u64;
 
-        // A busiest day of 40 pages makes the level thresholds 1..=10, 11..=20,
-        // 21..=30, 31..=40 — the same relative ramp the web draws.
+        // Five active days of 1, 11, 21, 30 and 40 pages. Sorted, their 25th,
+        // 50th and 75th percentiles are 11, 21 and 30, so each level holds
+        // roughly a quarter of the days rather than a fraction of the busiest.
         let rows: Vec<(String, ReadingProgress)> =
             [(0i64, 40usize), (1, 30), (2, 21), (3, 11), (4, 1)]
                 .iter()
@@ -852,14 +1083,10 @@ mod tests {
         const WEEKS: usize = 18;
         let start = s.heatmap_start(WEEKS);
         assert_eq!(weekday(start), 0, "the grid always begins on a Sunday");
-        assert!(start <= s.today - (WEEKS as i64 * 7 - 1));
+        assert!(start <= s.today && s.today < start + WEEKS as i64 * 7);
 
         let grid = s.heatmap(WEEKS);
-        assert_eq!(
-            grid.len(),
-            WEEKS + 1,
-            "a partial leading week adds a column"
-        );
+        assert_eq!(grid.len(), WEEKS, "whole weeks, the last one holding today");
         assert!(grid.iter().all(|c| c.len() == 7));
 
         // Look the five active days up by position in the grid.
@@ -867,11 +1094,15 @@ mod tests {
             let off = (day - start) as usize;
             grid[off / 7][off % 7]
         };
-        assert_eq!(level_at(today), 4, "40/40 -> 4");
-        assert_eq!(level_at(today - 1), 3, "30/40 -> ceil(3.0) = 3");
-        assert_eq!(level_at(today - 2), 3, "21/40 -> ceil(2.1) = 3");
-        assert_eq!(level_at(today - 3), 2, "11/40 -> ceil(1.1) = 2");
-        assert_eq!(level_at(today - 4), 1, "1/40 -> ceil(0.1) = 1, never 0");
+        assert_eq!(level_at(today), 4, "40 pages is past the 75th percentile");
+        assert_eq!(level_at(today - 1), 3, "30 is the 75th percentile itself");
+        assert_eq!(level_at(today - 2), 2, "21 is the median");
+        assert_eq!(level_at(today - 3), 1, "11 is the 25th percentile");
+        assert_eq!(
+            level_at(today - 4),
+            1,
+            "a single page still shades, never 0"
+        );
         assert_eq!(level_at(today - 5), 0, "a day with no reading");
 
         // Today is a Monday, so the rest of its column is future padding.
@@ -887,8 +1118,112 @@ mod tests {
         // Every level stays in range for a pathological single-page maximum.
         let one = stats(&[("S/v.cbz", progress(0, 1, now))], &tz, now);
         assert!(one.heatmap(4).iter().all(|c| c.iter().all(|&l| l <= 4)));
-        assert_eq!(quantise(0, 0), 0, "no data means no shading");
-        assert_eq!(quantise(7, 7), 4);
+        assert_eq!(quantise(0, &[1, 2, 3]), 0, "no reading means no shading");
+        assert_eq!(quantise(7, &[1, 2, 3]), 4);
+        assert_eq!(
+            quantise(20, &[20, 20, 20]),
+            3,
+            "every day the same: one mid tone, not the palest"
+        );
+    }
+
+    #[test]
+    fn consecutive_days_of_one_series_are_a_single_span() {
+        // The calendar's whole point: three evenings in a row with the same
+        // book is ONE bar three days wide. A gap of even one day ends the
+        // run, because that is what the reader did.
+        let tz = LocalTimeZone::fixed(0);
+        let today = days_from_civil(2026, 8, 20);
+        let now = (today * SECS_PER_DAY + 12 * 3600) as u64;
+        let at = |back: i64| ((today - back) * SECS_PER_DAY + 10 * 3600) as u64;
+
+        let rows = [
+            // Berserk: 5, 4, 3 days ago (a run), then today (a second run).
+            ("Berserk/v1.cbz".to_string(), progress(9, 10, at(5))),
+            ("Berserk/v2.cbz".to_string(), progress(9, 10, at(4))),
+            ("Berserk/v3.cbz".to_string(), progress(9, 10, at(3))),
+            ("Berserk/v4.cbz".to_string(), progress(9, 10, at(0))),
+            // Pluto: one evening, inside Berserk's first run.
+            ("Pluto/v1.cbz".to_string(), progress(9, 10, at(4))),
+        ];
+        let rows: Vec<(&str, ReadingProgress)> =
+            rows.iter().map(|(k, p)| (k.as_str(), *p)).collect();
+        let s = stats(&rows, &tz, now);
+
+        let spans = s.spans(today - 30, today);
+        assert_eq!(
+            spans,
+            vec![
+                ReadingSpan {
+                    series: "Berserk".into(),
+                    start_day: today - 5,
+                    end_day: today - 3,
+                },
+                ReadingSpan {
+                    series: "Pluto".into(),
+                    start_day: today - 4,
+                    end_day: today - 4,
+                },
+                ReadingSpan {
+                    series: "Berserk".into(),
+                    start_day: today,
+                    end_day: today,
+                },
+            ],
+            "runs merge, gaps split, and the list is ordered by start day"
+        );
+        assert_eq!(spans[0].days(), 3);
+        assert_eq!(spans[1].days(), 1);
+
+        // Clipping to a window keeps only what falls inside it.
+        let clipped = s.spans(today - 4, today - 4);
+        assert_eq!(clipped.len(), 2, "one day of Berserk, one of Pluto");
+        assert!(clipped.iter().all(|sp| sp.days() == 1));
+    }
+
+    #[test]
+    fn one_binge_does_not_wash_the_whole_grid_out() {
+        // Scaling against the busiest day made a single 400-page afternoon
+        // push a month of ordinary 30-page days onto level 1 — a pale wash
+        // with one dark square, which says nothing about the habit it is
+        // supposed to show. Ranking against the reader's own days keeps the
+        // ordinary days legible.
+        let tz = LocalTimeZone::fixed(0);
+        let today = days_from_civil(2026, 8, 17);
+        let now = (today * SECS_PER_DAY + 12 * 3600) as u64;
+
+        let mut rows: Vec<(String, ReadingProgress)> = (1..=20i64)
+            .map(|back| {
+                let pages = 20 + (back as usize % 4) * 10; // 20, 30, 40, 50
+                let at = ((today - back) * SECS_PER_DAY + 10 * 3600) as u64;
+                (format!("S/v{back}.cbz"), progress(pages - 1, pages, at))
+            })
+            .collect();
+        rows.push((
+            "S/binge.cbz".into(),
+            progress(399, 400, (today * SECS_PER_DAY + 10 * 3600) as u64),
+        ));
+        let rows: Vec<(&str, ReadingProgress)> =
+            rows.iter().map(|(k, p)| (k.as_str(), *p)).collect();
+        let s = stats(&rows, &tz, now);
+        assert_eq!(s.max_day(), 400);
+
+        let grid = s.heatmap(18);
+        let mut seen = [0usize; 5];
+        for col in &grid {
+            for &level in col {
+                seen[level as usize] += 1;
+            }
+        }
+        let active: usize = seen[1..].iter().sum();
+        assert_eq!(active, 21, "every day with reading is shaded");
+        assert!(
+            seen[1] < active * 3 / 4,
+            "the binge must not flatten the rest onto level 1 ({seen:?})"
+        );
+        for level in 1..=4 {
+            assert!(seen[level] > 0, "every level is in use ({seen:?})");
+        }
     }
 
     #[test]
@@ -936,5 +1271,60 @@ mod tests {
         assert_eq!(after - before, 1);
         assert_eq!(civil_from_days(before), (2026, 3, 8));
         assert_eq!(civil_from_days(after), (2026, 3, 9));
+    }
+
+    #[test]
+    fn books_join_the_heatmap_calendar_and_streaks() {
+        use crate::books::{BookPlace, BookPlaces};
+        let tz = LocalTimeZone::utc();
+        let today = 20_000i64;
+        let now = (today * SECS_PER_DAY + 3_600) as u64;
+        let day = |d: i64| (d * SECS_PER_DAY + 72_000) as u64; // 20:00
+        let mut books = BookPlaces::default();
+        let day_of = |t: u64| tz.day_index(t as i64);
+        // Three evenings in a row, the second in two sittings.
+        for (d, pages) in [(today - 2, 10), (today - 1, 4), (today - 1, 6), (today, 3)] {
+            books.record_reading("A/ship.epub", "The Ship", day(d), pages, day_of);
+        }
+        assert_eq!(
+            books.activity["A/ship.epub"].days.len(),
+            3,
+            "a day's sittings merge"
+        );
+        // A book read before the log existed: its place's timestamp is a day.
+        books.set(
+            "old -- Someone.epub",
+            BookPlace {
+                updated_at: day(today - 10),
+                ..Default::default()
+            },
+        );
+        // One manga chapter, four days ago.
+        let manga = [(
+            "Berserk/ch1.cbz",
+            ReadingProgress {
+                current_page: 4,
+                total_pages: 5,
+                last_read_at: day(today - 4),
+            },
+        )];
+        let stats = ReadingStats::compute(manga.iter().map(|(k, p)| (*k, *p)), &tz, now as i64)
+            .with_books(&books, &tz);
+        assert_eq!(stats.books_read, 2);
+        assert_eq!(stats.pages_read, 5 + 23);
+        assert_eq!(stats.pages_on(today - 1), 10);
+        assert_eq!(
+            stats.pages_on(today - 10),
+            1,
+            "an opened-only day still shades"
+        );
+        assert_eq!(stats.current_streak, 3, "book days count toward the streak");
+        assert_eq!(stats.active_days, 5);
+        let spans = stats.spans(today - 30, today);
+        let ship: Vec<_> = spans.iter().filter(|s| s.series == "The Ship").collect();
+        assert_eq!(ship.len(), 1);
+        assert_eq!(ship[0].days(), 3);
+        assert!(spans.iter().any(|s| s.series == "old"), "{spans:?}");
+        assert!(spans.iter().any(|s| s.series == "Berserk"));
     }
 }

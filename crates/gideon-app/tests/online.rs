@@ -58,7 +58,10 @@ fn download_real_source_package() {
     // .aix packages are zip archives containing the source's WASM payload.
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .expect("source package should be a valid zip");
-    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let names: Vec<String> = archive
+        .file_names()
+        .map(|n| n.expect("entry name decodes").into_owned())
+        .collect();
     assert!(
         names.iter().any(|n| n.ends_with(".wasm")),
         "package has no WASM payload: {names:?}"
@@ -280,4 +283,104 @@ fn wasm_source_end_to_end() {
         // rather than fail the gate.
         eprintln!("skipping: live source returned no downloadable pages");
     });
+}
+
+/// The whole "find me a book" path against the real catalogues: one search
+/// over Project Gutenberg, Open Library and the Internet Archive, the top
+/// matching result that downloads saved into a Books folder, the shelf scan finding
+/// it, and the reader's loader opening it.
+#[test]
+#[ignore = "network: searches the live book catalogues and downloads a public-domain EPUB"]
+fn book_search_end_to_end_finds_downloads_and_opens() {
+    use gideon_sources::{archive, catalog, opds};
+
+    let fetcher = UreqFetcher::new();
+    let feed = catalog::search(&fetcher, &archive::search_link(), "the time machine")
+        .expect("at least one catalogue should answer")
+        .expect("the unified search is searchable");
+    let top = feed.entries.first().expect("a result for a famous title");
+    assert!(
+        top.title.to_lowercase().contains("time machine"),
+        "the best match leads: {}",
+        top.title
+    );
+
+    // The best match leads, but any one catalogue can refuse a download on
+    // a given day: Project Gutenberg answers its EPUB downloads with 503
+    // from GitHub's runners while its search still works. So take the first
+    // matching result whose EPUB actually downloads — the pipeline under test
+    // is the same whichever catalogue serves it.
+    let dir = tempfile::tempdir().unwrap();
+    let books = dir.path().join("Books");
+    let mut refused = Vec::new();
+    let (entry, epub, path, existed) = feed
+        .entries
+        .iter()
+        .filter(|e| e.title.to_lowercase().contains("time machine"))
+        .take(5)
+        .find_map(|entry| {
+            let epub = match catalog::open_entry(&fetcher, entry) {
+                Ok(opds::Opened::Book(epub)) => epub,
+                Ok(opds::Opened::Feed(_)) => {
+                    refused.push(format!("{}: opened a feed, not a book", entry.title));
+                    return None;
+                }
+                Err(e) => {
+                    refused.push(format!("{}: opening: {e:?}", entry.title));
+                    return None;
+                }
+            };
+            match opds::download_epub(
+                &fetcher,
+                &epub.url,
+                &books,
+                entry.detail.as_deref(),
+                &entry.title,
+            ) {
+                Ok((path, existed)) => Some((entry, epub, path, existed)),
+                Err(e) => {
+                    eprintln!("download refused, trying the next result: {e:?}");
+                    refused.push(format!("{}: downloading: {e:?}", entry.title));
+                    None
+                }
+            }
+        })
+        .unwrap_or_else(|| panic!("no matching result downloaded: {refused:#?}"));
+    assert!(!existed);
+    assert!(path.starts_with(&books) && path.extension().is_some_and(|e| e == "epub"));
+
+    // What the Books tab would list, and what the reader would open.
+    let shelf = gideon_core::books::scan(&books).unwrap();
+    assert_eq!(shelf.len(), 1);
+    assert!(
+        shelf[0].title.to_lowercase().contains("time machine"),
+        "{}",
+        shelf[0].title
+    );
+    let text = gideon_core::epub::load(&path).expect("the reader opens it");
+    // Catalogues split a book differently (Gutenberg by chapter, an Archive
+    // scan's EPUB in a couple of big files), so count the text, not the
+    // chapters: The Time Machine runs to roughly 180,000 characters.
+    let chars: usize = text
+        .chapters
+        .iter()
+        .flat_map(|c| &c.blocks)
+        .map(|b| b.text().chars().count())
+        .sum();
+    assert!(
+        chars > 100_000,
+        "a real novel: {chars} characters in {} chapters",
+        text.chapters.len()
+    );
+
+    // Asking again fetches nothing.
+    let (_, existed) = opds::download_epub(
+        &fetcher,
+        &epub.url,
+        &books,
+        entry.detail.as_deref(),
+        &entry.title,
+    )
+    .unwrap();
+    assert!(existed);
 }

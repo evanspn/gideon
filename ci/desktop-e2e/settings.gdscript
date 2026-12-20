@@ -1,0 +1,37 @@
+# Open Settings (the quick-settings sheet), change a harmless setting
+# (Today's chart: heatmap -> calendar), close the sheet and check Today
+# shows the calendar; then switch it back.
+
+# Today's heatmap: grey cells in the chart area.
+expect-pixel 50 450 #eeeeee
+tap 1106 1625
+wait-frame
+expect-flush partial
+shot sheet.png
+
+# The "Today's chart" tile.
+tap 300 1370
+wait-frame
+expect-flush partial
+expect-changed
+shot changed.png
+
+# Close: Today again, now drawn as a calendar (no heatmap cell there).
+tap 1228 910
+wait-frame
+expect-changed
+expect-pixel 474 1675 #a85f38 8
+expect-pixel 50 450 #ffffff
+shot today-calendar.png
+
+# And back to the heatmap.
+tap 1106 1625
+wait-frame
+tap 300 1370
+wait-frame
+expect-changed
+tap 1228 910
+wait-frame
+expect-pixel 50 450 #eeeeee
+shot today-heatmap.png
+quit

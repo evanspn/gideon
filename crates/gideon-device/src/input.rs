@@ -33,9 +33,29 @@ pub enum UiEvent {
     /// finger release when the travel exceeds the tap slop. Edge slides
     /// adjust the frontlight in the reader.
     Swipe { x0: u32, y0: u32, x1: u32, y1: u32 },
+    /// The same drag, reported **while the finger is still down**: from its
+    /// start (x0, y0) to where it is right now (x1, y1). A control that is
+    /// being scrubbed — the quick-settings sliders — follows the finger with
+    /// these and lands on the exact value from the closing [`UiEvent::Swipe`].
+    /// Everything else ignores them, which is why they are a separate variant
+    /// and not a `Swipe` with an "in flight" flag: no existing swipe handler
+    /// can fire early by accident.
+    ///
+    /// These coalesce in the queue (see `kobo_input`): a slow repaint can
+    /// never make the UI chase a stale finger position, it only makes the
+    /// drag update less often.
+    Drag { x0: u32, y0: u32, x1: u32, y1: u32 },
     /// A press held in place (≥600 ms without travel) — context actions,
     /// e.g. a library book's chapter list.
     LongPress { x: u32, y: u32 },
+    /// The same press, reported **while the finger is still down**, once it
+    /// has been held in place for the long-press time. What follows is the
+    /// usual stream: `Drag`s if the finger then moves, and on lift either a
+    /// `Swipe` (it moved) or a `LongPress` (it did not). The book reader
+    /// uses it to start a text selection that a drag then extends, the way
+    /// a Kindle does; everything else ignores it and keeps acting on the
+    /// `LongPress` at lift.
+    Hold { x: u32, y: u32 },
     /// The user asked the device to sleep: power button pressed or the
     /// magnetic sleep cover closed (KOReader: KEY_POWER=116 press, sleep
     /// cover codes 59/35 press). Waking is *not* an event: the suspend call
@@ -48,6 +68,102 @@ pub enum UiEvent {
     /// acts on it when the orientation is unlocked ("auto"); a locked
     /// orientation ignores it. Face-up / face-down report no rotation.
     Rotate { rotation: u32 },
+    /// The display changed size (the desktop window was resized, or moved
+    /// to a screen with a different scale factor): the UI resizes the
+    /// display to `width` x `height` and lays itself out again. Never sent
+    /// on a Kobo, whose panel is fixed.
+    Resize { width: u32, height: u32 },
+    /// Desktop only: macOS switched between light and dark appearance (and
+    /// once when the window opens). Never sent on a Kobo.
+    Appearance { dark: bool },
+    /// Desktop layout only: the mouse moved with no button held, to (x, y).
+    /// Drives hover highlights. Never sent on a Kobo (a finger cannot hover),
+    /// and only the newest of several pending ones is kept.
+    Hover { x: u32, y: u32 },
+    /// Desktop layout only: a secondary click (right button, two-finger
+    /// click, or Control-click) at (x, y) — what a long press is on the
+    /// Kobo: the item's context actions.
+    ContextClick { x: u32, y: u32 },
+    /// Desktop layout only: the scroll wheel or a two-finger trackpad
+    /// scroll over (x, y). `dy` is in screen pixels; positive moves the
+    /// view down the list (reveals what is below). Pending scrolls add up.
+    Scroll { x: u32, y: u32, dy: i32 },
+    /// Desktop layout only: a key on the Mac keyboard, with its modifiers.
+    /// The Kobo-layout desktop window still sends arrows and page keys as
+    /// Bluetooth-remote turns instead.
+    Key { key: DeskKey, mods: Mods },
+    /// Desktop layout only: one character of text to type into the focused
+    /// field — what an input method committed (an accent from a dead key,
+    /// a CJK conversion), or a key whose text is more than one character.
+    /// A plain key's character arrives as a [`DeskKey::Char`], because it
+    /// is also a shortcut where no field has the keyboard.
+    Text { ch: char },
+    /// Desktop layout only: files dropped on the window were copied into
+    /// the library, `manga` CBZs and `books` EPUBs or PDFs. The window does
+    /// the copying (off the UI thread); the app shows what arrived.
+    Imported { manga: u32, books: u32 },
+}
+
+/// A key on a desktop keyboard ([`UiEvent::Key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    /// The forward delete key (fn-Backspace on a laptop).
+    Delete,
+    Space,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    /// A printable key, as the character it types (lower case for letters;
+    /// Shift is in [`Mods`]).
+    Char(char),
+}
+
+impl DeskKey {
+    /// The page turn this key stands for where a list or a reader pages:
+    /// `Some(true)` forward, `Some(false)` back — the same directions the
+    /// Bluetooth-remote table gives these keys.
+    pub fn page_direction(self) -> Option<bool> {
+        match self {
+            DeskKey::Right | DeskKey::Down | DeskKey::PageDown | DeskKey::Space => Some(true),
+            DeskKey::Left | DeskKey::Up | DeskKey::PageUp => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Modifier keys held with a [`DeskKey`]. `cmd` is the Mac's Command key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Mods {
+    pub cmd: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+impl Mods {
+    /// No modifiers.
+    pub const NONE: Mods = Mods {
+        cmd: false,
+        shift: false,
+        alt: false,
+        ctrl: false,
+    };
+    /// Command alone.
+    pub const CMD: Mods = Mods {
+        cmd: true,
+        shift: false,
+        alt: false,
+        ctrl: false,
+    };
 }
 
 /// A blocking source of UI events.
@@ -121,6 +237,10 @@ pub struct FakeInput {
     /// How many `poll_event` calls report a timeout (no event) before the
     /// script continues. Lets tests exercise idle-timeout behavior.
     pub idle_timeouts: usize,
+    /// How many `poll_event` calls report a timeout AFTER the script runs
+    /// out, before it errors. Lets tests exercise what happens when input
+    /// stops (an idle wait following the last event).
+    pub idle_after: usize,
 }
 
 impl FakeInput {
@@ -133,7 +253,16 @@ impl FakeInput {
             resync: None,
             bluetooth: false,
             idle_timeouts: 0,
+            idle_after: 0,
         }
+    }
+
+    /// Once the script is exhausted, make the next `count` calls to
+    /// `poll_event` time out (report no event) before it errors — simulates
+    /// the user stopping after the last scripted event.
+    pub fn with_idle_after(mut self, count: usize) -> Self {
+        self.idle_after = count;
+        self
     }
 
     /// Make the first `count` calls to `poll_event` time out (report no
@@ -172,10 +301,14 @@ impl InputSource for FakeInput {
             self.idle_timeouts -= 1;
             return Ok(None);
         }
-        self.events
-            .next()
-            .map(Some)
-            .ok_or_else(|| crate::Error::Display("fake input exhausted".to_string()))
+        match self.events.next() {
+            Some(event) => Ok(Some(event)),
+            None if self.idle_after > 0 => {
+                self.idle_after -= 1;
+                Ok(None)
+            }
+            None => Err(crate::Error::Display("fake input exhausted".to_string())),
+        }
     }
 
     fn refresh_devices(&mut self) {

@@ -11,14 +11,166 @@
 //! e-ink refresh, in-screen updates (pagination, status) partial ones.
 //! Errors never panic the UI: they land on a message screen with Back.
 
+mod book_search;
+mod desk;
+// The menu bar's "Check for Updates…" chord (desktop build only).
+#[allow(unused_imports)]
+pub(crate) use desk::CHECK_UPDATES_MODS;
 mod gateway;
+mod highlights;
 mod layout;
+mod metadata;
+mod text_sheet;
+mod words;
+
+/// One card on the Books tab: a book, or the volumes of a series.
+#[derive(Debug, Clone, PartialEq)]
+struct BookCard {
+    title: String,
+    author: Option<String>,
+    /// The books behind the card, volumes in number order.
+    books: Vec<gideon_core::Book>,
+    /// Chapters read over chapters in the book, for the most recently read
+    /// book of the card; `None` when none of them has been opened.
+    progress: Option<f32>,
+    /// When the card was last read (0: never).
+    last_read: u64,
+}
+
+/// Group a shelf into cards. Volumes whose titles parse to the same series
+/// (`books::series_of`) share a card titled "Series, Vol. a–b"; everything
+/// else is its own card. Most recently read first; unread cards after, in
+/// the shelf's title order.
+fn book_cards(books: &[gideon_core::Book], places: &gideon_core::BookPlaces) -> Vec<BookCard> {
+    let progress_of = |b: &gideon_core::Book| -> (Option<f32>, u64) {
+        match places.get(&b.relative_path) {
+            Some(p) if p.is_finished() => (Some(1.0), p.updated_at),
+            Some(p) if p.chapters > 0 => (
+                Some((p.chapter as f32 / p.chapters as f32).clamp(0.0, 1.0)),
+                p.updated_at,
+            ),
+            Some(p) => (Some(0.0), p.updated_at),
+            None => (None, 0),
+        }
+    };
+    // One card per book, always. Volumes of a series used to share a
+    // card, and a newly arrived volume then hid behind the first one's
+    // cover: a book that has landed must be visible as itself.
+    let mut cards: Vec<BookCard> = books
+        .iter()
+        .map(|book| {
+            let (progress, last_read) = progress_of(book);
+            BookCard {
+                title: book.title.clone(),
+                author: book.author.clone(),
+                books: vec![book.clone()],
+                progress,
+                last_read,
+            }
+        })
+        .collect();
+    // Recently read first; then the shelf's own (title) order, which the
+    // stable sort keeps.
+    cards.sort_by_key(|c| std::cmp::Reverse(c.last_read));
+    cards
+}
+
+/// A book's list row: its label, "· PDF" for what the Kobo reader must
+/// open, and how far in the reader is.
+fn book_row_label(book: &gideon_core::Book, places: &gideon_core::BookPlaces) -> String {
+    let mut label = book.label();
+    if book.format == "pdf" {
+        label.push_str(" · PDF");
+    }
+    if let Some(p) = places.get(&book.relative_path) {
+        if p.is_finished() {
+            label.push_str(" · Finished");
+        } else if p.chapters > 0 {
+            let pct = (p.chapter as f32 / p.chapters as f32 * 100.0).round() as u32;
+            label.push_str(&format!(" · {pct}%"));
+        }
+    }
+    label
+}
+
+/// A span of seconds as a reader reads it: "under a minute", "12 min",
+/// "1 h 05 min", "4 h".
+fn duration_words(secs: f32) -> String {
+    let mins = (secs / 60.0).round() as u32;
+    match mins {
+        0 => "under a minute".to_string(),
+        1..=59 => format!("{mins} min"),
+        _ => {
+            let (h, m) = (mins / 60, mins % 60);
+            if m == 0 || h >= 10 {
+                format!("{h} h")
+            } else {
+                format!("{h} h {m:02} min")
+            }
+        }
+    }
+}
+
+fn bookmark_banner(set: bool) -> &'static str {
+    if set {
+        "Bookmarked"
+    } else {
+        "Bookmark removed"
+    }
+}
+
+/// The word of `spans` (one laid-out line) drawn at `x` pixels from the
+/// line's left edge, or `None` on a gap or past the end. Words are the
+/// whitespace-separated tokens, measured as the page draws them.
+fn word_at_x(px: f32, family: FontFamily, spans: &[BookSpan], x: u32) -> Option<String> {
+    let mut cursor = 0u32;
+    for span in spans {
+        let width = measure_text_in(px, &span.text, span.bold, family);
+        if x < cursor + width {
+            let within = x - cursor;
+            let mut start = None;
+            for (i, c) in span.text.char_indices().chain([(span.text.len(), ' ')]) {
+                match (c.is_whitespace(), start) {
+                    (false, None) => start = Some(i),
+                    (true, Some(s)) => {
+                        let left = measure_text_in(px, &span.text[..s], span.bold, family);
+                        let right = measure_text_in(px, &span.text[..i], span.bold, family);
+                        if within >= left && within < right {
+                            return Some(span.text[s..i].to_string());
+                        }
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        cursor += width;
+    }
+    None
+}
+
+/// "normal" → "Normal", for a setting shown on a row.
+fn title_case(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
+#[cfg_attr(
+    not(all(feature = "desktop", target_os = "macos")),
+    allow(unused_imports)
+)]
+pub use desk::window::{DeskCursor, DeskWindow};
 pub use gateway::{AidokuGateway, ChapterEntry, MangaEntry, SourceEntry, SourceGateway};
 pub use layout::{page_button_advances, Key, ReaderZone, TapTarget, UiLayout};
 
+use gideon_core::settings::{BOOK_LINE_SPACINGS, BOOK_MARGINS, BOOK_TEXT_PX_STEPS};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,27 +182,65 @@ use anyhow::{Context, Result};
 use gideon_core::{CbzDocument, Library, LibraryEntry, ProgressStore};
 use gideon_device::{Display, InputSource, LightControl, RefreshMode, UiEvent};
 use gideon_render::shelf::{compose_shelf, compose_shelf_rgb, ShelfEntry, ShelfLayout};
-use gideon_render::text::{draw_text, measure_text};
-use gideon_render::{heatmap, rotate_page, rotate_page_rgb, widgets, FitMode, GrayPage, RgbPage};
+use gideon_render::text::{draw_text, measure_text, measure_text_in, FontFamily};
+use gideon_render::{
+    calendar, heatmap, rotate_page, rotate_page_rgb, widgets, FitMode, GrayPage, RgbPage,
+};
 
 use crate::reader::Reader;
+use metadata::MetadataQueue;
 
-const HOME_ROWS: [&str; 7] = [
-    "Library",
+/// Discover's rows: finding something NEW to read. Library, Settings and
+/// Reading stats used to sit here too, back when this screen was the whole
+/// menu; they are nav-bar destinations now, and listing them here as well
+/// made the tab bar look like decoration over a menu that still ran the app.
+const HOME_ROWS: [&str; 5] = [
     "Search all sources",
     "Browse sources",
-    "Settings",
-    "Check for updates",
-    // Appended (not inserted) so the existing Home rows keep their indices.
     "Popular manga",
-    "Reading stats",
+    "Books",
+    "Check for updates",
 ];
+/// The line under each Discover card. Four destinations on a panel this size
+/// are cards, not a list: a list of four leaves two thirds of the screen
+/// white and makes each choice look like an afterthought.
+const HOME_DETAILS: [&str; 5] = [
+    "one query, every installed source",
+    "install, update and browse",
+    "what is trending right now",
+    "novels for the Kobo's own reader",
+    "download the newest gideon",
+];
+/// The "Check for updates" card's line in a build that cannot update itself
+/// (the desktop window: the updater installs the Kobo ARM binary).
+const UPDATES_UNAVAILABLE_DETAIL: &str = "Kobo-only — download the newest .dmg";
+/// What "Check for updates" says in such a build. Most desktop users
+/// installed a release's .dmg, so that is the way to update; building from
+/// source is the aside.
+const UPDATES_UNAVAILABLE_BODY: &str = "Updates are Kobo-only — this app can't update itself.\n\
+     To update, download the newest gideon-desktop .dmg from \
+     github.com/evanspn/gideon/releases and drag gideon into Applications \
+     again. Built from source? Pull the newest code and rebuild.";
 /// A tappable top row shown on Home ONLY when offline (device only): a manual
 /// "scan + reconnect" for the roam-while-idle case, without a battery-draining
 /// background connectivity poll.
 /// Week-columns on the stats heatmap. Matches the web dashboard's 18 so the
 /// two surfaces show the same window of history.
 const STATS_HEATMAP_WEEKS: u32 = 18;
+/// The desktop layout reads `book_text_px` as points at this ratio: the
+/// Kobo default of 44 px is 17 pt.
+const DESK_BOOK_PT_PER_PX: f32 = 17.0 / 44.0;
+/// The settings screen is a grid, not a list: two columns of tiles. Fifteen
+/// settings stacked as rows is two panels of paging; the same fifteen as
+/// tiles is one screen you can take in at a glance.
+/// How many series one background metadata pass looks up. A library of two
+/// hundred sideloads must not become two hundred requests the moment it is
+/// opened; the rest are picked up the next time the library is opened.
+const METADATA_BACKFILL_BATCH: usize = 8;
+const SETTINGS_COLS: u32 = 2;
+/// Gap between settings tiles, and between one group's grid and the next
+/// group's heading.
+const SETTINGS_GAP: u32 = 8;
 
 const HOME_RECONNECT_ROW: &str = "No Wi-Fi - tap to reconnect";
 /// Trailing row on the global-search results screen: widen the search to
@@ -71,16 +261,6 @@ const STORAGE_LIMIT_STEPS: [u64; 4] = [
     2 * 1024 * 1024 * 1024,
     5 * 1024 * 1024 * 1024,
 ];
-/// Index of the trailing "Storage" row on the Settings screen — appended after
-/// the ten cycling rows ([`settings_rows`]), it opens the storage detail
-/// screen instead of cycling a value.
-const SETTINGS_STORAGE_ROW: usize = 12;
-/// Index of the trailing "Account" row on the Settings screen — appended after
-/// the storage row, it opens the sync account menu (sign in / sync / sign out).
-const SETTINGS_ACCOUNT_ROW: usize = 13;
-/// Row of the "Free up space now" action on the Storage screen (after three
-/// read-only info rows). Shared by the renderer and the tap handler.
-const STORAGE_FREE_ROW: usize = 3;
 
 /// One row on the Sources screen.
 #[derive(Debug, Clone)]
@@ -100,6 +280,131 @@ impl SourceRow {
             SourceRow::Available(s) => (format!("{} — install", s.name), false),
         }
     }
+}
+
+/// Where the quick-settings sheet's parts sit. A struct rather than a tuple
+/// because it is read by the compositor and the hit test alike, and a
+/// four-tuple of `u32`s is exactly the shape that gets destructured in the
+/// wrong order once.
+struct QuickSheet {
+    top: u32,
+    height: u32,
+    sliders_top: u32,
+    /// Height of one slider row; 0 when the device has no lamp.
+    slider_h: u32,
+    grid: widgets::GridLayout,
+    actions_top: u32,
+}
+
+/// An open modal sheet: what it is titled, and what it offers.
+///
+/// Kinds rather than free-form callbacks so the tap routing stays a match on
+/// data — the same reason [`Screen`] is an enum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sheet {
+    /// The settings you change often, over whatever you were doing. Anything
+    /// device-wide lives behind the "All settings" row rather than here.
+    QuickSettings,
+    /// What a long press on a library card offers. A modal, not a screen:
+    /// the book you pressed stays visible behind it, which is the whole
+    /// point of pressing THAT one.
+    Book {
+        entry: LibraryEntry,
+        series_dir: String,
+        /// The chapter "mark as unread" clears: the most recently read one in
+        /// this card, which may differ from `entry` (the resume target).
+        /// `None` when nothing in the card has been read.
+        read_key: Option<String>,
+    },
+    /// Who is reading. A sheet rather than a screen: switching profile is a
+    /// thing you do to what is already on screen, and it is reached from the
+    /// quick sheet, which would otherwise hand you off to a full-screen list
+    /// styled like nothing else in the app.
+    ///
+    /// Carries only the names — everything the switch actually does (the
+    /// library dir, the progress cache, the pre-downloader, the settings
+    /// file) is unchanged and still lives in `switch_profile`.
+    Profiles { names: Vec<String> },
+    /// Confirmation before an irreversible delete. Nothing leaves the disk
+    /// until the confirm row is tapped; dismissing cancels harmlessly.
+    ConfirmDelete {
+        entry: LibraryEntry,
+        series_dir: String,
+        scope: DeleteScope,
+    },
+    /// What a tap on a Books-tab row offers. gideon cannot open an EPUB
+    /// itself, so the first row hands the device back to Nickel, whose
+    /// reader can; the rest is housekeeping.
+    BookFile { book: gideon_core::Book },
+    /// Confirmation before a book is deleted.
+    ConfirmDeleteBook { book: gideon_core::Book },
+    /// The book reader's menu: contents, bookmarks, text, and the way out.
+    BookReading,
+    /// One Internet Archive result: what it is, then Download, then Read
+    /// now. Drawn and hit-tested by `book_search`, not as rows.
+    BookDownload {
+        // Boxed: an entry is the largest thing any sheet carries.
+        entry: Box<gateway::BookEntry>,
+        epub: Option<gateway::EpubLink>,
+        state: book_search::DownloadState,
+    },
+    /// The reader's typography: text size, line spacing and margins. Each
+    /// row cycles its setting; the page behind re-flows at once so the
+    /// change is seen with the sheet still open.
+    BookText {
+        /// The size step under a finger still on the slider, not yet saved.
+        preview: Option<usize>,
+    },
+    /// The Text sheet's font list: twelve faces, each named in itself.
+    BookFonts,
+    /// What to do with a selection (`existing: None`) or a highlight tapped
+    /// on the page: colours, Define / note, Remove. See `highlights`.
+    Highlight { existing: Option<usize> },
+    /// One saved word: its definition and sentence, Remove, Go to page.
+    SavedWord { word: Box<gideon_core::SavedWord> },
+    /// A word looked up: the headword as the dictionary spells it, and its
+    /// definition wrapped to the sheet's width.
+    Definition { word: String, lines: Vec<String> },
+    /// A word was pressed but no dictionary is installed: offer the one
+    /// gideon knows how to fetch.
+    NoDictionary,
+    /// Finished books past the cleanup delay, offered for deletion when the
+    /// Books tab opens — never deleted without asking.
+    CleanFinishedBooks { books: Vec<gideon_core::Book> },
+}
+
+/// The English dictionary the reader offers to download: WordNet 3.1,
+/// converted to StarDict by the release workflow (`scripts/wn2stardict.py`)
+/// and attached to every release.
+pub const DICTIONARY_URL: &str =
+    "https://github.com/evanspn/gideon/releases/latest/download/wordnet-3.1-stardict.zip";
+/// The most definition lines a sheet shows before trailing off.
+const DEFINITION_LINES: usize = 8;
+
+/// What a settings row does when tapped. The grouped list is built once and
+/// used for BOTH drawing and hit-testing: the screen previously drew from
+/// `settings_groups` while `tap_setting` indexed a different, flat list, so
+/// every row on it fired the wrong setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingAction {
+    ReaderFit,
+    FullRefresh,
+    RotateSpreads,
+    ColorProfile,
+    LibraryView,
+    StatsView,
+    Predownload,
+    CleanupHours,
+    StorageLimit,
+    IdleSuspend,
+    WifiAutoConnect,
+    ColorBoost,
+    AutoUpdate,
+    OpenWifi,
+    OpenStorage,
+    OpenAccount,
+    /// Desktop only: System / Light / Dark.
+    Appearance,
 }
 
 /// One library shelf card: a series directory grouping every downloaded
@@ -208,6 +513,38 @@ impl SeriesCard {
     /// chapter's page 0); the series' `.cover.jpg` is preferred upstream.
     fn cover_entry(&self) -> &LibraryEntry {
         &self.chapters[0]
+    }
+}
+
+/// The text of one library list row ([`widgets::LibraryRow`]), owned.
+#[derive(Debug, Clone, PartialEq)]
+struct SeriesRowText {
+    title: String,
+    score: Option<f32>,
+    status: Option<String>,
+    genres: String,
+    downloads: String,
+    when: String,
+    read: String,
+    pct: f32,
+    next: String,
+    finished: bool,
+}
+
+impl SeriesRowText {
+    fn row(&self) -> widgets::LibraryRow<'_> {
+        widgets::LibraryRow {
+            title: &self.title,
+            score: self.score,
+            status: self.status.as_deref(),
+            genres: &self.genres,
+            downloads: &self.downloads,
+            when: &self.when,
+            read: &self.read,
+            pct: self.pct,
+            next: &self.next,
+            finished: self.finished,
+        }
     }
 }
 
@@ -322,6 +659,62 @@ enum Screen {
         items: Vec<SeriesCard>,
         page: usize,
     },
+    /// The Library's Books tab: the EPUBs and PDFs in the Books folder, the
+    /// ones the Kobo's own reader opens. A sibling of the manga Library (the
+    /// same nav destination, one tab strip apart), not a child screen.
+    BookShelf {
+        books: Vec<gideon_core::Book>,
+        page: usize,
+    },
+    /// The volumes of one light-novel series, from a series card on the
+    /// Books tab: a plain list, a row per volume.
+    BookSeries {
+        title: String,
+        books: Vec<gideon_core::Book>,
+        page: usize,
+    },
+    /// gideon's own book reader: one chapter of an EPUB, flowed into pages
+    /// at the reader text size. `pages` is the current chapter laid out;
+    /// the next chapter is laid out when the last page is turned.
+    BookReader {
+        book: gideon_core::Book,
+        text: std::sync::Arc<gideon_core::EpubText>,
+        chapter: usize,
+        pages: std::sync::Arc<Vec<Vec<BookLine>>>,
+        page: usize,
+    },
+    /// The open book's table of contents, pushed over its reader: one row
+    /// per entry, the current chapter bold; a tap jumps the reader there.
+    BookContents {
+        entries: Vec<gideon_core::epub::TocEntry>,
+        current: usize,
+        page: usize,
+    },
+    /// The open book's bookmarks, pushed over its reader; a tap jumps there.
+    BookBookmarks {
+        entries: Vec<gideon_core::Bookmark>,
+        page: usize,
+    },
+    /// The open book's highlights, pushed over its reader; a tap jumps there.
+    BookHighlights {
+        entries: Vec<gideon_core::Highlight>,
+        page: usize,
+    },
+    /// Every word looked up in the reader, newest first: all books, or the
+    /// open book's (`this_book`). See `words`.
+    Words {
+        entries: Vec<gideon_core::SavedWord>,
+        /// The book open behind the list, if any.
+        book: Option<String>,
+        this_book: bool,
+        page: usize,
+    },
+    /// The keyboard, typing a highlight's note.
+    HighlightNote {
+        book: String,
+        index: usize,
+        note: String,
+    },
     Sources {
         rows: Vec<SourceRow>,
         page: usize,
@@ -359,6 +752,38 @@ enum Screen {
     Popular {
         mangas: Vec<MangaEntry>,
         page: usize,
+    },
+    /// Books (Home card): the configured OPDS catalogues, one row each.
+    /// Skipped entirely when there is exactly one — the common setup — in
+    /// which case the card opens that catalogue directly.
+    Books {
+        catalogs: Vec<gateway::BookCatalog>,
+    },
+    /// One OPDS feed: a catalogue root, a sub-catalogue, or search results.
+    /// Rows are [`book_rows`]: an optional "Search this catalogue", the
+    /// entries, and an optional "More…" that pulls the next page in place.
+    BookList {
+        title: String,
+        feed: gateway::BookFeed,
+        page: usize,
+    },
+    /// On-screen keyboard for searching one catalogue. The Internet
+    /// Archive's carries its recent searches as chips (`recent`, newest
+    /// first); an OPDS catalogue's has none.
+    BookSearch {
+        title: String,
+        search: gateway::SearchLink,
+        query: String,
+        recent: Vec<String>,
+    },
+    /// Internet Archive search results as book rows, paged from a footer;
+    /// with no rows (nothing found, or `error`) it is the empty state, whose
+    /// one button goes back to the keyboard. See `book_search`.
+    BookResults {
+        query: String,
+        feed: gateway::BookFeed,
+        page: usize,
+        error: Option<String>,
     },
     MangaList {
         source: SourceEntry,
@@ -401,34 +826,11 @@ enum Screen {
         chapters: Vec<ChapterEntry>,
         index: usize,
     },
-    /// Context menu for a library book (long press on its card).
-    BookMenu {
-        entry: LibraryEntry,
-        series_dir: String,
-        /// The chapter to "mark as unread": the most recently read one in this
-        /// card (which may differ from `entry`, the resume target — if you
-        /// finished a chapter, the card resumes at the *next* one but unread
-        /// should clear the chapter you actually read). `None` when nothing in
-        /// the card has been read yet.
-        read_key: Option<String>,
-    },
-    /// Confirmation before an irreversible delete from the book menu. Carries
-    /// everything the delete needs, so nothing is removed from disk until the
-    /// user taps the confirm row — Back cancels harmlessly.
-    ConfirmDelete {
-        entry: LibraryEntry,
-        series_dir: String,
-        scope: DeleteScope,
-    },
     /// Confirmation before removing an installed source (long press on its
     /// row in Sources). Only the source package is removed — downloaded
     /// chapters and reading progress stay in the library.
     ConfirmRemoveSource {
         source: SourceEntry,
-    },
-    /// Profile picker, opened from the left half of Home's title bar.
-    ProfileMenu {
-        profiles: Vec<String>,
     },
     /// On-screen keyboard for naming a new profile; the action key creates
     /// it and switches to it.
@@ -506,6 +908,352 @@ enum Flow {
     Quit(Exit),
 }
 
+/// Which half of the Library is showing. Manga is what gideon reads; Books
+/// is what it hands to the Kobo's reader. One destination, two shelves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryTab {
+    Manga,
+    Books,
+}
+
+/// What Today's Continue card resumes.
+#[derive(Debug, Clone)]
+enum ContinueTarget {
+    Manga(SeriesCard),
+    Book(gideon_core::Book, gideon_core::BookPlace),
+}
+
+/// One row of Today's "Waiting for you" list.
+#[derive(Debug, Clone)]
+enum WaitingRow {
+    /// A series with this many unread downloaded chapters.
+    Manga(SeriesCard, usize),
+    /// A book not yet finished in gideon's reader.
+    Book(gideon_core::Book),
+}
+
+impl WaitingRow {
+    fn title(&self) -> String {
+        match self {
+            WaitingRow::Manga(card, _) => card.title(),
+            WaitingRow::Book(book) => book.title.clone(),
+        }
+    }
+}
+
+/// One laid-out line of a book page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookLine {
+    /// The line's text, styling dropped (what tests and search read).
+    pub text: String,
+    /// The same text as styled runs, concatenating to `text`.
+    pub spans: Vec<BookSpan>,
+    /// A heading line: every run drawn bold.
+    pub bold: bool,
+    /// Which block of the chapter this line came from, so the reading
+    /// place survives a text-size change (pages move; paragraphs do not).
+    pub block: usize,
+    /// Which wrapped line of that block this is.
+    pub line: usize,
+    /// The paragraph's word this line starts at (words are its
+    /// space-separated tokens), so a word on the page has a place that
+    /// survives re-flow: (block, word0 + its index on the line).
+    pub word0: usize,
+    /// A picture occupying this line and the `rows - 1` after it, scaled
+    /// to `width × height` pixels. `text` is empty on such a line.
+    pub image: Option<BookImage>,
+}
+
+/// A run of one style within a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookSpan {
+    pub text: String,
+    pub italic: bool,
+    pub bold: bool,
+}
+
+impl BookSpan {
+    /// How this run draws in the reader's `family`.
+    fn style(&self, family: FontFamily) -> gideon_render::text::TextStyle {
+        gideon_render::text::TextStyle {
+            bold: self.bold,
+            italic: self.italic,
+            family,
+        }
+    }
+}
+
+/// An illustration placed on a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookImage {
+    /// Zip entry inside the EPUB.
+    pub href: String,
+    pub width: u32,
+    pub height: u32,
+    /// Text lines the picture stands in for.
+    pub rows: usize,
+}
+
+impl BookLine {
+    /// The place this line stands for, as (block, line).
+    fn place(&self) -> (usize, usize) {
+        (self.block, self.line)
+    }
+}
+
+/// The page to resume on: the last page that starts at or before `place`.
+/// With the same text size that is exactly the page that was left; after a
+/// change it is the nearest page start before it.
+fn resume_page(pages: &[Vec<BookLine>], place: (usize, usize)) -> usize {
+    pages
+        .iter()
+        .rposition(|p| p.first().is_some_and(|l| l.place() <= place))
+        .unwrap_or(0)
+}
+
+/// Flow one chapter into pages of `lines_per_page` lines at `px`, wrapping
+/// words to `max_w`. A heading is bold; blocks are separated by a blank
+/// line that is dropped at the top of a page. `dims` gives an image's pixel size
+/// by href (`None` = unreadable, shown as a one-line note). A picture is
+/// scaled to the text width, capped at a page, and takes as many rows as
+/// its height covers at `line_h`; one that does not fit in what is left of
+/// a page starts the next one rather than being split.
+#[allow(clippy::too_many_arguments)]
+pub fn paginate_chapter_with(
+    chapter: &gideon_core::epub::Chapter,
+    family: FontFamily,
+    px: f32,
+    max_w: u32,
+    lines_per_page: usize,
+    line_h: u32,
+    dims: &dyn Fn(&str) -> Option<(u32, u32)>,
+) -> Vec<Vec<BookLine>> {
+    use gideon_core::BookBlock;
+    let per_page = lines_per_page.max(1);
+    let line_h = line_h.max(1);
+    let page_h = per_page as u32 * line_h;
+    let mut lines: Vec<BookLine> = Vec::new();
+    for (i, block) in chapter.blocks.iter().enumerate() {
+        if !lines.is_empty() {
+            lines.push(BookLine {
+                text: String::new(),
+                spans: Vec::new(),
+                bold: false,
+                block: i,
+                line: 0,
+                word0: 0,
+                image: None,
+            });
+        }
+        let (rich, bold) = match block {
+            BookBlock::Heading(t) => (t.clone(), true),
+            BookBlock::Paragraph(t) => (t.clone(), false),
+            BookBlock::Image(href) => match dims(href).filter(|(w, h)| *w > 0 && *h > 0) {
+                Some((iw, ih)) => {
+                    // Fit the width, then the page height, keeping the
+                    // aspect ratio either way.
+                    let mut w = max_w.max(1).min(iw.max(1));
+                    let mut h = (w as u64 * ih as u64 / iw.max(1) as u64).max(1) as u32;
+                    if h > page_h {
+                        h = page_h;
+                        w = (h as u64 * iw as u64 / ih.max(1) as u64).max(1) as u32;
+                    }
+                    let rows = (h.div_ceil(line_h) as usize).clamp(1, per_page);
+                    lines.push(BookLine {
+                        text: String::new(),
+                        spans: Vec::new(),
+                        bold: false,
+                        block: i,
+                        line: 0,
+                        word0: 0,
+                        image: Some(BookImage {
+                            href: href.clone(),
+                            width: w,
+                            height: h,
+                            rows,
+                        }),
+                    });
+                    continue;
+                }
+                None => (gideon_core::Rich::from("[Illustration]"), false),
+            },
+        };
+        for (n, (spans, word0)) in wrap_spans(px, family, &rich, max_w, bold)
+            .into_iter()
+            .enumerate()
+        {
+            lines.push(BookLine {
+                text: spans.iter().map(|s| s.text.as_str()).collect(),
+                spans,
+                bold,
+                block: i,
+                line: n,
+                word0,
+                image: None,
+            });
+        }
+    }
+    let mut pages: Vec<Vec<BookLine>> = Vec::new();
+    let mut current: Vec<BookLine> = Vec::new();
+    let mut used = 0usize;
+    for line in lines {
+        // A blank separator carries nothing at the top of a page.
+        if current.is_empty() && line.text.is_empty() && line.image.is_none() {
+            continue;
+        }
+        let rows = line.image.as_ref().map(|i| i.rows).unwrap_or(1);
+        if used + rows > per_page && !current.is_empty() {
+            pages.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push(line);
+        used += rows;
+        if used >= per_page {
+            pages.push(std::mem::take(&mut current));
+            used = 0;
+        }
+    }
+    if !current.is_empty() || pages.is_empty() {
+        pages.push(current);
+    }
+    pages
+}
+
+/// Word-wrap styled text to `max_w` at `px`, keeping each word's runs.
+/// A word is the fragments between spaces, which may change style
+/// mid-word ("<b>goes</b>." is one word of two runs). `heading` draws every
+/// run bold. A word wider than the line is split at a character boundary.
+fn wrap_spans(
+    px: f32,
+    family: FontFamily,
+    rich: &gideon_core::Rich,
+    max_w: u32,
+    heading: bool,
+) -> Vec<(Vec<BookSpan>, usize)> {
+    use gideon_render::text::measure_text_styled;
+    // Words as lists of fragments.
+    let mut words: Vec<Vec<BookSpan>> = Vec::new();
+    let mut word: Vec<BookSpan> = Vec::new();
+    for span in &rich.spans {
+        let frag_style = (span.italic, span.bold || heading);
+        let mut piece = String::new();
+        for ch in span.text.chars() {
+            if ch == ' ' || ch == '\u{a0}' {
+                if !piece.is_empty() {
+                    word.push(BookSpan {
+                        text: std::mem::take(&mut piece),
+                        italic: frag_style.0,
+                        bold: frag_style.1,
+                    });
+                }
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            } else {
+                piece.push(ch);
+            }
+        }
+        if !piece.is_empty() {
+            word.push(BookSpan {
+                text: piece,
+                italic: frag_style.0,
+                bold: frag_style.1,
+            });
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+
+    let width_of = |frags: &[BookSpan]| -> u32 {
+        frags
+            .iter()
+            .map(|f| measure_text_styled(px, &f.text, f.style(family)))
+            .sum()
+    };
+    let space_w = measure_text_in(px, " ", heading, family).max(1);
+
+    let mut lines: Vec<(Vec<BookSpan>, usize)> = Vec::new();
+    let mut current: Vec<BookSpan> = Vec::new();
+    let mut current_w = 0u32;
+    // The word the line being built starts at.
+    let mut current_start = 0usize;
+    let push_frags = |current: &mut Vec<BookSpan>, frags: &[BookSpan]| {
+        for f in frags {
+            match current.last_mut() {
+                Some(last) if last.italic == f.italic && last.bold == f.bold => {
+                    last.text.push_str(&f.text)
+                }
+                _ => current.push(f.clone()),
+            }
+        }
+    };
+    let add_space = |current: &mut Vec<BookSpan>| {
+        if let Some(last) = current.last_mut() {
+            last.text.push(' ');
+        }
+    };
+    for (wi, frags) in words.into_iter().enumerate() {
+        let w = width_of(&frags);
+        if current.is_empty() {
+            current_start = wi;
+            if w <= max_w {
+                push_frags(&mut current, &frags);
+                current_w = w;
+                continue;
+            }
+        } else if current_w + space_w + w <= max_w {
+            add_space(&mut current);
+            push_frags(&mut current, &frags);
+            current_w += space_w + w;
+            continue;
+        } else {
+            lines.push((std::mem::take(&mut current), current_start));
+            current_w = 0;
+            current_start = wi;
+            if w <= max_w {
+                push_frags(&mut current, &frags);
+                current_w = w;
+                continue;
+            }
+        }
+        // A word wider than the line: split it character by character,
+        // fragment styles kept.
+        for f in &frags {
+            for ch in f.text.chars() {
+                let one = BookSpan {
+                    text: ch.to_string(),
+                    italic: f.italic,
+                    bold: f.bold,
+                };
+                let cw = measure_text_styled(px, &one.text, one.style(family));
+                if current_w + cw > max_w && !current.is_empty() {
+                    lines.push((std::mem::take(&mut current), current_start));
+                    current_w = 0;
+                    // The rest of a split word is still word `wi`.
+                    current_start = wi;
+                }
+                push_frags(&mut current, std::slice::from_ref(&one));
+                current_w += cw;
+            }
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push((current, current_start));
+    }
+    lines
+}
+
+/// The screen a headless render starts on (`browse --screenshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartScreen {
+    Today,
+    Library,
+    Books,
+    /// The first book on the shelf, open in the reader.
+    Reader,
+}
+
 /// What a confirmed delete removes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeleteScope {
@@ -566,6 +1314,54 @@ const IDLE_SUSPEND: std::time::Duration = std::time::Duration::from_secs(15 * 60
 
 /// How long each idle-detection poll waits between wall-clock checks.
 const IDLE_SUSPEND_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long an input wait may block: the idle tick, or less while a lamp
+/// adjustment has a hardware write or a settle coming due.
+fn light_wait(lights: &Option<Box<dyn LightControl>>) -> std::time::Duration {
+    lights
+        .as_ref()
+        .and_then(|l| l.due_in())
+        .map_or(IDLE_SUSPEND_TICK, |due| due.min(IDLE_SUSPEND_TICK))
+}
+
+/// Let a lamp adjustment do whatever has come due (see `CoalescedLight`).
+fn tick_lights(lights: &mut Option<Box<dyn LightControl>>) {
+    if let Some(l) = lights.as_mut() {
+        l.tick();
+    }
+}
+
+/// Input on the lamp has stopped: final level to the hardware, saved once.
+fn settle_lights(lights: &mut Option<Box<dyn LightControl>>) {
+    if let Some(l) = lights.as_mut() {
+        l.settle();
+    }
+}
+
+/// The input wait without a suspend hook (desktop, tests): block for the
+/// next event, polling only while a lamp adjustment has work coming due.
+fn wait_without_sleeper(
+    input: &mut impl InputSource,
+    lights: &mut Option<Box<dyn LightControl>>,
+) -> gideon_device::Result<UiEvent> {
+    loop {
+        let Some(due) = lights.as_ref().and_then(|l| l.due_in()) else {
+            return input.next_event();
+        };
+        let polled = input.poll_event(due);
+        tick_lights(lights);
+        match polled {
+            Ok(Some(event)) => return Ok(event),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// A handled event that took at least this long (render + e-ink refresh wait,
+/// IO, network) leaves the screen changed under any taps made meanwhile: they
+/// were aimed at the old screen, so they are dropped instead of firing late.
+const STALE_TAP_AFTER: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// Idle-suspend choices the Settings row cycles through, in minutes — the
 /// same increments Nickel and KOReader offer. 0 means "never".
@@ -675,6 +1471,34 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// The library ROOT passed at startup; profile dirs hang off it (the
     /// "default" profile IS the root).
     base_library: PathBuf,
+    /// Where downloaded EPUBs go. NOT inside the manga library: books are
+    /// for the Kobo's own reader, so they land where Nickel indexes — a
+    /// `Books` folder beside the manga one (`/mnt/onboard/Books` on device).
+    /// Nickel picks them up on its next start, which is what exiting gideon
+    /// does, so the download message says exactly that.
+    books_dir: PathBuf,
+    /// The Library tab last shown, so the nav tab brings you back to the
+    /// shelf you were on.
+    library_tab: LibraryTab,
+    /// Book pages turned since the last full refresh: the reader repaints
+    /// partially in a loop, so every `full_refresh_interval` turns it
+    /// flashes to clear ghosting (docs/REFRESH.md).
+    book_turns: u32,
+    /// When each page of the open book was turned (unix seconds), for the
+    /// footer's "time left". Cleared when a book opens.
+    book_turn_times: Vec<u64>,
+    /// The wall clock, in unix seconds; tests hand in a fake.
+    clock: Box<dyn Fn() -> u64>,
+    /// The lamp level an edge slide in the book reader started from; the
+    /// slide's delta is always applied to this, never accumulated. Cleared
+    /// when the finger lifts.
+    book_slide_base: Option<SlideBase>,
+    /// A one-repaint banner over the book page ("Brightness 45%"), wiped
+    /// by the next repaint like the manga reader's.
+    book_banner: Option<String>,
+    /// The EPUB being opened, for the layout pass that runs before its
+    /// reader screen is on the stack (pictures are measured from the zip).
+    pending_book_path: Option<PathBuf>,
     /// Active profile name (settings.json `active_profile`).
     active_profile: String,
     layout: UiLayout,
@@ -729,6 +1553,9 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// Where settings.json lives, for persisting in-reader changes
     /// (rotation lock). `None` skips persistence.
     settings_dir: Option<PathBuf>,
+    /// The installed dictionaries, read from `<settings_dir>/dicts` on the
+    /// first lookup; `None` until then, and again after an install.
+    dictionaries: Option<Vec<gideon_core::Dictionary>>,
     /// Battery charge probe (sysfs on hardware); `None` (tests, headless)
     /// hides the percentage from the Home title and the sleep notice.
     battery: Option<Box<dyn Fn() -> Option<u8>>>,
@@ -736,6 +1563,8 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// [`IDLE_SUSPEND`]); only enforced when a sleeper is installed. Tests
     /// shrink it to zero to exercise the path.
     idle_suspend: std::time::Duration,
+    /// See [`STALE_TAP_AFTER`]; a field so tests can force or disable it.
+    stale_tap_after: std::time::Duration,
     /// Charger-plugged probe (sysfs on hardware). With one installed, a
     /// suspend refused while charging waits for the unplug and then sleeps
     /// (see [`sleep_once_unplugged`]); `None` (tests, headless) keeps the
@@ -748,6 +1577,18 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// recently used — never wholesale, so flipping a shelf page back
     /// stays warm.
     cover_cache: std::cell::RefCell<CoverCache>,
+    /// The open modal sheet, if any. A sheet layers over whatever screen is
+    /// underneath instead of replacing it, so dismissing one never navigates.
+    sheet: Option<Sheet>,
+    /// A text selection being made in the book reader: (anchor, focus) as
+    /// (paragraph, word) in the open chapter. See `highlights`.
+    selection: Option<((usize, usize), (usize, usize))>,
+    /// Partial repaints since the selection started, for its periodic Full.
+    selection_paints: u32,
+    /// Which page of the grouped Settings screen is showing. Settings is
+    /// taller than any panel gideon runs on, so it pages like every other
+    /// list; reset whenever Settings is entered afresh.
+    settings_page: usize,
     /// The shelf's ProgressStore, loaded once and reused across repaints
     /// (a disk read + JSON parse per shelf page flip was measurable).
     /// Invalidated whenever the UI writes progress or switches profile.
@@ -756,6 +1597,10 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// pre-download thread and the foreground download path never clobber
     /// each other's entries.
     index_guard: Arc<Mutex<()>>,
+    /// The MyAnimeList metadata thread, fed by every chapter download and by
+    /// the library backfill. Inert when the gateway has no metadata fetcher
+    /// (tests), so nothing reaches the real network.
+    metadata: MetadataQueue,
     /// Background chapter pre-downloader, built lazily on first use from
     /// [`SourceGateway::background_clone`]. `None` until then — and stays
     /// `None` for gateways without background support (tests), which fall
@@ -770,6 +1615,21 @@ pub struct UiApp<D: Display, I: InputSource, G: SourceGateway> {
     /// The most recent global searches (newest first, capped at
     /// [`RECENT_SEARCHES`]) for instant reopen from the search screen.
     recent_searches: Vec<RecentSearch>,
+    /// Whether this build may check for and install updates. Only the Kobo
+    /// build can: the updater swaps the running binary for the Kobo (ARM)
+    /// release, so anywhere else it would leave a binary that cannot run.
+    updates: bool,
+    /// The desktop app's updater (`with_dmg_updates`): checks for a newer
+    /// release's .dmg and downloads it to ~/Downloads, never touching the
+    /// running app. Independent of `updates`, which stays off on desktop.
+    dmg_updates: bool,
+    /// What the launch-time background check found ("vX.Y.Z available"),
+    /// shown on the "Check for updates" card.
+    update_notice: Arc<Mutex<Option<&'static str>>>,
+    /// The desktop layout's state (`with_desktop_layout`): a sidebar, a
+    /// toolbar and a library-manager Library around the content. `None` —
+    /// always, on a Kobo — is the Kobo layout, untouched.
+    desk: Option<desk::DeskState>,
 }
 
 /// The last look-ahead request: which chapters of which manga to keep stocked
@@ -796,15 +1656,33 @@ struct CoverCache {
 impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     pub fn new(display: D, input: I, gateway: G, library_dir: PathBuf) -> Self {
         let layout = UiLayout::new(display.width(), display.height());
+        let index_guard = Arc::new(Mutex::new(()));
+        let metadata = MetadataQueue::spawn(gateway.metadata_fetcher(), Arc::clone(&index_guard));
         Self {
             display,
             input,
             gateway,
             base_library: library_dir.clone(),
+            books_dir: books_dir_for(&library_dir),
+            library_tab: LibraryTab::Manga,
+            book_turns: 0,
+            book_turn_times: Vec::new(),
+            clock: Box::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            }),
+            book_slide_base: None,
+            book_banner: None,
+            pending_book_path: None,
             library_dir,
             active_profile: "default".to_string(),
             layout,
-            stack: vec![Screen::Home],
+            stack: vec![Screen::Library {
+                items: Vec::new(),
+                page: 0,
+            }],
             reader_fit: FitMode::Contain,
             full_refresh_interval: 8,
             auto_rotate_spreads: false,
@@ -818,18 +1696,114 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             last_wake: None,
             keyboard_paints: 0,
             keyboard_shift: false,
+            dictionaries: None,
             lights: None,
             settings_dir: None,
             battery: None,
             idle_suspend: IDLE_SUSPEND,
+            stale_tap_after: STALE_TAP_AFTER,
             charger: None,
             cover_cache: std::cell::RefCell::new(CoverCache::default()),
+            sheet: None,
+            selection: None,
+            selection_paints: 0,
+            settings_page: 0,
             progress_cache: std::cell::RefCell::new(None),
-            index_guard: Arc::new(Mutex::new(())),
+            index_guard,
+            metadata,
             predownloader: None,
             lookahead: None,
             recent_searches: Vec::new(),
+            updates: true,
+            dmg_updates: false,
+            update_notice: Arc::new(Mutex::new(None)),
+            desk: None,
         }
+    }
+
+    /// Allow (the default) or refuse in-app updates. The desktop build turns
+    /// them off: the release it would install is the Kobo ARM binary.
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
+    pub fn with_updates(mut self, enabled: bool) -> Self {
+        self.updates = enabled;
+        self
+    }
+
+    /// Turn on the desktop .dmg updater. With `auto_check`, look for a newer
+    /// release once, in the background, and note it on the updates card.
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
+    pub fn with_dmg_updates(mut self, auto_check: bool) -> Self {
+        self.dmg_updates = true;
+        if auto_check {
+            if let Some(gateway) = self.gateway.background_clone() {
+                let notice = Arc::clone(&self.update_notice);
+                std::thread::spawn(move || {
+                    if let Ok(gateway::DmgCheck {
+                        latest: Some(v), ..
+                    }) = gateway.check_dmg_update()
+                    {
+                        // Leaked once per launch: the card's detail is static.
+                        let text: &'static str = Box::leak(format!("v{v} available").into());
+                        *notice.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+                    }
+                });
+            }
+        }
+        self
+    }
+
+    /// Where downloaded books go, overriding the default beside the library.
+    /// Start on a given screen instead of the default. Used by the headless
+    /// screenshot path to render a screen other than the first one.
+    pub fn with_start(mut self, start: StartScreen) -> Self {
+        self.stack.truncate(1);
+        self.stack[0] = match start {
+            StartScreen::Today => Screen::Stats,
+            StartScreen::Library => Screen::Library {
+                items: self.scan_library_items().unwrap_or_default(),
+                page: 0,
+            },
+            StartScreen::Books => {
+                self.library_tab = LibraryTab::Books;
+                Screen::BookShelf {
+                    books: gideon_core::books::scan(&self.books_dir).unwrap_or_default(),
+                    page: 0,
+                }
+            }
+            StartScreen::Reader => {
+                let books = gideon_core::books::scan(&self.books_dir).unwrap_or_default();
+                match books.into_iter().find(|b| b.format == "epub") {
+                    Some(book) => match gideon_core::epub::load(&book.path) {
+                        Ok(text) if !text.chapters.is_empty() => {
+                            self.pending_book_path = Some(book.path.clone());
+                            let pages = self.layout_book_chapter(&text, 0);
+                            self.pending_book_path = None;
+                            Screen::BookReader {
+                                book,
+                                text: std::sync::Arc::new(text),
+                                chapter: 0,
+                                pages: std::sync::Arc::new(pages),
+                                page: 0,
+                            }
+                        }
+                        _ => Screen::Message {
+                            title: book.title,
+                            body: "This book has no readable text.".to_string(),
+                        },
+                    },
+                    None => Screen::Message {
+                        title: "Reader".to_string(),
+                        body: "No EPUB on the shelf to open.".to_string(),
+                    },
+                }
+            }
+        };
+        self
+    }
+
+    pub fn with_books_dir(mut self, dir: PathBuf) -> Self {
+        self.books_dir = dir;
+        self
     }
 
     /// Start in this profile (resolved from settings.json at startup):
@@ -855,6 +1829,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// swapped (reading-frame) dimensions and [`Self::render_current`]
     /// rotates the composed page into the panel before blitting.
     fn rebuild_layout(&mut self) {
+        if let Some((w, h)) = self.desk_content_size() {
+            // The desktop layout: every screen not drawn by the desktop
+            // layout itself is laid out for the content area beside the
+            // sidebar, unrotated.
+            let scale = self.desk_geom().map(|g| g.scale).unwrap_or(1.0);
+            self.layout = UiLayout::desk(w, h, scale);
+            return;
+        }
         let (w, h) = (self.display.width(), self.display.height());
         self.layout = if self.reader_rotation % 180 == 90 {
             UiLayout::new(h, w)
@@ -892,6 +1874,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Persist in-reader setting changes (rotation lock) to this directory.
     /// Also seeds the in-memory orientation-lock state, so the menus know
     /// up front whether the accelerometer should drive auto-rotation.
+    /// Use `clock` for the time of day (unix seconds) instead of the system's.
+    #[cfg(test)]
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> Self {
+        self.clock = Box::new(clock);
+        self
+    }
+
     pub fn with_settings_dir(mut self, dir: PathBuf) -> Self {
         if let Ok(settings) = gideon_core::Settings::load(&dir) {
             self.rotation_locked = settings.reader_rotation_locked;
@@ -930,6 +1919,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// Apply the saved idle-suspend timeout (minutes; 0 = never). Enforced
     /// only when a suspend hook is installed.
+    /// Test hook: how long a handled event may take before queued taps count
+    /// as stale (zero = always drop, huge = never).
+    #[cfg(test)]
+    fn with_stale_tap_after(mut self, after: std::time::Duration) -> Self {
+        self.stale_tap_after = after;
+        self
+    }
+
     pub fn with_idle_suspend_minutes(mut self, minutes: u32) -> Self {
         self.idle_suspend = idle_suspend_duration(minutes);
         self
@@ -949,9 +1946,34 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.battery.as_ref().and_then(|probe| probe())
     }
 
+    /// Take the display and input back, ending this app. The desktop
+    /// window's Restart builds a fresh app over them (the Kobo re-execs).
+    #[cfg_attr(not(all(feature = "desktop", target_os = "macos")), allow(dead_code))]
+    pub fn into_parts(self) -> (D, I) {
+        let Self { display, input, .. } = self;
+        (display, input)
+    }
+
     /// The underlying display (for tests and headless screenshots).
+    #[cfg(test)]
+    pub(crate) fn display_mut(&mut self) -> &mut D {
+        &mut self.display
+    }
+
     pub fn display(&self) -> &D {
         &self.display
+    }
+
+    /// Whether this app may check for and install updates.
+    #[cfg(all(test, feature = "desktop", target_os = "macos"))]
+    pub(crate) fn updates_enabled(&self) -> bool {
+        self.updates
+    }
+
+    /// Whether this app checks for and downloads new .dmg releases.
+    #[cfg(all(test, feature = "desktop", target_os = "macos"))]
+    pub(crate) fn dmg_updates_enabled(&self) -> bool {
+        self.dmg_updates
     }
 
     #[cfg(test)]
@@ -974,6 +1996,21 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.stack.last().expect("screen stack is never empty")
     }
 
+    /// How deep the screen stack is. A top-level destination is depth 1; a
+    /// pushed screen is deeper and carries Back instead of the nav bar.
+    #[cfg(test)]
+    fn stack_depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// The open modal sheet, if any. Long-press menus and confirmations are
+    /// sheets over the screen you were on, not screens of their own, so tests
+    /// assert on this rather than on the stack.
+    #[cfg(test)]
+    fn sheet(&self) -> Option<&Sheet> {
+        self.sheet.as_ref()
+    }
+
     /// Render the current screen without entering the event loop (used by
     /// the headless `--screenshot` mode).
     pub fn render_once(&mut self) -> Result<()> {
@@ -983,6 +2020,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Main loop: render, then process events until the user quits through
     /// the power menu (or the input source ends). Returns how to exit.
     pub fn run(&mut self) -> Result<Exit> {
+        // Today is the landing screen: it opens on the chapter you were in
+        // the middle of and what is waiting unread, which is the answer to
+        // why the device was picked up. The Library is one nav tap away —
+        // and the whole library, rather than the two rows a launcher shows.
+        //
+        // The metadata backfill is kicked here rather than from the Library,
+        // so it has already run by the time you get there.
+        if matches!(self.stack.last(), Some(Screen::Library { items, .. }) if items.is_empty()) {
+            if let Ok(items) = self.scan_library_items() {
+                self.trigger_metadata_backfill(&items);
+            }
+            self.stack[0] = Screen::Stats;
+        }
         self.render_current(RefreshMode::Full)?;
         loop {
             // With a suspend hook installed, wait in ticks instead of
@@ -998,10 +2048,27 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             // session (the reader runs inside the tap handler), and a
             // stale clock suspended the device seconds after the user
             // stopped flipping pages.
+            //
+            // A lamp adjustment in progress shortens the wait to its next
+            // due write (see `light_wait`), and every return from the wait
+            // ticks it, so the final level lands without another event.
+            //
+            // A ⌘ shortcut that ended a desktop reading session is handled
+            // first, now that the window is back.
+            if let Some((key, mods)) = self.desk.as_mut().and_then(|d| d.pending_key.take()) {
+                match self.desk_key(key, mods) {
+                    Ok(Flow::Quit(exit)) => return Ok(exit),
+                    Ok(Flow::Continue) => {}
+                    Err(e) => self.show_error(&e)?,
+                }
+                continue;
+            }
             let event = if self.sleeper.is_some() {
                 let mut idle_since = std::time::Instant::now();
                 loop {
-                    match self.input.poll_event(IDLE_SUSPEND_TICK) {
+                    let polled = self.input.poll_event(light_wait(&self.lights));
+                    tick_lights(&mut self.lights);
+                    match polled {
                         Ok(Some(event)) => break Ok(event),
                         Ok(None) => {
                             if idle_since.elapsed() >= self.idle_suspend {
@@ -1014,8 +2081,68 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         Err(e) => break Err(e),
                     }
                 }
+            } else if self.desk.is_some()
+                && (self.desk_covers_pending() || self.desk_update_running())
+            {
+                // The desktop's source lists repaint as their covers come
+                // in (`desk::covers`), and an update's progress sheet as its
+                // download moves (`desk::update`): wait in short ticks until
+                // they are done.
+                let tick = if self.desk_update_running() {
+                    desk::update::TICK
+                } else {
+                    std::time::Duration::from_millis(150)
+                };
+                match self.input.poll_event(tick) {
+                    // A pointer that keeps moving must not hold the sheet
+                    // still: look at the download before the event too.
+                    Ok(Some(event)) => {
+                        if let Err(e) = self.desk_update_tick() {
+                            self.show_error(&e)?;
+                        }
+                        Ok(event)
+                    }
+                    Ok(None) => {
+                        if let Err(e) = self.desk_covers_arrived() {
+                            self.show_error(&e)?;
+                        }
+                        if let Err(e) = self.desk_update_tick() {
+                            self.show_error(&e)?;
+                        }
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
-                self.input.next_event()
+                wait_without_sleeper(&mut self.input, &mut self.lights)
+            };
+            let handling_started = std::time::Instant::now();
+            // A finger in motion is never "stale": the input layer already
+            // collapses a slide's reports into the newest, and flushing
+            // mid-slide resets the touch tracker and throws away the lift.
+            // That is how an edge slide used to stop a few percent in: the
+            // first report's repaint outlasted the stale window, and the rest
+            // of the gesture — release included — was drained.
+            let in_motion = matches!(event, Ok(UiEvent::Drag { .. } | UiEvent::Swipe { .. }));
+            // The desktop layout takes the events aimed at its own parts (the
+            // sidebar, the toolbar, its Library) and hands the rest on in
+            // content-area coordinates, as if the content were the screen.
+            let event = match event {
+                Ok(event) if self.desk.is_some() => match self.desk_event(event) {
+                    desk::Routed::Pass(event) => Ok(event),
+                    desk::Routed::Done(result) => {
+                        match result {
+                            Ok(Flow::Quit(exit)) => return Ok(exit),
+                            Ok(Flow::Continue) => {}
+                            Err(e) => self.show_error(&e)?,
+                        }
+                        if !in_motion {
+                            self.drop_stale_taps(handling_started);
+                        }
+                        continue;
+                    }
+                },
+                other => other,
             };
             match event {
                 Err(_) => return Ok(Exit::Close), // input source closed
@@ -1031,12 +2158,43 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         Err(e) => self.show_error(&e)?,
                     }
                 }
-                // Edge slides only matter in the reader; elsewhere a swipe
-                // is just an overshot tap — ignore it.
-                Ok(UiEvent::Swipe { .. }) => {}
+                // Edge slides only matter in the reader; elsewhere the only
+                // thing that takes a drag is a slider being scrubbed, live
+                // while the finger moves and exactly where it lifts.
+                Ok(event @ (UiEvent::Drag { .. } | UiEvent::Swipe { .. })) => {
+                    let (released, (x0, y0, x1, y1)) = match event {
+                        UiEvent::Drag { x0, y0, x1, y1 } => (false, (x0, y0, x1, y1)),
+                        UiEvent::Swipe { x0, y0, x1, y1 } => (true, (x0, y0, x1, y1)),
+                        _ => unreachable!(),
+                    };
+                    let (x0, y0) = self.map_menu_point(x0, y0);
+                    let (x1, y1) = self.map_menu_point(x1, y1);
+                    let flow = self.drag_menu(x0, y0, x1, y1, released);
+                    // Touch-up: a slider or edge slide's final level goes to
+                    // the lamp now, and is saved once.
+                    if released {
+                        settle_lights(&mut self.lights);
+                    }
+                    match flow {
+                        Ok(Flow::Quit(exit)) => return Ok(exit),
+                        Ok(Flow::Continue) => {}
+                        Err(e) => self.show_error(&e)?,
+                    }
+                }
                 Ok(UiEvent::LongPress { x, y }) => {
                     let (x, y) = self.map_menu_point(x, y);
                     match self.handle_long_press(x, y) {
+                        Ok(Flow::Quit(exit)) => return Ok(exit),
+                        Ok(Flow::Continue) => {}
+                        Err(e) => self.show_error(&e)?,
+                    }
+                }
+                // A press still held down at the long-press time. Only the
+                // book reader acts on it (a text selection a drag extends);
+                // everything else waits for the LongPress at lift.
+                Ok(UiEvent::Hold { x, y }) => {
+                    let (x, y) = self.map_menu_point(x, y);
+                    match self.handle_hold(x, y) {
                         Ok(Flow::Quit(exit)) => return Ok(exit),
                         Ok(Flow::Continue) => {}
                         Err(e) => self.show_error(&e)?,
@@ -1068,7 +2226,36 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         self.show_error(&e)?;
                     }
                 }
+                // The desktop window was resized: the screen follows it.
+                Ok(UiEvent::Resize { width, height }) => {
+                    if let Err(e) = self.resize_display(width, height) {
+                        self.show_error(&e)?;
+                    }
+                }
+                // Only the desktop layout's window sends these, and it
+                // handles them before they get here.
+                Ok(
+                    UiEvent::Hover { .. }
+                    | UiEvent::ContextClick { .. }
+                    | UiEvent::Scroll { .. }
+                    | UiEvent::Key { .. }
+                    | UiEvent::Appearance { .. }
+                    | UiEvent::Text { .. }
+                    | UiEvent::Imported { .. },
+                ) => {}
             }
+            if !in_motion {
+                self.drop_stale_taps(handling_started);
+            }
+        }
+    }
+
+    /// After handling an event that took long enough for the user to tap
+    /// again, throw away everything queued meanwhile: those taps targeted the
+    /// screen as it was, not as it is now (sleep requests survive the drain).
+    fn drop_stale_taps(&mut self, handling_started: std::time::Instant) {
+        if handling_started.elapsed() >= self.stale_tap_after {
+            self.input.discard_taps();
         }
     }
 
@@ -1085,6 +2272,22 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.render_current(RefreshMode::Full)
     }
 
+    /// The display changed size (the desktop window was resized; a Kobo
+    /// panel never is): lay every screen out again for the new size —
+    /// books on the stack are reflowed, so the page you were on keeps its
+    /// first line — and repaint in full, since every pixel moved.
+    fn resize_display(&mut self, width: u32, height: u32) -> Result<()> {
+        if !self.display.resize(width, height) {
+            return Ok(());
+        }
+        self.selection = None;
+        self.rebuild_layout();
+        for index in 0..self.stack.len() {
+            self.reflow_book_pages(index);
+        }
+        self.render_current(RefreshMode::Full)
+    }
+
     /// Suspend via the sleep hook (no-op without one), then repaint: the
     /// panel may have been dimmed or ghosted while asleep, and the key
     /// press that woke us must not fire an action.
@@ -1092,6 +2295,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if self.sleeper.is_none() || self.sleep_debounced() {
             return Ok(());
         }
+        // A lamp adjustment still settling lands and is saved before the
+        // power goes down.
+        settle_lights(&mut self.lights);
         // E-ink keeps its image with zero power: this stays on the panel
         // for the whole nap, and doubles as feedback that the cover close
         // / button press registered. The battery line answers "should I
@@ -1210,11 +2416,43 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     // --- navigation ---
 
     fn push(&mut self, screen: Screen) -> Result<()> {
+        // The desktop window has no power menu (⌘Q quits; there is no
+        // Nickel to exit to and nothing to restart or put to sleep) and its
+        // settings are Preferences: neither Kobo screen is ever shown there.
+        if self.desk.is_some() {
+            match screen {
+                Screen::PowerMenu => return Ok(()),
+                Screen::Settings => return self.desk_open_prefs(0).map(|_| ()),
+                // Storage and the sync account are Preferences panes there.
+                Screen::Storage => {
+                    return self
+                        .desk_open_prefs(desk::prefs::tab_index(desk::prefs::Tab::Library))
+                        .map(|_| ())
+                }
+                Screen::AccountMenu => {
+                    return self
+                        .desk_open_prefs(desk::prefs::tab_index(desk::prefs::Tab::Account))
+                        .map(|_| ())
+                }
+                _ => {}
+            }
+        }
+        // A text selection belongs to the page it was made on: any change of
+        // screen ends it, so it can never be picked up again later.
+        self.selection = None;
+        if let Some(desk) = self.desk.as_mut() {
+            if !desk.going_forward {
+                desk.forward.clear();
+            }
+        }
+        // A list pushed on the desktop starts scrolled to its top.
+        self.desk_forget_scroll_above(self.stack.len());
         self.stack.push(screen);
         self.render_current(RefreshMode::Full)
     }
 
     fn pop(&mut self) -> Result<Flow> {
+        self.selection = None;
         if self.stack.len() <= 1 {
             // Home has no Back: quitting goes through the power menu.
             return Ok(Flow::Continue);
@@ -1251,11 +2489,26 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// disk scan, keeping the shelf page (clamped). Cheap and only runs when the
     /// Library is actually showing.
     fn refresh_library_in_place(&mut self) -> Result<()> {
+        if matches!(self.stack.last(), Some(Screen::BookShelf { .. })) {
+            // A sync sweep may have placed a sent book while the shelf sat
+            // on screen; rescan so it shows without leaving the tab.
+            let fresh = gideon_core::books::scan(&self.books_dir).unwrap_or_default();
+            let last = self
+                .book_cards(&fresh)
+                .len()
+                .div_ceil(self.books_page_capacity())
+                .saturating_sub(1);
+            if let Some(Screen::BookShelf { books, page }) = self.stack.last_mut() {
+                *books = fresh;
+                *page = (*page).min(last);
+            }
+            return Ok(());
+        }
         if !matches!(self.stack.last(), Some(Screen::Library { .. })) {
             return Ok(());
         }
         let items = self.scan_library_items()?;
-        let capacity = self.shelf_layout().capacity().max(1);
+        let capacity = self.library_page_capacity();
         let max_page = items.len().div_ceil(capacity).saturating_sub(1);
         if let Some(Screen::Library { items: slot, page }) = self.stack.last_mut() {
             *page = (*page).min(max_page);
@@ -1274,6 +2527,52 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     // --- input handling ---
 
     fn handle_tap(&mut self, x: u32, y: u32) -> Result<Flow> {
+        // A top-level destination draws the four-item nav bar in the bottom
+        // strip, so nothing else may claim that strip: it is routed here
+        // first, ahead of Back and the pagination buttons. Hit-testing it
+        // last left an invisible Prev/Next lying over the nav bar of any
+        // root list long enough to paginate — and then the tabs stopped
+        // responding as soon as the library outgrew one page.
+        if self.sheet.is_none() && self.screen_has_nav() && y >= self.layout.nav_top() {
+            return self.tap_main_nav(x);
+        }
+        // An open sheet owns EVERY tap, including the ones that land outside
+        // it. Falling through to the screen behind first meant the invisible
+        // pager targets in the bottom strip swallowed the sheet's own bottom
+        // rows on any screen long enough to paginate — the same bug the nav
+        // strip had, in the same strip.
+        if self.sheet.is_some() {
+            return self.tap_sheet(x, y);
+        }
+        // The book reader is three zones, exactly the manga reader's: the
+        // left third turns back, the right third forward, the middle leaves
+        // the book (its place is saved). The reading menu is the manga
+        // reader's controls gesture: a flick up off the bottom edge.
+        if matches!(self.screen(), Screen::BookReader { .. }) {
+            // A selection left on the page (its lift never arrived): a tap
+            // puts it away and does nothing else.
+            if self.selection.take().is_some() {
+                self.render_current(RefreshMode::Full)?;
+                return Ok(Flow::Continue);
+            }
+            // A tap on a highlight opens it, wherever on the page it is.
+            if self.tap_on_highlight(x, y)? {
+                return Ok(Flow::Continue);
+            }
+            return match layout::reader_zone_in_width(self.layout.width, x) {
+                ReaderZone::PrevPage => self.turn_book_page(-1).map(|_| Flow::Continue),
+                ReaderZone::NextPage => self.turn_book_page(1).map(|_| Flow::Continue),
+                ReaderZone::Back => self.close_book(),
+            };
+        }
+        // Internet Archive results: two-row-tall book rows and a footer of
+        // their own, hit-tested by the same functions that draw them.
+        if matches!(self.screen(), Screen::BookResults { .. }) {
+            return self.tap_book_results(x, y);
+        }
+        if matches!(self.screen(), Screen::Words { .. }) {
+            return self.tap_words(x, y);
+        }
         let paged = self.current_page_count() > 1;
         match self.layout.tap_target(x, y, paged) {
             TapTarget::Back => self.pop(),
@@ -1296,11 +2595,33 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             TapTarget::None => Ok(Flow::Continue),
             TapTarget::Row(row) => self.activate(row, x, y),
             TapTarget::Title => {
+                // The pager lives in the title bar: "‹ 2/3 ›" at the right
+                // end, ahead of anything else the bar does, so a tap on a
+                // chevron never toggles the library view by accident.
+                let pages = self.current_page_count();
+                if pages > 1 && !self.layout.desk {
+                    let reserved = if self.screen_has_sort() {
+                        sort_button_width(&self.layout) + self.layout.pad
+                    } else {
+                        0
+                    };
+                    let page = self.current_page();
+                    let (prev, next, _) = title_pager_zones(&self.layout, page, pages, reserved);
+                    if x >= next.0 && x < next.1 {
+                        self.move_page(PageMove::Delta(1))?;
+                        return Ok(Flow::Continue);
+                    }
+                    if x >= prev.0 && x < prev.1 {
+                        self.move_page(PageMove::Delta(-1))?;
+                        return Ok(Flow::Continue);
+                    }
+                }
                 // A chapter list's title bar carries the sort button on its
                 // right edge; tapping it cycles the order.
-                if self.screen_has_sort() && x >= sort_button_x(&self.layout) {
+                if self.screen_has_sort() && !self.layout.desk && x >= sort_button_x(&self.layout) {
                     self.cycle_chapter_sort()?;
-                } else if matches!(self.screen(), Screen::Home) {
+                } else if matches!(self.screen(), Screen::Home | Screen::Stats) && !self.layout.desk
+                {
                     let (w, th) = (self.layout.width, self.layout.title_h);
                     let sends = crate::sync::cached_sends(&self.library_dir);
                     // Power sits at the far right; when a notification bell is
@@ -1317,11 +2638,22 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         // half: tapping it opens the profile picker.
                         self.open_profile_menu()?;
                     }
-                } else if matches!(self.screen(), Screen::Library { .. }) {
-                    // The Library title bar toggles between the cover shelf
-                    // and the dense metadata list. Two views of one library:
-                    // art to browse by, data to decide by.
-                    self.toggle_library_view()?;
+                } else if matches!(
+                    self.screen(),
+                    Screen::Library { .. } | Screen::BookShelf { .. }
+                ) {
+                    // The Library's title bar is its tab strip: Manga | Books.
+                    let [manga, books] = library_tab_zones(&self.layout);
+                    if x >= manga.0 && x < manga.1 {
+                        self.open_library_tab(LibraryTab::Manga)?;
+                    } else if x >= books.0 && x < books.1 {
+                        self.open_library_tab(LibraryTab::Books)?;
+                    } else {
+                        // Elsewhere on either tab's title bar toggles between
+                        // the cover shelf and the dense metadata list. Two views
+                        // of one library: art to browse by, data to decide by.
+                        self.toggle_library_view()?;
+                    }
                 }
                 Ok(Flow::Continue)
             }
@@ -1355,6 +2687,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Long press: a library card opens its book menu; a chapter row
     /// downloads that chapter without opening the reader. Everywhere else
     /// a long press is just a slow tap.
+    /// A press still held down: in the book reader it starts a selection on
+    /// the word under it (see `highlights`); elsewhere it waits for the
+    /// LongPress at lift.
+    fn handle_hold(&mut self, x: u32, y: u32) -> Result<Flow> {
+        self.hold_in_reader(x, y)
+    }
+
     fn handle_long_press(&mut self, x: u32, y: u32) -> Result<Flow> {
         let screen = self.stack.last().cloned().expect("stack never empty");
         match screen {
@@ -1377,11 +2716,14 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     .next()
                     .unwrap_or(&entry.relative_path)
                     .to_string();
-                self.push(Screen::BookMenu {
+                self.sheet = Some(Sheet::Book {
                     entry,
                     series_dir,
                     read_key,
-                })?;
+                });
+                // The card you pressed stays on screen behind the sheet, and
+                // only the strip it covers repaints. See docs/REFRESH.md.
+                self.render_current(RefreshMode::Partial)?;
                 Ok(Flow::Continue)
             }
             Screen::ChapterList {
@@ -1427,6 +2769,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 self.handle_tap(x, y)
             }
+            // A long press on a word looks it up; on the margin or a blank
+            // it marks the page (or unmarks it). The reading menu has both.
+            // A hold that started a selection ends here when the finger did
+            // not move: one word, so its definition (with Highlight on it).
+            Screen::BookReader { .. } if self.sheet.is_none() && self.selection.is_some() => {
+                self.finish_selection()
+            }
+            Screen::BookReader { .. } if self.sheet.is_none() => match self.book_word_at(x, y) {
+                Some(word) => self.look_up(&word),
+                None => self.toggle_bookmark(),
+            },
             _ => self.handle_tap(x, y),
         }
     }
@@ -1590,11 +2943,22 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// — note the Library paginates by shelf capacity, not list rows.
     fn current_page_count(&self) -> usize {
         let per_page = self.layout.rows_per_page();
-        let shelf_capacity = self.shelf_layout().capacity().max(1);
+        let shelf_capacity = self.library_page_capacity();
         match self.stack.last() {
             Some(Screen::Library { items, .. }) => items.len().div_ceil(shelf_capacity),
+            Some(Screen::BookShelf { books, .. }) => self
+                .book_cards(books)
+                .len()
+                .div_ceil(self.books_page_capacity()),
+            Some(Screen::BookSeries { books, .. }) => books.len().div_ceil(per_page),
+            Some(Screen::BookContents { entries, .. }) => entries.len().div_ceil(per_page),
+            Some(Screen::BookBookmarks { entries, .. }) => entries.len().div_ceil(per_page),
+            Some(Screen::BookHighlights { entries, .. }) => entries.len().div_ceil(per_page),
             Some(Screen::Sources { rows, .. }) => rows.len().div_ceil(per_page),
             Some(Screen::SearchResults { results, .. }) => (results.len() + 1).div_ceil(per_page),
+            Some(Screen::Popular { mangas, .. }) => mangas.len().div_ceil(per_page),
+            Some(Screen::Books { catalogs }) => catalogs.len().div_ceil(per_page),
+            Some(Screen::BookList { feed, .. }) => book_rows(feed).len().div_ceil(per_page),
             Some(Screen::MangaList { mangas, .. }) => mangas.len().div_ceil(per_page),
             Some(Screen::ChapterList { chapters, .. }) => chapters.len().div_ceil(per_page),
             Some(Screen::DownloadedChapters { entries, .. }) => entries.len().div_ceil(per_page),
@@ -1605,30 +2969,90 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// Step one page forward/backward within the current screen.
     fn flip_page(&mut self, delta: i64) -> Result<()> {
+        if matches!(self.stack.last(), Some(Screen::BookReader { .. })) && self.sheet.is_none() {
+            return self.turn_book_page(delta);
+        }
         self.move_page(PageMove::Delta(delta))
     }
 
     /// Move within the current paginated screen (partial refresh). `Delta`
     /// steps relative to the current page (clamped); `First`/`Last` jump to an
     /// end — so a long chapter list is one tap from the start instead of many.
+    /// The page the current screen is showing, or 0 for a screen that does
+    /// not paginate. Only used to size the title bar's page label, which is
+    /// wider at "10/12" than at "1/2".
+    fn current_page(&self) -> usize {
+        match self.stack.last() {
+            Some(
+                Screen::Library { page, .. }
+                | Screen::BookShelf { page, .. }
+                | Screen::BookContents { page, .. }
+                | Screen::BookBookmarks { page, .. }
+                | Screen::BookHighlights { page, .. }
+                | Screen::Sources { page, .. }
+                | Screen::SearchResults { page, .. }
+                | Screen::Popular { page, .. }
+                | Screen::BookList { page, .. }
+                | Screen::MangaList { page, .. }
+                | Screen::ChapterList { page, .. }
+                | Screen::DownloadedChapters { page, .. },
+            ) => *page,
+            Some(Screen::Settings) => self.settings_page,
+            _ => 0,
+        }
+    }
+
     fn move_page(&mut self, mv: PageMove) -> Result<()> {
         let per_page = self.layout.rows_per_page();
-        let shelf_capacity = self.shelf_layout().capacity().max(1);
+        let shelf_capacity = self.library_page_capacity();
+        let book_pages = match self.stack.last() {
+            Some(Screen::BookShelf { books, .. }) => self
+                .book_cards(books)
+                .len()
+                .div_ceil(self.books_page_capacity()),
+            _ => 1,
+        };
         let Some(screen) = self.stack.last_mut() else {
             return Ok(());
         };
         let (page, count) = match screen {
             Screen::Library { items, page } => (page, items.len().div_ceil(shelf_capacity)),
+            Screen::BookShelf { page, .. } => (page, book_pages),
+            Screen::BookSeries { books, page, .. } => (page, books.len().div_ceil(per_page)),
+            Screen::BookContents { entries, page, .. } => (page, entries.len().div_ceil(per_page)),
+            Screen::BookBookmarks { entries, page } => (page, entries.len().div_ceil(per_page)),
+            Screen::BookHighlights { entries, page } => (page, entries.len().div_ceil(per_page)),
             Screen::Sources { rows, page } => (page, rows.len().div_ceil(per_page)),
             // +1 for the trailing "Search more sources" row.
             Screen::SearchResults { results, page, .. } => {
                 (page, (results.len() + 1).div_ceil(per_page))
             }
             Screen::Popular { mangas, page } => (page, mangas.len().div_ceil(per_page)),
+            Screen::BookList { feed, page, .. } => (page, book_rows(feed).len().div_ceil(per_page)),
             Screen::MangaList { mangas, page, .. } => (page, mangas.len().div_ceil(per_page)),
             Screen::ChapterList { chapters, page, .. } => (page, chapters.len().div_ceil(per_page)),
             Screen::DownloadedChapters { entries, page, .. } => {
                 (page, entries.len().div_ceil(per_page))
+            }
+            // Settings paginates too, but its page lives on the app rather
+            // than in the screen (the screen carries no state at all), so it
+            // is stepped here and returns early.
+            Screen::Settings => {
+                let count = self.settings_page_count().max(1);
+                let new = match mv {
+                    PageMove::Delta(delta) => {
+                        (self.settings_page as i64 + delta).clamp(0, count as i64 - 1) as usize
+                    }
+                    PageMove::First => 0,
+                    PageMove::Last => count - 1,
+                };
+                if new != self.settings_page {
+                    self.settings_page = new;
+                    // A page flip replaces the whole content area, so it
+                    // flashes — the one settings interaction that does.
+                    self.render_current(RefreshMode::Full)?;
+                }
+                return Ok(());
             }
             _ => return Ok(()),
         };
@@ -1645,37 +3069,1466 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         Ok(())
     }
 
+    /// Route a tap on Today's bottom nav bar. Four equal zones, matching
+    /// what [`Self::compose_stats`] draws, so hit-testing and drawing cannot
+    /// drift apart.
+    ///
+    /// "Discover" opens the menu that used to be Home: the sources, search,
+    /// popular and update entries keep the row order they have always had,
+    /// so every tap zone below the nav bar is unchanged.
+    fn tap_main_nav(&mut self, x: u32) -> Result<Flow> {
+        let zone = (x * 4 / self.layout.width.max(1)).min(3);
+        // Every destination is a sibling, not a child: switching tabs
+        // replaces the top-level screen rather than stacking another one, so
+        // Library -> Settings -> Library does not leave a trail to unwind.
+        self.stack.truncate(1);
+        match zone {
+            0 => self.open_library_tab(self.library_tab)?,
+            1 => {
+                self.stack[0] = Screen::Stats;
+                self.render_current(RefreshMode::Full)?;
+            }
+            2 => {
+                self.stack[0] = Screen::Home;
+                self.render_current(RefreshMode::Full)?;
+            }
+            // Settings opens the quick sheet over where you were, not a
+            // full screen: the handful of things you change often should not
+            // cost you your place. Device-wide settings are behind its
+            // "All settings" row.
+            3 => self.open_quick_settings()?,
+            _ => {}
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Switch to a top-level destination, replacing the root rather than
+    /// stacking onto it — what the nav bar does, exposed so tests and the
+    /// demo dumps land on the same screen a real tap would.
+    fn goto_root(&mut self, screen: Screen) -> Result<()> {
+        if self.desk.is_some() && matches!(screen, Screen::Settings | Screen::PowerMenu) {
+            return self.push(screen);
+        }
+        // A sheet belongs to the screen it was raised over. Going somewhere
+        // else without dismissing it left it floating above a screen it says
+        // nothing about — and covering that screen's nav bar.
+        self.sheet = None;
+        // Settings always opens at the top: arriving on page 2 because that
+        // is where you left it a session ago reads as a bug, not a memory.
+        if matches!(screen, Screen::Settings) {
+            self.settings_page = 0;
+        }
+        self.stack.truncate(1);
+        self.stack[0] = screen;
+        if let Some(desk) = self.desk.as_mut() {
+            desk.forward.clear();
+        }
+        self.render_current(RefreshMode::Full)
+    }
+
+    /// The quick-settings sheet's tiles: the handful of values worth changing
+    /// without leaving what you were reading.
+    fn quick_tiles(&self) -> Vec<(&'static str, String)> {
+        let s = self.load_settings();
+        vec![
+            // Who is reading comes first: it decides which library and which
+            // of these values you are even looking at.
+            ("Profile", self.active_profile.clone()),
+            ("Library view", s.library_view.clone()),
+            ("Today's chart", s.stats_view.clone()),
+            (
+                "Reader fit",
+                match FitMode::from_setting(&s.reader_fit) {
+                    FitMode::FitWidth => "fit-width".into(),
+                    _ => "contain".into(),
+                },
+            ),
+            (
+                "Full refresh",
+                format!("every {} pages", s.reader_full_refresh_interval),
+            ),
+            ("Colour profile", s.color_profile.clone()),
+        ]
+    }
+
+    /// The one row under the tiles: the way through to everything the sheet
+    /// does not carry. There is no "Close" row — the way out is the × in the
+    /// title and the whole screen above the sheet, both of which are always
+    /// there and neither of which costs a row.
+    const QUICK_ACTIONS: [&'static str; 1] = ["All settings"];
+
+    /// Where the quick-settings sheet sits and how it is laid out:
+    /// `(top, height, tile grid, first action row's y)`.
+    fn quick_sheet_layout(&self) -> QuickSheet {
+        let l = &self.layout;
+        let gap = SETTINGS_GAP;
+        let title_h = (l.text_px * 1.6) as u32;
+        let cell_h = self.settings_cell_h();
+        let tiles = self.quick_tiles().len();
+        let rows = (tiles as u32).div_ceil(SETTINGS_COLS);
+        let grid_h = rows * cell_h + gap * rows.saturating_sub(1);
+        let actions_h = l.row_h * Self::QUICK_ACTIONS.len() as u32;
+        // The lamp comes first: reaching for the light is the most common
+        // reason to open this sheet mid-chapter, and a slider says what the
+        // level *is* at a glance where a number has to be read and compared
+        // against one you no longer remember.
+        let sliders = self.quick_sliders().len() as u32;
+        let slider_h = if sliders == 0 { 0 } else { l.row_h };
+        let sliders_h = sliders * slider_h + gap * sliders.saturating_sub(1);
+        let h = (title_h
+            + gap
+            + sliders_h
+            + if sliders == 0 { 0 } else { gap }
+            + grid_h
+            + gap
+            + actions_h)
+            .min(l.height);
+        let top = l.height - h;
+        let sliders_top = top + title_h + gap;
+        let grid_top = sliders_top + sliders_h + if sliders == 0 { 0 } else { gap };
+        QuickSheet {
+            top,
+            height: h,
+            sliders_top,
+            slider_h,
+            grid: widgets::GridLayout::new(
+                l.pad,
+                grid_top,
+                l.width.saturating_sub(l.pad * 2),
+                SETTINGS_COLS,
+                cell_h,
+                gap,
+            ),
+            actions_top: grid_top + grid_h + gap,
+        }
+    }
+
+    /// The lamp controls the quick sheet offers, when the device has a lamp:
+    /// `(label, percent)`. Empty on hardware (or a test) with no light hook,
+    /// so the sheet does not draw a control that cannot do anything.
+    fn quick_sliders(&self) -> Vec<(&'static str, u8)> {
+        match self.lights.as_ref() {
+            // "Night" rather than "warmth": the amber mixer is what people
+            // reach for at night, and naming it after the moment beats
+            // naming it after the LED.
+            Some(lights) => vec![
+                ("Brightness", lights.brightness()),
+                ("Night warmth", lights.warmth()),
+            ],
+            None => Vec::new(),
+        }
+    }
+
+    /// The rows an open sheet shows. Kept beside the tap routing so drawing
+    /// and hit-testing read the same list and cannot fall out of step.
+    fn sheet_rows(&self) -> (String, Vec<(String, String, bool)>) {
+        match self.sheet {
+            // Quick settings is a grid, not a list (see `quick_sheet_layout`),
+            // so it states no rows here: five values that fit two to a line
+            // are two thirds of the panel as a stack and a third of it as
+            // tiles, and the sheet covers what you were reading.
+            Some(Sheet::QuickSettings) => (String::new(), Vec::new()),
+            // Buttons, not rows: laid out by `download_sheet_layout`.
+            Some(Sheet::BookDownload { .. }) => (String::new(), Vec::new()),
+            Some(Sheet::Profiles { ref names }) => {
+                let mut rows: Vec<(String, String, bool)> = names
+                    .iter()
+                    .map(|name| {
+                        // The active one is marked by a word, not by a dot:
+                        // a 6px glyph is the first thing the colour filter
+                        // eats, and "reading" says what the mark means.
+                        let mark = if *name == self.active_profile {
+                            "reading"
+                        } else {
+                            ""
+                        };
+                        (name.clone(), mark.to_string(), false)
+                    })
+                    .collect();
+                rows.push(("New profile…".into(), String::new(), false));
+                // The default profile's library IS the library root; naming
+                // it makes it an ordinary "@name" profile like the rest.
+                if names.iter().any(|p| p == gideon_core::DEFAULT_PROFILE) {
+                    rows.push(("Name the default profile…".into(), String::new(), false));
+                }
+                rows.push(("Close".into(), String::new(), true));
+                ("Profiles".to_string(), rows)
+            }
+            Some(Sheet::Book {
+                ref series_dir,
+                ref read_key,
+                ..
+            }) => (series_dir.clone(), book_sheet_rows(read_key.as_deref())),
+            Some(Sheet::BookFile { ref book }) => (
+                book.title.clone(),
+                book_file_rows(book, self.book_finished(book)),
+            ),
+            Some(Sheet::BookReading) => (
+                "Reading".to_string(),
+                vec![
+                    ("Contents".into(), "›".into(), false),
+                    ("Bookmarks".into(), "›".into(), false),
+                    ("Highlights".into(), "›".into(), false),
+                    ("Words".into(), "›".into(), false),
+                    (
+                        if self.page_is_bookmarked() {
+                            "Unmark this page"
+                        } else {
+                            "Mark this page"
+                        }
+                        .into(),
+                        String::new(),
+                        false,
+                    ),
+                    ("Text".into(), "›".into(), false),
+                    (
+                        "Night mode".into(),
+                        if self.load_settings().book_night {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                        .into(),
+                        false,
+                    ),
+                    (
+                        "Rotate 90°".into(),
+                        if self.reader_rotation % 180 == 90 {
+                            "Landscape"
+                        } else {
+                            "Portrait"
+                        }
+                        .into(),
+                        false,
+                    ),
+                    ("Close book".into(), String::new(), false),
+                    ("Close".into(), String::new(), true),
+                ],
+            ),
+            Some(Sheet::Definition {
+                ref word,
+                ref lines,
+            }) => {
+                let mut rows: Vec<(String, String, bool)> = lines
+                    .iter()
+                    .map(|l| (l.clone(), String::new(), false))
+                    .collect();
+                // Looked up from a held word: it can be highlighted from here.
+                if self.selection.is_some() {
+                    rows.push(("Highlight".into(), String::new(), false));
+                }
+                rows.push(("All my words".into(), "›".into(), false));
+                rows.push(("Close".into(), String::new(), true));
+                (format!("{word}  ✓ saved to Words"), rows)
+            }
+            Some(Sheet::NoDictionary) => (
+                "Dictionary".to_string(),
+                vec![
+                    (
+                        "No dictionary on this Kobo yet.".into(),
+                        String::new(),
+                        false,
+                    ),
+                    ("Download English dictionary".into(), "8 MB".into(), false),
+                    ("Close".into(), String::new(), true),
+                ],
+            ),
+            // Controls, not rows: laid out by `text_sheet`.
+            Some(
+                Sheet::BookText { .. }
+                | Sheet::BookFonts
+                | Sheet::Highlight { .. }
+                | Sheet::SavedWord { .. },
+            ) => (String::new(), Vec::new()),
+            Some(Sheet::CleanFinishedBooks { ref books }) => {
+                let n = books.len();
+                let noun = if n == 1 { "book" } else { "books" };
+                let first = books.first().map(|b| b.title.clone()).unwrap_or_default();
+                (
+                    if n == 1 {
+                        format!("You finished \"{first}\"")
+                    } else {
+                        format!("You finished {n} books")
+                    },
+                    vec![
+                        (format!("Delete the finished {noun}"), String::new(), false),
+                        ("Keep them".into(), String::new(), false),
+                        ("Not now".into(), String::new(), true),
+                    ],
+                )
+            }
+            Some(Sheet::ConfirmDeleteBook { ref book }) => (
+                format!("Delete \"{}\"?", book.title),
+                vec![
+                    ("Delete this book".into(), String::new(), false),
+                    ("Cancel".into(), String::new(), true),
+                ],
+            ),
+            Some(Sheet::ConfirmDelete {
+                ref entry,
+                ref series_dir,
+                scope,
+            }) => {
+                let (title, confirm) = match scope {
+                    DeleteScope::Chapter => (
+                        format!("Delete \"{}\"?", entry_title(&entry.relative_path)),
+                        "Delete this chapter",
+                    ),
+                    DeleteScope::Series => (
+                        format!("Delete all of \"{series_dir}\"?"),
+                        "Delete whole series",
+                    ),
+                };
+                (
+                    title,
+                    vec![
+                        (confirm.to_string(), String::new(), false),
+                        ("Cancel".into(), String::new(), true),
+                    ],
+                )
+            }
+            None => (String::new(), Vec::new()),
+        }
+    }
+
+    /// Where an open sheet sits: anchored to the bottom, as tall as its rows
+    /// need. Everything above it stays on screen and unrepainted.
+    /// The height of the lamp strip under the reading menu's rows: one
+    /// slider per lamp with gaps, or nothing on a device without a lamp.
+    fn reading_lamp_strip_h(&self) -> u32 {
+        if !matches!(self.sheet, Some(Sheet::BookReading)) {
+            return 0;
+        }
+        let n = self.quick_sliders().len() as u32;
+        if n == 0 {
+            return 0;
+        }
+        SETTINGS_GAP + n * self.layout.row_h + n.saturating_sub(1) * SETTINGS_GAP + SETTINGS_GAP
+    }
+
+    /// Top of the reading menu's lamp strip (its first slider).
+    fn reading_lamp_sliders_top(&self) -> Option<u32> {
+        let strip = self.reading_lamp_strip_h();
+        (strip > 0).then(|| self.layout.height - strip + SETTINGS_GAP)
+    }
+
+    fn sheet_bounds(&self) -> Option<(u32, u32)> {
+        if matches!(self.sheet, Some(Sheet::BookText { .. })) {
+            let s = self.text_sheet_layout();
+            return Some((s.top, s.height));
+        }
+        if matches!(self.sheet, Some(Sheet::BookFonts)) {
+            let s = self.font_sheet_layout();
+            return Some((s.top, s.height));
+        }
+        if matches!(self.sheet, Some(Sheet::Highlight { .. })) {
+            let (top, height, ..) = self.highlight_sheet_layout();
+            return Some((top, height));
+        }
+        if matches!(self.sheet, Some(Sheet::SavedWord { .. })) {
+            return self.word_sheet_bounds();
+        }
+        if matches!(self.sheet, Some(Sheet::BookDownload { .. })) {
+            let s = self.download_sheet_layout();
+            return Some((s.top, s.height));
+        }
+        if matches!(self.sheet, Some(Sheet::QuickSettings)) {
+            let sheet = self.quick_sheet_layout();
+            return Some((sheet.top, sheet.height));
+        }
+        let (_, rows) = self.sheet_rows();
+        if rows.is_empty() {
+            return None;
+        }
+        let h = (widgets::sheet_height(rows.len(), self.layout.row_h)
+            + self.reading_lamp_strip_h())
+        .min(self.layout.height);
+        Some((self.layout.height - h, h))
+    }
+
+    /// Draw the open sheet over an already-composed screen.
+    fn overlay_sheet(&self, canvas: &mut RgbPage) {
+        if matches!(self.sheet, Some(Sheet::QuickSettings)) {
+            return self.overlay_quick_settings(canvas);
+        }
+        // The desktop draws these as popovers over the window instead
+        // (`desk::sheets`, `desk::chrome`).
+        if self.layout.desk
+            && matches!(
+                self.sheet,
+                Some(Sheet::BookDownload { .. } | Sheet::SavedWord { .. })
+            )
+        {
+            return;
+        }
+        if matches!(self.sheet, Some(Sheet::BookDownload { .. })) {
+            return self.overlay_book_download(canvas);
+        }
+        if self.text_popover_open() {
+            return;
+        }
+        if let Some(Sheet::BookText { preview }) = self.sheet {
+            return self.overlay_text_sheet(canvas, preview);
+        }
+        if matches!(self.sheet, Some(Sheet::BookFonts)) {
+            return self.overlay_font_sheet(canvas);
+        }
+        if let Some(Sheet::Highlight { existing }) = self.sheet {
+            return self.overlay_highlight_sheet(canvas, existing);
+        }
+        if matches!(self.sheet, Some(Sheet::SavedWord { .. })) {
+            return self.overlay_word_sheet(canvas);
+        }
+        let Some((y, h)) = self.sheet_bounds() else {
+            return;
+        };
+        let (title, rows) = self.sheet_rows();
+        let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
+        let rows: Vec<widgets::SheetRow> = rows
+            .iter()
+            .map(|(l, v, d)| widgets::SheetRow {
+                label: l,
+                value: v,
+                dismiss: *d,
+            })
+            .collect();
+        let strip = self.reading_lamp_strip_h();
+        widgets::draw_sheet(
+            canvas,
+            0,
+            y,
+            self.layout.width,
+            h - strip,
+            &title,
+            &rows,
+            self.layout.text_px,
+            &theme,
+        );
+        if let Some(top) = self.reading_lamp_sliders_top() {
+            // The lamp, nearest the thumb that just flicked the menu up: the
+            // same sliders the quick-settings sheet draws.
+            let l = &self.layout;
+            widgets::draw_sheet(
+                canvas,
+                0,
+                y + h - strip,
+                l.width,
+                strip,
+                "",
+                &[],
+                l.text_px,
+                &theme,
+            );
+            for (i, (label, percent)) in self.quick_sliders().iter().enumerate() {
+                widgets::draw_slider(
+                    canvas,
+                    l.pad,
+                    top + i as u32 * (l.row_h + SETTINGS_GAP),
+                    l.width.saturating_sub(l.pad * 2),
+                    l.row_h,
+                    label,
+                    *percent,
+                    l.text_px,
+                    &theme,
+                );
+            }
+        }
+    }
+
+    /// Where each settings row was drawn, and what it does. Built by walking
+    /// exactly the list the screen draws, so a tap can be resolved by the y it
+    /// landed on rather than by an index into a second, different list.
+    fn settings_hit_map(&self) -> Vec<(u32, u32, u32, u32, SettingAction)> {
+        let l = &self.layout;
+        let (page, _) = self.settings_layout();
+        let head_h = l.row_h * 2 / 3;
+        let mut y = l.content_top() + l.pad / 2;
+        let mut map = Vec::new();
+        for (_, rows) in page {
+            y += head_h;
+            let grid = self.settings_grid(y);
+            for (i, (_, _, _, action)) in rows.iter().enumerate() {
+                let (cx, cy, cw, ch) = grid.cell(i);
+                map.push((cx, cy, cw, ch, *action));
+            }
+            y += grid.height(rows.len()) + SETTINGS_GAP;
+        }
+        map
+    }
+
+    /// The grid one settings group is laid out on, starting at `y`.
+    fn settings_grid(&self, y: u32) -> widgets::GridLayout {
+        let l = &self.layout;
+        widgets::GridLayout::new(
+            l.pad,
+            y,
+            l.width.saturating_sub(l.pad * 2),
+            SETTINGS_COLS,
+            self.settings_cell_h(),
+            SETTINGS_GAP,
+        )
+    }
+
+    /// Height of one settings tile: label, value and a line of explanation.
+    fn settings_cell_h(&self) -> u32 {
+        self.layout.row_h * 5 / 4
+    }
+
+    /// Top edge of the settings pager strip: the last row of content height,
+    /// sitting directly on the nav bar.
+    fn settings_page_count(&self) -> usize {
+        self.settings_layout().1
+    }
+
+    #[cfg(test)]
+    fn set_settings_page(&mut self, page: usize) {
+        self.settings_page = page;
+    }
+
+    /// The settings groups on the current page, and how many pages there are.
+    /// One source of truth: the compositor draws exactly what this returns
+    /// and the hit map walks exactly what this returns, so a setting can
+    /// never be drawn in one place and tapped in another.
+    fn settings_layout(&self) -> (Vec<SettingsGroup>, usize) {
+        let l = &self.layout;
+        let head_h = l.row_h * 2 / 3;
+        let cell_h = self.settings_cell_h();
+        let avail = l
+            .nav_top()
+            .saturating_sub(l.content_top() + l.pad / 2 + l.pad);
+        let mut groups = settings_groups(&self.load_settings());
+        if self.desk.is_some() {
+            // The desktop's window can be light or dark; a Kobo's e-ink is
+            // always light, so the row exists only here.
+            let value = match self.desk_prefs().appearance.as_str() {
+                "light" => "Light",
+                "dark" => "Dark",
+                _ => "System",
+            };
+            if let Some((_, rows)) = groups.first_mut() {
+                rows.insert(
+                    0,
+                    (
+                        "Appearance".to_string(),
+                        value.to_string(),
+                        "light, dark, or as macOS is".to_string(),
+                        SettingAction::Appearance,
+                    ),
+                );
+            }
+        }
+        let mut pages = paginate_settings(
+            groups.clone(),
+            head_h,
+            cell_h,
+            SETTINGS_GAP,
+            SETTINGS_COLS as usize,
+            avail,
+        );
+        if pages.len() > 1 {
+            // Paging costs a pager row, so re-pack against the smaller budget.
+            pages = paginate_settings(
+                groups,
+                head_h,
+                cell_h,
+                SETTINGS_GAP,
+                SETTINGS_COLS as usize,
+                avail.saturating_sub(l.row_h),
+            );
+        }
+        let count = pages.len();
+        let at = self.settings_page.min(count - 1);
+        (pages.swap_remove(at), count)
+    }
+
+    /// The finished frame: the current screen, with any open sheet layered
+    /// over it. One place, so what a dump renders is what the panel gets.
+    fn compose_final(&self) -> Result<RgbPage> {
+        let mut canvas = match self.compose_color_current()? {
+            Some(rgb) => rgb,
+            None => RgbPage::from_gray(&self.compose_current()?),
+        };
+        self.overlay_sheet(&mut canvas);
+        Ok(canvas)
+    }
+
+    /// Draw the quick-settings sheet: a panel, a grid of value tiles, and the
+    /// two action rows under them.
+    fn overlay_quick_settings(&self, canvas: &mut RgbPage) {
+        let l = &self.layout;
+        let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
+        let sheet = self.quick_sheet_layout();
+        widgets::draw_panel(
+            canvas,
+            0,
+            sheet.top,
+            l.width,
+            sheet.height,
+            "Quick settings",
+            l.text_px,
+            &theme,
+        );
+        for (i, (label, percent)) in self.quick_sliders().iter().enumerate() {
+            widgets::draw_slider(
+                canvas,
+                l.pad,
+                sheet.sliders_top + i as u32 * (sheet.slider_h + SETTINGS_GAP),
+                l.width.saturating_sub(l.pad * 2),
+                sheet.slider_h,
+                label,
+                *percent,
+                l.text_px,
+                &theme,
+            );
+        }
+        for (i, (label, value)) in self.quick_tiles().iter().enumerate() {
+            let (cx, cy, cw, ch) = sheet.grid.cell(i);
+            widgets::draw_tile(
+                canvas,
+                cx,
+                cy,
+                cw,
+                ch,
+                &widgets::Tile {
+                    label,
+                    value,
+                    detail: "",
+                },
+                l.text_px,
+                &theme,
+            );
+        }
+        let inner = l.width.saturating_sub(l.pad * 2);
+        for (i, action) in Self::QUICK_ACTIONS.iter().enumerate() {
+            widgets::draw_setting_row(
+                canvas,
+                l.pad,
+                sheet.actions_top + i as u32 * l.row_h,
+                inner,
+                l.row_h,
+                &widgets::SettingRow {
+                    label: action,
+                    value: if *action == "All settings" { "›" } else { "" },
+                    detail: "",
+                    selected: false,
+                },
+                l.text_px,
+                &theme,
+            );
+        }
+    }
+
+    /// Open the quick-settings sheet over the current screen.
+    fn open_quick_settings(&mut self) -> Result<()> {
+        // Frontlight, warmth and the device's quick toggles mean nothing in
+        // a Mac window: its settings are Preferences.
+        if self.desk.is_some() {
+            return self.desk_open_prefs(0).map(|_| ());
+        }
+        self.sheet = Some(Sheet::QuickSettings);
+        // Partial: the sheet only changes the strip it covers, and the panel
+        // has a non-flashing partial waveform for exactly this (GLR16, or
+        // GLRC16 when the frame carries colour). Flashing the whole screen to
+        // slide a panel up is the thing that makes e-ink UIs feel cheap.
+        self.render_current(RefreshMode::Partial)
+    }
+
+    /// Did this tap land on the × in the open sheet's title bar?
+    ///
+    /// Every sheet is drawn full width by `draw_panel`, so the box comes
+    /// straight from the widget that draws the mark — the target cannot drift
+    /// away from the glyph advertising it.
+    fn tap_sheet_close(&self, x: u32, y: u32) -> bool {
+        let Some((top, _)) = self.sheet_bounds() else {
+            return false;
+        };
+        let (bx, by, bw, bh) =
+            widgets::panel_close_box(0, top, self.layout.width, self.layout.text_px);
+        x >= bx && x < bx + bw && y >= by && y < by + bh
+    }
+
+    /// Route a tap while a sheet is open. A tap outside it dismisses, which is
+    /// what every modal on every platform does and what a reader will try
+    /// first; the sheet's own rows act.
+    fn tap_sheet(&mut self, x: u32, y: u32) -> Result<Flow> {
+        // The book sheet has buttons, not rows, and no × to hit.
+        if matches!(self.sheet, Some(Sheet::BookDownload { .. })) {
+            return self.tap_book_download(x, y);
+        }
+        // The Text sheet and font list have controls, not rows.
+        if matches!(self.sheet, Some(Sheet::BookText { .. })) {
+            return self.tap_text_sheet(x, y);
+        }
+        if matches!(self.sheet, Some(Sheet::BookFonts)) {
+            return self.tap_font_sheet(x, y);
+        }
+        if let Some(Sheet::Highlight { existing }) = self.sheet {
+            return self.tap_highlight_sheet(x, y, existing);
+        }
+        if matches!(self.sheet, Some(Sheet::SavedWord { .. })) {
+            return self.tap_word_sheet(x, y);
+        }
+        if self.tap_sheet_close(x, y) {
+            self.sheet = None;
+            self.selection = None;
+            return self
+                .render_current(RefreshMode::Full)
+                .map(|_| Flow::Continue);
+        }
+        if matches!(self.sheet, Some(Sheet::QuickSettings)) {
+            return self.tap_quick_settings(x, y);
+        }
+        let Some((top, h)) = self.sheet_bounds() else {
+            return Ok(Flow::Continue);
+        };
+        if y < top {
+            self.sheet = None;
+            self.selection = None;
+            return self
+                .render_current(RefreshMode::Full)
+                .map(|_| Flow::Continue);
+        }
+        if let Some(row) = self.quick_slider_at(y) {
+            // A tap on a lamp slider sets the level where it lands.
+            self.scrub_quick_slider(row, x)?;
+            return Ok(Flow::Continue);
+        }
+        let h = h - self.reading_lamp_strip_h();
+        let (_, rows) = self.sheet_rows();
+        let row_h = self.layout.row_h;
+        let title_h = h.saturating_sub(row_h * rows.len() as u32);
+        if y >= top + h {
+            return Ok(Flow::Continue);
+        }
+        if y < top + title_h {
+            return Ok(Flow::Continue);
+        }
+        let index = ((y - top - title_h) / row_h.max(1)) as usize;
+        if rows.get(index).is_none() {
+            return Ok(Flow::Continue);
+        }
+        self.tap_sheet_row(index)
+    }
+
+    /// Row `index` of the open sheet ([`Self::sheet_rows`]) was chosen: on
+    /// the Kobo by a tap, on the desktop from the menu it is shown as.
+    fn tap_sheet_row(&mut self, index: usize) -> Result<Flow> {
+        match self.sheet.clone() {
+            Some(Sheet::Book {
+                entry,
+                series_dir,
+                read_key,
+            }) => self.tap_book_sheet(index, entry, series_dir, read_key),
+            Some(Sheet::Profiles { names }) => {
+                self.sheet = None;
+                match names.get(index) {
+                    // Tapping the profile you are already in just closes.
+                    Some(name) if *name == self.active_profile => {
+                        self.render_current(RefreshMode::Full)?;
+                    }
+                    Some(name) => {
+                        let name = name.clone();
+                        self.switch_profile(&name)?;
+                    }
+                    None if index == names.len() => {
+                        self.keyboard_paints = 0;
+                        self.keyboard_shift = false;
+                        self.push(Screen::NewProfile {
+                            name: String::new(),
+                        })?;
+                    }
+                    None if index == names.len() + 1
+                        && names.iter().any(|p| p == gideon_core::DEFAULT_PROFILE) =>
+                    {
+                        self.keyboard_paints = 0;
+                        self.keyboard_shift = false;
+                        self.push(Screen::ConvertDefault {
+                            name: String::new(),
+                        })?;
+                    }
+                    None => {
+                        self.render_current(RefreshMode::Full)?;
+                    }
+                }
+                Ok(Flow::Continue)
+            }
+            Some(Sheet::ConfirmDelete {
+                entry,
+                series_dir,
+                scope,
+            }) => {
+                self.sheet = None;
+                if index == 0 {
+                    self.perform_delete(&entry, &series_dir, scope)?;
+                } else {
+                    self.render_current(RefreshMode::Full)?;
+                }
+                Ok(Flow::Continue)
+            }
+            Some(Sheet::BookFile { book }) => {
+                // An EPUB reads here; a PDF does not. The rows differ by one,
+                // so index by what they say.
+                let rows = book_file_rows(&book, self.book_finished(&book));
+                let label = rows.get(index).map(|r| r.0.clone());
+                self.book_file_action(book, label.as_deref())
+            }
+            Some(Sheet::CleanFinishedBooks { books }) => {
+                self.sheet = None;
+                match index {
+                    0 => {
+                        for book in &books {
+                            if let Err(e) = gideon_core::books::delete(&self.books_dir, book) {
+                                eprintln!("gideon: couldn't delete {}: {e}", book.path.display());
+                            }
+                        }
+                        self.refresh_library_in_place()?;
+                    }
+                    1 => {
+                        let mut places = gideon_core::BookPlaces::load(&self.books_dir);
+                        for book in &books {
+                            if let Some(mut p) = places.get(&book.relative_path) {
+                                p.keep = true;
+                                places.set(&book.relative_path, p);
+                            }
+                        }
+                        if let Err(e) = places.save(&self.books_dir) {
+                            eprintln!("gideon: couldn't save the reading places: {e}");
+                        }
+                    }
+                    _ => {}
+                }
+                // The sheet closing reveals the shelf: Full.
+                self.render_current(RefreshMode::Full)?;
+                Ok(Flow::Continue)
+            }
+            Some(Sheet::BookReading) => {
+                self.sheet = None;
+                match index {
+                    0 => self.open_book_contents()?,
+                    1 => self.open_book_bookmarks()?,
+                    2 => self.open_book_highlights()?,
+                    3 => self.open_words(true)?,
+                    4 => {
+                        // The sheet closing reveals the page whole, so
+                        // this one is a flash, unlike the long-press.
+                        let set = self.flip_bookmark();
+                        self.book_banner = Some(bookmark_banner(set).to_string());
+                        let result = self.render_current(RefreshMode::Full);
+                        self.book_banner = None;
+                        result?;
+                    }
+                    5 => {
+                        // One sheet replaces another over a page that has
+                        // not moved: the sheet region alone changes.
+                        self.sheet = Some(Sheet::BookText { preview: None });
+                        self.render_current(RefreshMode::Partial)?;
+                    }
+                    6 => {
+                        // Every pixel flips: a flash, never a partial.
+                        let mut settings = self.load_settings();
+                        settings.book_night = !settings.book_night;
+                        self.save_settings(&settings);
+                        self.render_current(RefreshMode::Full)?;
+                    }
+                    7 => self.rotate_book_reader()?,
+                    8 => {
+                        self.save_book_place(0);
+                        return self.pop();
+                    }
+                    _ => self.render_current(RefreshMode::Full)?,
+                }
+                Ok(Flow::Continue)
+            }
+            Some(Sheet::Definition { ref lines, .. }) => {
+                if index < lines.len() {
+                    // The definition's own lines are not buttons.
+                    return Ok(Flow::Continue);
+                }
+                let highlight_row = self.selection.is_some().then_some(lines.len());
+                let words_row = lines.len() + usize::from(highlight_row.is_some());
+                if Some(index) == highlight_row {
+                    self.save_selection(gideon_core::HIGHLIGHT_COLORS[0]);
+                }
+                if index == words_row {
+                    self.open_words(true)?;
+                    return Ok(Flow::Continue);
+                }
+                self.sheet = None;
+                self.selection = None;
+                self.render_current(RefreshMode::Full)?;
+                Ok(Flow::Continue)
+            }
+            Some(Sheet::NoDictionary) => match index {
+                0 => Ok(Flow::Continue),
+                1 => {
+                    self.sheet = None;
+                    self.selection = None;
+                    self.install_dictionary()
+                }
+                _ => {
+                    self.sheet = None;
+                    self.selection = None;
+                    self.render_current(RefreshMode::Full)?;
+                    Ok(Flow::Continue)
+                }
+            },
+            // Routed whole in tap_sheet, before any row arithmetic.
+            Some(
+                Sheet::BookText { .. }
+                | Sheet::BookFonts
+                | Sheet::Highlight { .. }
+                | Sheet::SavedWord { .. },
+            ) => Ok(Flow::Continue),
+            Some(Sheet::ConfirmDeleteBook { book }) => {
+                self.sheet = None;
+                if index == 0 {
+                    gideon_core::books::delete(&self.books_dir, &book)
+                        .with_context(|| format!("couldn't delete {}", book.path.display()))?;
+                    self.refresh_library_in_place()?;
+                }
+                // The sheet closing reveals what it covered: Full, as every
+                // sheet dismissal here.
+                self.render_current(RefreshMode::Full)?;
+                Ok(Flow::Continue)
+            }
+            // Closing restores whatever the sheet was covering, so it earns a
+            // flash: a partial would leave the panel to reconstruct a region
+            // it has been holding stale, which is where REAGL residue shows.
+            _ => {
+                self.sheet = None;
+                self.render_current(RefreshMode::Full)?;
+                Ok(Flow::Continue)
+            }
+        }
+    }
+
+    /// Which quick-settings slider, if any, owns this y. `None` when the
+    /// sheet is closed, the device has no lamp, or y is somewhere else on
+    /// the sheet.
+    fn quick_slider_at(&self, y: u32) -> Option<usize> {
+        if let Some(top) = self.reading_lamp_sliders_top() {
+            let count = self.quick_sliders().len();
+            if y < top {
+                return None;
+            }
+            let row = ((y - top) / (self.layout.row_h + SETTINGS_GAP).max(1)) as usize;
+            return (row < count).then_some(row);
+        }
+        if !matches!(self.sheet, Some(Sheet::QuickSettings)) {
+            return None;
+        }
+        let sheet = self.quick_sheet_layout();
+        let count = self.quick_sliders().len();
+        if count == 0 || y < sheet.sliders_top || y >= sheet.grid.y {
+            return None;
+        }
+        let row = ((y - sheet.sliders_top) / (sheet.slider_h + SETTINGS_GAP).max(1)) as usize;
+        (row < count).then_some(row)
+    }
+
+    /// Put slider `row` at the level the x position names, and repaint if that
+    /// actually changed anything.
+    ///
+    /// The x IS the value, so a finger that starts anywhere on the track and
+    /// moves either way scrubs continuously — there is no knob to catch. The
+    /// no-change early-out is what keeps a scrub honest on e-ink: the panel
+    /// reports motion far faster than it can repaint, and repainting a level
+    /// it is already showing would spend a whole refresh on nothing.
+    fn scrub_quick_slider(&mut self, row: usize, x: u32) -> Result<()> {
+        let Some((label, current)) = self.quick_sliders().get(row).copied() else {
+            return Ok(());
+        };
+        let track = self.layout.width.saturating_sub(self.layout.pad * 2).max(1) as u64;
+        // Rounded, not truncated: the middle of the track has to give 50, and
+        // the far end 100.
+        let along = x.saturating_sub(self.layout.pad) as u64;
+        let percent = (((along * 100 + track / 2) / track).min(100)) as u8;
+        if percent == current {
+            return Ok(());
+        }
+        if let Some(lights) = self.lights.as_mut() {
+            match label {
+                "Brightness" => lights.set_brightness(percent),
+                _ => lights.set_warmth(percent),
+            }
+        }
+        // The device's `LightControl` throttles the hardware writes and
+        // persists the level once input stops (see `CoalescedLight`), so
+        // there is nothing to save here — and nothing to forget to save.
+        // One slider's fill changed. Partial, and no flash.
+        self.render_current(RefreshMode::Partial)?;
+        Ok(())
+    }
+
+    /// Route a drag — in flight or just released — at the menus.
+    ///
+    /// Only the quick-settings sliders take one, and the slider is chosen by
+    /// where the finger STARTED: once you are scrubbing, drifting up or down
+    /// off the row must not hand the drag to the slider next door, and must
+    /// not dismiss the sheet either.
+    fn drag_menu(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, released: bool) -> Result<Flow> {
+        if self.drag_text_slider(x0, y0, x1, released)? {
+            return Ok(Flow::Continue);
+        }
+        if let Some(row) = self.quick_slider_at(y0) {
+            self.scrub_quick_slider(row, x1)?;
+            return Ok(Flow::Continue);
+        }
+        // A selection being dragged in the book reader takes the drag, so a
+        // drag down the page selects lines rather than closing the book.
+        if matches!(self.stack.last(), Some(Screen::BookReader { .. }))
+            && self.drag_selection(x1, y1, released)?
+        {
+            return Ok(Flow::Continue);
+        }
+        // The book reader has the manga reader's lamp controls: a slide up
+        // the right edge brightens, up the left edge warms. Reading in bed
+        // is where the frontlight gets adjusted, and that is a reader, not a
+        // menu.
+        if matches!(self.stack.last(), Some(Screen::BookReader { .. })) && self.sheet.is_none() {
+            let l = &self.layout;
+            let (height, edge) = (
+                l.height,
+                reader_edge_slide(x0, y0, x1, y1, l.width, l.height, 0).is_some(),
+            );
+            if !edge && released {
+                // The manga reader's mid-screen gestures, by the same rules.
+                self.book_slide_base = None;
+                match classify_reader_swipe(x0, y0, x1, y1, height) {
+                    // Up from the lower page: the reading menu, with the lamp
+                    // sliders, over the unmoved page (Partial).
+                    Some(ReaderSwipe::Menu) => {
+                        self.sheet = Some(Sheet::BookReading);
+                        self.render_current(RefreshMode::Partial)?;
+                    }
+                    Some(ReaderSwipe::Close) => return self.close_book(),
+                    Some(ReaderSwipe::Rotate) => self.rotate_book_reader()?,
+                    None => {}
+                }
+                return Ok(Flow::Continue);
+            }
+            self.book_edge_slide(x0, y0, x1, y1, released)?;
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Apply an edge slide over the book page to the frontlight, live, with
+    /// a banner naming the level. Measured from where the finger started
+    /// and applied to the level it started at, so repeated reports of one
+    /// drag never run away (see the manga reader's slide_base).
+    fn book_edge_slide(
+        &mut self,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+        released: bool,
+    ) -> Result<()> {
+        let l = &self.layout;
+        let slid = reader_edge_slide(x0, y0, x1, y1, l.width, l.height, 0);
+        let stored = if released {
+            self.book_slide_base.take()
+        } else {
+            self.book_slide_base
+        };
+        let Some((lamp, delta)) = slid else {
+            return Ok(());
+        };
+        let Some(lights) = self.lights.as_mut() else {
+            return Ok(());
+        };
+        // The level this slide started from — but only if the stored one
+        // belongs to THIS finger. A slide whose lift never arrived (input
+        // flushed, finger slid off the panel) must not hand its starting
+        // level to the next slide: that is what pinned the lamp near one
+        // value no matter how far you slid.
+        let base = match stored {
+            Some(b) if b.start == (x0, y0) && b.lamp == lamp => b.level,
+            _ => match lamp {
+                EdgeLamp::Brightness => lights.brightness(),
+                EdgeLamp::Warmth => lights.warmth(),
+            },
+        };
+        if !released {
+            self.book_slide_base = Some(SlideBase {
+                start: (x0, y0),
+                lamp,
+                level: base,
+            });
+        }
+        let new = (base as i32 + delta).clamp(0, 100) as u8;
+        let banner = match lamp {
+            EdgeLamp::Brightness => {
+                if new == lights.brightness() {
+                    return Ok(());
+                }
+                lights.set_brightness(new);
+                format!("Brightness {new}%")
+            }
+            EdgeLamp::Warmth => {
+                if new == lights.warmth() {
+                    return Ok(());
+                }
+                lights.set_warmth(new);
+                format!("Night light {new}%")
+            }
+        };
+        // The banner rides one partial repaint of the page and is gone on
+        // the next, like the manga reader's.
+        self.book_banner = Some(banner);
+        let result = self.render_current(RefreshMode::Partial);
+        self.book_banner = None;
+        result
+    }
+
+    /// Act on a tap in the quick-settings sheet: a tile cycles its value, the
+    /// action rows go through or dismiss.
+    fn tap_quick_settings(&mut self, x: u32, y: u32) -> Result<Flow> {
+        let sheet = self.quick_sheet_layout();
+        let (top, grid, actions_top) = (sheet.top, sheet.grid, sheet.actions_top);
+        if y < top {
+            self.sheet = None;
+            self.selection = None;
+            return self
+                .render_current(RefreshMode::Full)
+                .map(|_| Flow::Continue);
+        }
+        if y >= actions_top {
+            let index = ((y - actions_top) / self.layout.row_h.max(1)) as usize;
+            if Self::QUICK_ACTIONS.get(index) == Some(&"All settings") {
+                self.sheet = None;
+                return self.goto_root(Screen::Settings).map(|_| Flow::Continue);
+            }
+            // Below the last row is the sheet's own bottom edge, not a
+            // choice: swallow it rather than dismissing on a near miss.
+            return Ok(Flow::Continue);
+        }
+        // A tap on a slider sets it to where you tapped — the whole point of
+        // a track is that the position IS the value, and making the reader
+        // step a level at a time to cross it would be worse than the edge
+        // slide they already have.
+        if let Some(row) = self.quick_slider_at(y) {
+            self.scrub_quick_slider(row, x)?;
+            return Ok(Flow::Continue);
+        }
+        if y >= sheet.sliders_top && y < grid.y {
+            return Ok(Flow::Continue);
+        }
+        let tiles = self.quick_tiles();
+        let Some(index) = grid.hit(x, y, tiles.len()) else {
+            return Ok(Flow::Continue);
+        };
+        let mut settings = self.load_settings();
+        match tiles[index].0 {
+            "Profile" => {
+                self.sheet = None;
+                return self.open_profile_menu().map(|_| Flow::Continue);
+            }
+            "Library view" => {
+                settings.library_view = if settings.library_view == "list" {
+                    "shelf".into()
+                } else {
+                    "list".into()
+                };
+            }
+            "Today's chart" => {
+                settings.stats_view = if settings.stats_view == "heatmap" {
+                    "calendar".into()
+                } else {
+                    "heatmap".into()
+                };
+            }
+            "Reader fit" => {
+                settings.reader_fit = match FitMode::from_setting(&settings.reader_fit) {
+                    FitMode::FitWidth => "contain".into(),
+                    _ => "fit-width".into(),
+                };
+                // Live, so the next book opens with it.
+                self.reader_fit = FitMode::from_setting(&settings.reader_fit);
+            }
+            "Full refresh" => {
+                settings.reader_full_refresh_interval =
+                    cycle(&FULL_REFRESH_STEPS, settings.reader_full_refresh_interval);
+                self.full_refresh_interval = settings.reader_full_refresh_interval;
+            }
+            "Colour profile" => {
+                let at = COLOR_PROFILE_STEPS
+                    .iter()
+                    .position(|p| *p == settings.color_profile)
+                    .map_or(0, |i| (i + 1) % COLOR_PROFILE_STEPS.len());
+                settings.color_profile = COLOR_PROFILE_STEPS[at].to_string();
+            }
+            _ => return Ok(Flow::Continue),
+        }
+        self.save_settings(&settings);
+        // One tile's value changed. Partial, and no flash.
+        self.render_current(RefreshMode::Partial)?;
+        Ok(Flow::Continue)
+    }
+
+    /// Act on a row of the library book sheet. Delete goes through a second
+    /// sheet rather than firing on the press: a mis-hold once wiped a title
+    /// outright.
+    /// Carry out one of a book's actions, by the row label that offers it
+    /// (see [`book_file_rows`]): the Books sheet's rows, and the desktop
+    /// layout's context menu and inspector buttons.
+    fn book_file_action(&mut self, book: gideon_core::Book, label: Option<&str>) -> Result<Flow> {
+        match label {
+            Some("Read") => {
+                self.sheet = None;
+                self.open_book_reader(book)?;
+                Ok(Flow::Continue)
+            }
+            Some(label @ ("Mark as finished" | "Mark as unread")) => {
+                let mut places = gideon_core::BookPlaces::load(&self.books_dir);
+                if label == "Mark as unread" {
+                    // Back to the first page, as if never opened.
+                    places.places.remove(&book.relative_path);
+                } else {
+                    let mut p = places.get(&book.relative_path).unwrap_or_default();
+                    p.finished_at = Some((self.clock)());
+                    places.set(&book.relative_path, p);
+                }
+                if let Err(e) = places.save(&self.books_dir) {
+                    eprintln!("gideon: couldn't save the reading place: {e}");
+                }
+                self.sheet = None;
+                self.render_current(RefreshMode::Full)?;
+                Ok(Flow::Continue)
+            }
+            Some("Delete this book") => {
+                self.sheet = Some(Sheet::ConfirmDeleteBook { book });
+                // One sheet replaces another over the same screen: the
+                // strip repaints, nothing underneath it does.
+                self.render_current(RefreshMode::Partial)?;
+                Ok(Flow::Continue)
+            }
+            _ => {
+                self.sheet = None;
+                self.render_current(RefreshMode::Full)?;
+                Ok(Flow::Continue)
+            }
+        }
+    }
+
+    fn tap_book_sheet(
+        &mut self,
+        index: usize,
+        entry: LibraryEntry,
+        series_dir: String,
+        read_key: Option<String>,
+    ) -> Result<Flow> {
+        match index {
+            0 => {
+                self.sheet = None;
+                self.open_series_chapters(&series_dir)?;
+            }
+            1 => {
+                self.sheet = None;
+                // Mark as unread: forget the latest-read chapter's progress
+                // (an "I tapped the wrong thing" undo). The card's resume
+                // point falls back to the prior read.
+                if let Some(key) = read_key {
+                    if self.mark_unread(&key)? {
+                        self.show_status(&["Marked as unread."])?;
+                    }
+                }
+                self.render_current(RefreshMode::Full)?;
+            }
+            2 | 3 => {
+                let scope = if index == 2 {
+                    DeleteScope::Chapter
+                } else {
+                    DeleteScope::Series
+                };
+                self.sheet = Some(Sheet::ConfirmDelete {
+                    entry,
+                    series_dir,
+                    scope,
+                });
+                // One sheet replaces another over the same screen: the strip
+                // repaints, nothing underneath it does.
+                self.render_current(RefreshMode::Partial)?;
+            }
+            _ => {
+                self.sheet = None;
+                self.render_current(RefreshMode::Full)?;
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// How many series fit on one Library page, in whichever view is active.
+    ///
+    /// The two views hold very different counts — the shelf packs a grid of
+    /// covers, the list gives each series a double-height row — so paging has
+    /// to ask the active view. Using the shelf's capacity while the list is on
+    /// screen makes the page count too small and strands everything past the
+    /// last reachable page.
+    fn library_page_capacity(&self) -> usize {
+        if self.load_settings().library_view == "list" {
+            self.list_rows_per_page()
+        } else {
+            self.shelf_layout().capacity()
+        }
+        .max(1)
+    }
+
+    /// Whether the current screen is a top-level destination, and so draws
+    /// the nav bar in place of a Back button.
+    fn screen_has_nav(&self) -> bool {
+        self.stack.len() == 1
+            && matches!(
+                self.stack.last(),
+                Some(
+                    Screen::Library { .. }
+                        | Screen::BookShelf { .. }
+                        | Screen::Stats
+                        | Screen::Home
+                        | Screen::Settings
+                )
+            )
+    }
+
+    /// The nav items, with the current destination marked.
+    fn nav_items(&self) -> [widgets::NavItem<'static>; 4] {
+        let at = |s: &Screen| std::mem::discriminant(s);
+        let here = self.stack.last().map(at);
+        let is = |s: Screen| here == Some(at(&s));
+        [
+            widgets::NavItem {
+                label: "Library",
+                active: is(Screen::Library {
+                    items: Vec::new(),
+                    page: 0,
+                }) || is(Screen::BookShelf {
+                    books: Vec::new(),
+                    page: 0,
+                }),
+            },
+            widgets::NavItem {
+                label: "Today",
+                active: is(Screen::Stats),
+            },
+            widgets::NavItem {
+                label: "Discover",
+                active: is(Screen::Home),
+            },
+            widgets::NavItem {
+                label: "Settings",
+                active: is(Screen::Settings),
+            },
+        ]
+    }
+
     /// Activate whatever sits at content row `row` (tap at `x`, `y`).
-    fn activate(&mut self, mut row: usize, x: u32, y: u32) -> Result<Flow> {
+    fn activate(&mut self, row: usize, x: u32, y: u32) -> Result<Flow> {
         let screen = self.stack.last().cloned().expect("stack never empty");
         match screen {
             Screen::Home => {
-                // Row 0 is the offline "reconnect Wi-Fi" button when shown;
-                // the standard rows are offset past it. The offset comes from
-                // the cached paint-time state, so it matches what was drawn.
+                // Resolved against the card grid, not a row index: the cards
+                // are two to a line and the offline reconnect card shifts
+                // every one of them.
+                let cards = self.discover_cards();
+                let Some(mut index) = self.discover_grid(cards.len()).hit(x, y, cards.len()) else {
+                    // Below the cards: the installed-source strip, where a
+                    // tap opens that source's listings.
+                    if let Some(source) = self.discover_source_at(y) {
+                        self.push(Screen::Listings { source })?;
+                    }
+                    return Ok(Flow::Continue);
+                };
                 if self.home_offline {
-                    if row == 0 {
+                    if index == 0 {
                         self.reconnect_wifi()?;
                         return Ok(Flow::Continue);
                     }
-                    row -= 1;
+                    index -= 1;
                 }
-                match row {
-                    0 => self.open_library()?,
-                    1 => self.open_global_search()?,
-                    2 => self.open_sources()?,
-                    3 => self.push(Screen::Settings)?,
+                match index {
+                    0 => self.open_global_search()?,
+                    1 => self.open_sources()?,
+                    2 => self.open_popular()?,
+                    3 => self.open_books()?,
                     4 => self.check_updates()?,
-                    5 => self.open_popular()?,
-                    6 => self.push(Screen::Stats)?,
                     _ => {}
                 }
                 Ok(Flow::Continue)
             }
-            // Nothing on the stats screen is tappable — Back in the chrome is
-            // handled before row dispatch, like every other read-only screen.
-            Screen::Stats => Ok(Flow::Continue),
+            // Today's one tap target: the Continue card resumes the chapter
+            // it names. A card that says "page 12 of 40" and does nothing
+            // when you press it is the screen lying about what it is.
+            Screen::Stats => {
+                if self.continue_card_hit(y) {
+                    match self.continue_target() {
+                        Some(ContinueTarget::Manga(card)) => return self.open_series_card(&card),
+                        Some(ContinueTarget::Book(book, _)) => {
+                            self.open_book_reader(book)?;
+                            return Ok(Flow::Continue);
+                        }
+                        None => {}
+                    }
+                }
+                match self.waiting_row_at(y) {
+                    Some(WaitingRow::Manga(card, _)) => return self.open_series_card(&card),
+                    Some(WaitingRow::Book(book)) => {
+                        self.open_book_reader(book)?;
+                        return Ok(Flow::Continue);
+                    }
+                    None => {}
+                }
+                Ok(Flow::Continue)
+            }
             Screen::Library { items, page } => self.tap_library_cell(&items, page, x, y),
+            // The reader takes its taps in handle_tap, by zone, before the
+            // row hit-test; nothing reaches here.
+            Screen::BookReader { .. } => Ok(Flow::Continue),
+            Screen::BookContents { entries, page, .. } => {
+                let index = page * self.layout.rows_per_page() + row;
+                if let Some(entry) = entries.get(index).cloned() {
+                    self.jump_to_place(entry.chapter, (0, 0))?;
+                }
+                Ok(Flow::Continue)
+            }
+            Screen::BookBookmarks { entries, page } => {
+                let index = page * self.layout.rows_per_page() + row;
+                if let Some(mark) = entries.get(index).cloned() {
+                    self.jump_to_place(mark.chapter, (mark.block, mark.line))?;
+                }
+                Ok(Flow::Continue)
+            }
+            Screen::BookHighlights { entries, page } => {
+                let index = page * self.layout.rows_per_page() + row;
+                if let Some(h) = entries.get(index).cloned() {
+                    self.jump_to_place(h.chapter, (h.start.0, 0))?;
+                }
+                Ok(Flow::Continue)
+            }
+            Screen::HighlightNote { book, index, note } => {
+                self.tap_highlight_note(&book, index, &note, x, y)
+            }
+            // Routed whole in handle_tap: two-row-tall rows and its own tabs.
+            Screen::Words { .. } => Ok(Flow::Continue),
+            Screen::BookShelf { books, page } => {
+                let cards = self.book_cards(&books);
+                let card = if self.load_settings().library_view == "list" {
+                    cards.get(page * self.layout.rows_per_page() + row).cloned()
+                } else {
+                    self.book_cell_at(&cards, page, x, y)
+                };
+                if let Some(card) = card {
+                    self.open_book_card(card)?;
+                }
+                Ok(Flow::Continue)
+            }
+            Screen::BookSeries { books, page, .. } => {
+                let index = page * self.layout.rows_per_page() + row;
+                if let Some(book) = books.get(index).cloned() {
+                    self.sheet = Some(Sheet::BookFile { book });
+                    self.render_current(RefreshMode::Partial)?;
+                }
+                Ok(Flow::Continue)
+            }
             Screen::Sources { rows, page } => {
                 let index = page * self.layout.rows_per_page() + row;
                 match rows.get(index).cloned() {
@@ -1742,6 +4595,50 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 Ok(Flow::Continue)
             }
+            Screen::Books { catalogs } => {
+                if let Some(catalog) = catalogs.get(row).cloned() {
+                    self.open_book_catalog(&catalog)?;
+                }
+                Ok(Flow::Continue)
+            }
+            Screen::BookList { feed, page, .. } => {
+                let index = page * self.layout.rows_per_page() + row;
+                match book_rows(&feed).get(index).cloned() {
+                    Some(BookRow::Search) => {
+                        if let Some(search) = feed.search.clone() {
+                            self.keyboard_paints = 0;
+                            self.keyboard_shift = false;
+                            self.push(Screen::BookSearch {
+                                title: "Search books".to_string(),
+                                search,
+                                query: String::new(),
+                                recent: Vec::new(),
+                            })?;
+                        }
+                    }
+                    Some(BookRow::Entry(i)) => {
+                        if let Some(entry) = feed.entries.get(i).cloned() {
+                            self.open_book_entry(&entry)?;
+                        }
+                    }
+                    Some(BookRow::More) => self.load_more_books()?,
+                    None => {}
+                }
+                Ok(Flow::Continue)
+            }
+            Screen::BookSearch {
+                search,
+                query,
+                recent,
+                ..
+            } => {
+                if !self.tap_recent_chip(&search, &recent, x, y)? {
+                    self.tap_book_search(&search, &query, x, y)?;
+                }
+                Ok(Flow::Continue)
+            }
+            // Routed whole in handle_tap; rows here are a different height.
+            Screen::BookResults { .. } => Ok(Flow::Continue),
             Screen::MangaList {
                 source,
                 mangas,
@@ -1895,59 +4792,6 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 Ok(Flow::Continue)
             }
-            Screen::BookMenu {
-                entry,
-                series_dir,
-                read_key,
-            } => {
-                match row {
-                    0 => self.open_series_chapters(&series_dir)?,
-                    1 => {
-                        // Mark as unread: forget the latest-read chapter's
-                        // progress (an "I tapped the wrong thing" undo). The
-                        // card's resume point falls back to the prior read.
-                        if let Some(key) = read_key {
-                            if self.mark_unread(&key)? {
-                                self.show_status(&["Marked as unread."])?;
-                            }
-                        }
-                        self.pop()?;
-                    }
-                    2 => {
-                        // Deleting is irreversible, so confirm first instead of
-                        // acting on the long press directly (a mis-hold once wiped
-                        // a title outright).
-                        self.push(Screen::ConfirmDelete {
-                            entry,
-                            series_dir,
-                            scope: DeleteScope::Chapter,
-                        })?;
-                    }
-                    3 => {
-                        self.push(Screen::ConfirmDelete {
-                            entry,
-                            series_dir,
-                            scope: DeleteScope::Series,
-                        })?;
-                    }
-                    _ => {}
-                }
-                Ok(Flow::Continue)
-            }
-            Screen::ConfirmDelete {
-                entry,
-                series_dir,
-                scope,
-            } => {
-                // Row 0 confirms the delete; anything else (the Cancel row) just
-                // backs out to the book menu, touching nothing on disk.
-                if row == 0 {
-                    self.perform_delete(&entry, &series_dir, scope)?;
-                } else {
-                    self.pop()?;
-                }
-                Ok(Flow::Continue)
-            }
             Screen::ConfirmRemoveSource { source } => {
                 // Row 0 removes the source; anything else backs out to the
                 // Sources screen, touching nothing.
@@ -1958,12 +4802,17 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
                 Ok(Flow::Continue)
             }
+            // Settings resolves by the y the tap landed on, not by a row
+            // index: its rows are interleaved with shorter section headers, so
+            // a uniform row grid does not describe them.
             Screen::Settings => {
-                self.tap_setting(row)?;
+                self.tap_setting_at(x, y)?;
                 Ok(Flow::Continue)
             }
             Screen::Storage => {
-                if row == STORAGE_FREE_ROW {
+                // The action sits on the last row, above the Back bar, so it
+                // never moves as the series list grows or shrinks.
+                if y >= self.layout.nav_top().saturating_sub(self.layout.row_h) {
                     let freed = self.enforce_storage_limit();
                     let msg = if freed > 0 {
                         format!("Freed {}.", gideon_core::StorageSize(freed))
@@ -1987,30 +4836,6 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 self.tap_account_password(&email, &password, x, y)?;
                 Ok(Flow::Continue)
             }
-            Screen::ProfileMenu { profiles } => {
-                if let Some(name) = profiles.get(row).cloned() {
-                    if name == self.active_profile {
-                        self.pop()?; // already there — just close the menu
-                    } else {
-                        self.switch_profile(&name)?;
-                    }
-                } else if row == profiles.len() {
-                    self.keyboard_paints = 0;
-                    self.keyboard_shift = false;
-                    self.push(Screen::NewProfile {
-                        name: String::new(),
-                    })?;
-                } else if row == profiles.len() + 1
-                    && profiles.iter().any(|p| p == gideon_core::DEFAULT_PROFILE)
-                {
-                    self.keyboard_paints = 0;
-                    self.keyboard_shift = false;
-                    self.push(Screen::ConvertDefault {
-                        name: String::new(),
-                    })?;
-                }
-                Ok(Flow::Continue)
-            }
             Screen::NewProfile { name } => {
                 self.tap_new_profile(&name, x, y)?;
                 Ok(Flow::Continue)
@@ -2031,6 +4856,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             },
             Screen::SentList { items } => {
                 if let Some(item) = items.get(row).cloned() {
+                    // A file send still listed is one whose download failed on
+                    // the network; the next sync retries it. Nothing to tap.
+                    if item.kind == gideon_sync::supabase::SendKind::File {
+                        return Ok(Flow::Continue);
+                    }
                     // Mark it handled (server + local cache) so the bell clears,
                     // then run the on-device search for the title — the reader
                     // picks the right match on the results screen and adds it.
@@ -2062,7 +4892,24 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 self.tap_wifi_password(&ssid, &password, x, y)?;
                 Ok(Flow::Continue)
             }
+            // The desktop prompt has buttons: only Download downloads.
+            Screen::UpdatePrompt { .. } if self.layout.desk => {
+                let [download, not_now] = desk_prompt_buttons(&self.layout);
+                let inside = |(bx, by, bw, bh): (u32, u32, u32, u32)| {
+                    x >= bx && x < bx + bw && y >= by && y < by + bh
+                };
+                if inside(download) {
+                    self.install_update()
+                } else if inside(not_now) {
+                    self.pop()
+                } else {
+                    Ok(Flow::Continue)
+                }
+            }
             Screen::UpdatePrompt { .. } => self.install_update(),
+            // The desktop toolbar (and ⌘[ / Esc) is Back there; a stray
+            // click in the text must not navigate.
+            Screen::Message { .. } if self.layout.desk => Ok(Flow::Continue),
             Screen::Message { .. } => self.pop(),
         }
     }
@@ -2083,7 +4930,72 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // Fully background — the shelf renders immediately regardless.
         self.trigger_sync();
         let items = self.scan_library_items()?;
-        self.push(Screen::Library { items, page: 0 })
+        self.trigger_metadata_backfill(&items);
+        // The Library is a nav DESTINATION, not a child screen: it replaces
+        // the root the way the other three tabs do. Pushing it instead put a
+        // Back button and the paging buttons in the bottom strip and took
+        // the nav bar away entirely, so the tab you just tapped vanished.
+        self.goto_root(Screen::Library { items, page: 0 })
+    }
+
+    /// Show one tab of the Library. Opening a tab re-reads its folder, so a
+    /// book that arrived on the last sync is there the moment you look.
+    fn open_library_tab(&mut self, tab: LibraryTab) -> Result<()> {
+        self.library_tab = tab;
+        match tab {
+            LibraryTab::Manga => self.open_library(),
+            LibraryTab::Books => {
+                let books = gideon_core::books::scan(&self.books_dir).with_context(|| {
+                    format!(
+                        "couldn't read the Books folder {}",
+                        self.books_dir.display()
+                    )
+                })?;
+                let hours = self.load_settings().finished_cleanup_hours;
+                let places = gideon_core::BookPlaces::load(&self.books_dir);
+                let stale =
+                    gideon_core::books::stale_finished(&books, &places, hours, (self.clock)());
+                self.goto_root(Screen::BookShelf { books, page: 0 })?;
+                if !stale.is_empty() {
+                    // Offered over the shelf just drawn, which has not moved.
+                    self.sheet = Some(Sheet::CleanFinishedBooks { books: stale });
+                    self.render_current(RefreshMode::Partial)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Look up MyAnimeList metadata, in the background, for series in the
+    /// library that have none.
+    ///
+    /// The rows are built around a score, a status and a genre list, and
+    /// until now those only ever arrived on the tail of a download — so a
+    /// library of sideloads, or one downloaded before that code existed,
+    /// showed a title and nothing else no matter how long you owned it.
+    ///
+    /// Fully background and bounded: it never blocks the repaint, never
+    /// fails outward, does nothing at all offline, and takes a handful of
+    /// series per pass so opening a large library is not a burst of
+    /// requests. What it fills in shows up on the next repaint of the
+    /// screen.
+    fn trigger_metadata_backfill(&self, items: &[SeriesCard]) {
+        let index = gideon_core::SeriesIndex::load(&self.library_dir);
+        let missing: Vec<(String, String)> = items
+            .iter()
+            .filter_map(|card| {
+                let dir = card.series.clone()?;
+                let has_meta = index
+                    .get(&dir)
+                    .is_some_and(|s| s.meta.as_ref().is_some_and(|m| !m.is_empty()));
+                (!has_meta).then(|| (dir, card.title()))
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        self.metadata
+            .request_backfill(&self.library_dir, missing, METADATA_BACKFILL_BATCH);
     }
 
     fn build_source_rows(&self) -> Result<Vec<SourceRow>> {
@@ -2390,109 +5302,119 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// Cycle the setting on row `row` to its next value, persist
     /// settings.json immediately (atomic save) and repaint in place.
-    fn tap_setting(&mut self, row: usize) -> Result<()> {
-        // Row 6 opens the Wi-Fi screen (scan + connect) — an action, not a
-        // stored field.
-        if row == 6 {
-            return self.open_wifi();
-        }
-        // The trailing storage row opens the usage detail screen.
-        if row == SETTINGS_STORAGE_ROW {
-            return self.open_storage();
-        }
-        // The trailing account row opens the sync account menu.
-        if row == SETTINGS_ACCOUNT_ROW {
-            return self.push(Screen::AccountMenu);
-        }
+    /// Act on a tap at `y` on the settings screen.
+    ///
+    /// Resolved against [`Self::settings_hit_map`] — the same walk the screen
+    /// draws — rather than an index into a parallel list. Two lists is exactly
+    /// how every row here ended up firing a different setting than its label.
+    fn tap_setting_at(&mut self, x: u32, y: u32) -> Result<()> {
+        let Some((.., action)) = self
+            .settings_hit_map()
+            .into_iter()
+            .find(|(cx, cy, cw, ch, _)| x >= *cx && x < cx + cw && y >= *cy && y < cy + ch)
+        else {
+            return Ok(());
+        };
+        self.apply_setting_action(action)
+    }
+
+    /// Do what a settings tile does: cycle its value (saved at once, the
+    /// screen repainted in place) or open the screen it leads to. Shared by
+    /// the Kobo Settings screen and the desktop's Preferences.
+    fn apply_setting_action(&mut self, action: SettingAction) -> Result<()> {
         let mut settings = self.load_settings();
-        match row {
-            10 => {
-                let current = settings.color_profile.as_str();
-                let next = COLOR_PROFILE_STEPS
-                    .iter()
-                    .position(|p| *p == current)
-                    .map_or(0, |i| (i + 1) % COLOR_PROFILE_STEPS.len());
-                settings.color_profile = COLOR_PROFILE_STEPS[next].to_string();
+        match action {
+            SettingAction::OpenWifi => return self.open_wifi(),
+            SettingAction::OpenStorage => return self.open_storage(),
+            SettingAction::OpenAccount => return self.push(Screen::AccountMenu),
+            SettingAction::Appearance => {
+                self.desk_cycle_appearance();
+                // The whole window changes colour.
+                return self.render_current(RefreshMode::Full);
             }
-            11 => {
+            SettingAction::ReaderFit => {
+                settings.reader_fit = match FitMode::from_setting(&settings.reader_fit) {
+                    FitMode::FitWidth => "contain".into(),
+                    _ => "fit-width".into(),
+                };
+                // Live, so the next book opens with it (see the sheet's twin).
+                self.reader_fit = FitMode::from_setting(&settings.reader_fit);
+            }
+            SettingAction::FullRefresh => {
+                settings.reader_full_refresh_interval =
+                    cycle(&FULL_REFRESH_STEPS, settings.reader_full_refresh_interval);
+            }
+            SettingAction::RotateSpreads => {
+                settings.auto_rotate_spreads = !settings.auto_rotate_spreads;
+            }
+            SettingAction::ColorProfile => {
+                let at = COLOR_PROFILE_STEPS
+                    .iter()
+                    .position(|p| *p == settings.color_profile)
+                    .map_or(0, |i| (i + 1) % COLOR_PROFILE_STEPS.len());
+                settings.color_profile = COLOR_PROFILE_STEPS[at].to_string();
+            }
+            SettingAction::LibraryView => {
+                settings.library_view = if settings.library_view == "list" {
+                    "shelf".into()
+                } else {
+                    "list".into()
+                };
+            }
+            SettingAction::StatsView => {
+                settings.stats_view = if settings.stats_view == "heatmap" {
+                    "calendar".into()
+                } else {
+                    "heatmap".into()
+                };
+            }
+            SettingAction::Predownload => {
+                settings.predownload_unread_chapters =
+                    cycle(&PREDOWNLOAD_STEPS, settings.predownload_unread_chapters);
+            }
+            SettingAction::CleanupHours => {
                 settings.finished_cleanup_hours = cycle(
                     &gideon_core::FINISHED_CLEANUP_STEPS,
                     settings.finished_cleanup_hours,
                 );
             }
-            0 => {
-                settings.predownload_unread_chapters =
-                    cycle(&PREDOWNLOAD_STEPS, settings.predownload_unread_chapters);
-            }
-            1 => {
+            SettingAction::StorageLimit => {
                 settings.storage_size_limit = gideon_core::StorageSize(cycle(
                     &STORAGE_LIMIT_STEPS,
                     settings.storage_size_limit.bytes(),
                 ));
             }
-            2 => {
-                settings.reader_fit = match FitMode::from_setting(&settings.reader_fit) {
-                    FitMode::FitWidth => "contain",
-                    _ => "fit-width",
-                }
-                .to_string();
-                // The next opened book must use the new fit immediately.
-                self.reader_fit = FitMode::from_setting(&settings.reader_fit);
-            }
-            // TODO: this toggle only persists the preference today —
-            // nothing reads auto_check_updates yet (see cmd_browse). Wire
-            // it to an idle-time update check, not startup.
-            3 => settings.auto_check_updates = !settings.auto_check_updates,
-            4 => {
-                // Cycle the Kaleido color boost: vivid → standard → off.
-                // Dialing it down clears rainbow banding on color gradients.
-                use gideon_device::ColorPostProcess as Cpp;
-                let next = match Cpp::from_setting(&settings.color_post_process) {
-                    Cpp::Vivid => Cpp::Standard,
-                    Cpp::Standard => Cpp::Off,
-                    Cpp::Off => Cpp::Vivid,
-                };
-                settings.color_post_process = next.as_setting().to_string();
-                // Apply to the live panel so the next color refresh shows it.
-                self.display.set_color_post_process(next);
-            }
-            5 => {
-                // Cycle the full-refresh interval: fewer flashes = smoother,
-                // more ghosting. Takes effect on the next opened book.
-                settings.reader_full_refresh_interval =
-                    cycle(&FULL_REFRESH_STEPS, settings.reader_full_refresh_interval);
-                self.full_refresh_interval = settings.reader_full_refresh_interval;
-            }
-            7 => {
-                // Auto-connect Wi-Fi on/off: whether gideon brings the radio
-                // up on its own before actions and on wake.
-                settings.wifi_auto_connect = !settings.wifi_auto_connect;
-                self.wifi_auto_connect = settings.wifi_auto_connect;
-            }
-            8 => {
-                // Rotate wide spreads on/off — applies to the next opened book.
-                settings.auto_rotate_spreads = !settings.auto_rotate_spreads;
-                self.auto_rotate_spreads = settings.auto_rotate_spreads;
-            }
-            9 => {
-                // Cycle the idle auto-suspend timeout (5/10/15/30/60 min,
-                // never) and apply it to the live event loops immediately.
+            SettingAction::IdleSuspend => {
                 settings.idle_suspend_minutes =
                     cycle(&IDLE_SUSPEND_STEPS, settings.idle_suspend_minutes);
+                // The live event loops read this field, not the file: without
+                // it the new timeout only takes effect after a restart.
                 self.idle_suspend = idle_suspend_duration(settings.idle_suspend_minutes);
             }
-            _ => return Ok(()),
+            SettingAction::WifiAutoConnect => {
+                settings.wifi_auto_connect = !settings.wifi_auto_connect;
+            }
+            SettingAction::ColorBoost => {
+                // Cycle the Kaleido colour boost: vivid → standard → off.
+                // Dialing it down clears rainbow banding on colour gradients.
+                use gideon_device::ColorPostProcess as C;
+                let next = match C::from_setting(&settings.color_post_process) {
+                    C::Vivid => C::Standard,
+                    C::Standard => C::Off,
+                    C::Off => C::Vivid,
+                };
+                settings.color_post_process = next.as_setting().to_string();
+                // Apply to the live panel so the next colour refresh shows it.
+                self.display.set_color_post_process(next);
+            }
+            SettingAction::AutoUpdate => {
+                settings.auto_check_updates = !settings.auto_check_updates;
+            }
         }
         self.save_settings(&settings);
-        // Lowering the storage limit should take effect now, not just on the
-        // next download — evict down to the new budget immediately.
-        if row == 1 {
-            self.enforce_storage_limit();
-        }
+        // One row's value changed: partial, no flash. See docs/REFRESH.md.
         self.render_current(RefreshMode::Partial)
     }
-
-    // --- profiles ---
 
     /// Current settings; defaults when no settings dir is configured
     /// (tests, headless) or the file is unreadable.
@@ -2533,6 +5455,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             device.active_profile = settings.active_profile.clone();
             device.source_lists = settings.source_lists.clone();
             device.languages = settings.languages.clone();
+            device.book_catalogs = settings.book_catalogs.clone();
             device.storage_size_limit = settings.storage_size_limit;
             device.auto_check_updates = settings.auto_check_updates;
             device.color_post_process = settings.color_post_process.clone();
@@ -2540,6 +5463,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             device.idle_suspend_minutes = settings.idle_suspend_minutes;
             device.frontlight_brightness = settings.frontlight_brightness;
             device.frontlight_warmth = settings.frontlight_warmth;
+            device.book_text_px = settings.book_text_px;
+            device.book_line_spacing = settings.book_line_spacing.clone();
+            device.book_margins = settings.book_margins.clone();
+            device.book_font = settings.book_font.clone();
+            device.book_night = settings.book_night;
             if let Err(e) = device.save(dir) {
                 eprintln!("gideon: couldn't save settings: {e}");
             }
@@ -2571,8 +5499,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// Open the profile picker from Home's title bar.
     fn open_profile_menu(&mut self) -> Result<()> {
-        let profiles = self.known_profiles();
-        self.push(Screen::ProfileMenu { profiles })
+        self.sheet = Some(Sheet::Profiles {
+            names: self.known_profiles(),
+        });
+        // A sheet over what you were looking at: partial, no flash.
+        self.render_current(RefreshMode::Partial)
     }
 
     /// Switch to (creating if needed) the named profile: persist the
@@ -2651,6 +5582,225 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // The library that was on screen just moved — start over from Home.
         self.stack.truncate(1);
         self.render_current(RefreshMode::Full)
+    }
+
+    // --- books ---
+
+    /// The Books card. One configured catalogue — the common setup — opens
+    /// straight into it; several list first; none explains how to add one,
+    /// because an empty list screen with no hint is a dead end.
+    fn open_books(&mut self) -> Result<()> {
+        let mut catalogs = self.gateway.book_catalogs();
+        // Catalogues typed on the phone arrive through sync; the device's own
+        // list (Project Gutenberg by default) stays. Same URL twice is one.
+        for remote in crate::sync::cached_catalogs(&self.library_dir) {
+            if !catalogs.iter().any(|c| c.url.trim() == remote.url.trim()) {
+                catalogs.push(remote);
+            }
+        }
+        if catalogs.is_empty() {
+            return self.push(Screen::Message {
+                title: "Books".to_string(),
+                body: "No book catalogues are set up.\n\
+                       Add one under \"book_catalogs\" in settings.json —\n\
+                       a Calibre content server's /opds address works."
+                    .to_string(),
+            });
+        }
+        if catalogs.len() == 1 {
+            let only = catalogs.remove(0);
+            return self.open_book_catalog(&only);
+        }
+        self.push(Screen::Books { catalogs })
+    }
+
+    fn open_book_catalog(&mut self, catalog: &gateway::BookCatalog) -> Result<()> {
+        let url = match url::Url::parse(&catalog.url) {
+            Ok(url) => url,
+            Err(e) => {
+                return self.push(Screen::Message {
+                    title: catalog.label(),
+                    body: format!("That catalogue's address isn't a URL:\n{e}"),
+                })
+            }
+        };
+        if gideon_sources::archive::is_archive(&url) {
+            // Search is the whole catalogue: no list to load first.
+            return self.open_archive_search(&catalog.label());
+        }
+        self.open_book_feed(&catalog.label(), &url)
+    }
+
+    /// Fetch a feed and list it. `ensure_online()` runs first, so a failure
+    /// here is the catalogue itself, and the message says so.
+    fn open_book_feed(&mut self, title: &str, url: &url::Url) -> Result<()> {
+        self.ensure_online()?;
+        self.show_status(&[&format!("Loading {title}…")])?;
+        match self.gateway.book_feed(url) {
+            Ok(feed) => self.push(Screen::BookList {
+                title: title.to_string(),
+                feed,
+                page: 0,
+            }),
+            Err(e) => {
+                eprintln!("gideon: book feed {url} failed: {e:#}");
+                self.push(Screen::Message {
+                    title: title.to_string(),
+                    body: format!("Couldn't open this catalogue:\n{e:#}"),
+                })
+            }
+        }
+    }
+
+    /// Tap on an entry: a sub-catalogue lists, a book downloads. Which it is
+    /// may take a fetch to find out (Gutenberg's rows are stubs).
+    fn open_book_entry(&mut self, entry: &gateway::BookEntry) -> Result<()> {
+        self.ensure_online()?;
+        self.show_status(&[&format!("Opening {}…", entry.title)])?;
+        match self.gateway.book_open(entry) {
+            Ok(gateway::BookOpened::Feed(feed)) => self.push(Screen::BookList {
+                title: entry.title.clone(),
+                feed,
+                page: 0,
+            }),
+            Ok(gateway::BookOpened::Book(epub)) => self.download_book(entry, &epub),
+            Err(e) => {
+                eprintln!("gideon: opening book entry failed: {e:#}");
+                self.push(Screen::Message {
+                    title: entry.title.clone(),
+                    body: format!("Couldn't open this:\n{e:#}"),
+                })
+            }
+        }
+    }
+
+    /// Download a book into the Kobo's library. The success message has to
+    /// say when it will be visible, because the answer is "not yet": Nickel
+    /// indexes new files when it starts, and it starts when gideon exits.
+    fn download_book(
+        &mut self,
+        entry: &gateway::BookEntry,
+        epub: &gateway::EpubLink,
+    ) -> Result<()> {
+        self.show_status(&["Downloading", &entry.title, "…"])?;
+        let result = self.gateway.book_download(
+            &epub.url,
+            &self.books_dir,
+            entry.detail.as_deref(),
+            &entry.title,
+        );
+        match result {
+            Ok((_, true)) => self.push(Screen::Message {
+                title: "Books".to_string(),
+                body: format!("{} is already on your Kobo.", entry.title),
+            }),
+            Ok((_, false)) => self.push(Screen::Message {
+                title: "Books".to_string(),
+                body: format!(
+                    "Saved {}.\n\nIt will appear in your Kobo library\nafter you exit gideon.",
+                    entry.title
+                ),
+            }),
+            Err(e) => {
+                eprintln!("gideon: book download failed: {e:#}");
+                self.push(Screen::Message {
+                    title: entry.title.clone(),
+                    body: format!("Couldn't download this book:\n{e:#}"),
+                })
+            }
+        }
+    }
+
+    /// "More…": fetch the next page and extend the list in place, so what
+    /// was already read stays where it was.
+    fn load_more_books(&mut self) -> Result<()> {
+        let Some(Screen::BookList { feed, .. }) = self.stack.last() else {
+            return Ok(());
+        };
+        let current = feed.clone();
+        self.ensure_online()?;
+        self.show_status(&["Loading more…"])?;
+        match self.gateway.book_next_page(&current) {
+            Ok(Some(next)) => {
+                if let Some(Screen::BookList { feed, .. }) = self.stack.last_mut() {
+                    feed.entries.extend(next.entries);
+                    feed.next = next.next;
+                }
+                self.render_current(RefreshMode::Full)
+            }
+            Ok(None) => {
+                if let Some(Screen::BookList { feed, .. }) = self.stack.last_mut() {
+                    feed.next = None;
+                }
+                self.render_current(RefreshMode::Full)
+            }
+            Err(e) => {
+                eprintln!("gideon: next page failed: {e:#}");
+                self.push(Screen::Message {
+                    title: "Books".to_string(),
+                    body: format!("Couldn't load more:\n{e:#}"),
+                })
+            }
+        }
+    }
+
+    /// Handle a tap on the book-search keyboard: edit the query in place, or
+    /// (action key) run it against the catalogue.
+    fn tap_book_search(
+        &mut self,
+        search: &gateway::SearchLink,
+        query: &str,
+        x: u32,
+        y: u32,
+    ) -> Result<()> {
+        let key = self.layout.key_at(x, y);
+        if key == Some(Key::Search) {
+            let trimmed = query.trim().to_string();
+            if !trimmed.is_empty() {
+                self.run_book_search(search, &trimmed)?;
+            }
+            return Ok(());
+        }
+        if self.toggle_shift_if_pressed(key)? {
+            return Ok(());
+        }
+        if let Some(q) = key.and_then(|key| apply_key_edit(query, key, self.keyboard_shift)) {
+            if let Some(Screen::BookSearch { query, .. }) = self.stack.last_mut() {
+                *query = q;
+            }
+            self.keyboard_repaint()?;
+        }
+        Ok(())
+    }
+
+    fn run_book_search(&mut self, search: &gateway::SearchLink, query: &str) -> Result<()> {
+        if gideon_sources::archive::is_archive_search(search) {
+            return self.run_archive_search(search, query);
+        }
+        self.ensure_online()?;
+        self.show_status(&[&format!("Searching for \"{query}\"…")])?;
+        match self.gateway.book_search(search, query) {
+            Ok(Some(feed)) if feed.entries.is_empty() => self.push(Screen::Message {
+                title: format!("\"{query}\""),
+                body: "Nothing found in this catalogue.".to_string(),
+            }),
+            Ok(Some(feed)) => self.push(Screen::BookList {
+                title: format!("\"{query}\""),
+                feed,
+                page: 0,
+            }),
+            Ok(None) => self.push(Screen::Message {
+                title: "Search".to_string(),
+                body: "This catalogue doesn't offer search.".to_string(),
+            }),
+            Err(e) => {
+                eprintln!("gideon: book search failed: {e:#}");
+                self.push(Screen::Message {
+                    title: format!("\"{query}\""),
+                    body: format!("Search failed:\n{e:#}"),
+                })
+            }
+        }
     }
 
     /// Open the "Popular manga" tab: MyAnimeList's popular ranking. It's a
@@ -2986,7 +6136,21 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         })
     }
 
+    /// The message a build without updates shows instead of the updater.
+    fn updates_unavailable(&mut self) -> Result<()> {
+        self.push(Screen::Message {
+            title: "Updates".to_string(),
+            body: UPDATES_UNAVAILABLE_BODY.to_string(),
+        })
+    }
+
     fn check_updates(&mut self) -> Result<()> {
+        if self.dmg_updates {
+            return self.check_dmg_updates();
+        }
+        if !self.updates {
+            return self.updates_unavailable();
+        }
         self.ensure_online()?;
         self.show_status(&["Checking for updates…"])?;
         let check = match self.gateway.check_updates() {
@@ -3016,9 +6180,82 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         }
     }
 
+    /// The desktop check: a newer release's .dmg, or "up to date".
+    fn check_dmg_updates(&mut self) -> Result<()> {
+        self.ensure_online()?;
+        self.show_status(&["Checking for updates…"])?;
+        match self.gateway.check_dmg_update() {
+            Ok(gateway::DmgCheck {
+                latest: Some(v), ..
+            }) => self.push(Screen::UpdatePrompt {
+                body: format!("gideon v{v} is available.\nClick to Download, or Back for Not now."),
+            }),
+            Ok(check) => self.push(Screen::Message {
+                title: "Updates".to_string(),
+                body: format!("You're up to date (v{}).", check.current),
+            }),
+            Err(e) => {
+                eprintln!("gideon: update check failed: {e:#}");
+                self.push(Screen::Message {
+                    title: "Updates".to_string(),
+                    body: "Couldn't reach GitHub to check for updates. Try again later."
+                        .to_string(),
+                })
+            }
+        }
+    }
+
+    /// The desktop download: the .dmg goes to ~/Downloads and opens; the
+    /// user drags gideon into Applications. Nothing replaces this app.
+    fn download_dmg_update(&mut self) -> Result<Flow> {
+        // The desktop window shows it as a sheet with a progress bar and a
+        // Cancel button while it runs off the UI thread (`desk::update`).
+        if self.desk.is_some() {
+            return self.desk_start_update_download();
+        }
+        self.show_status(&["Downloading update…"])?;
+        let result = self.gateway.download_dmg_update();
+        self.finish_dmg_download(result)?;
+        Ok(Flow::Continue)
+    }
+
+    /// What a finished .dmg download says, in place of the update prompt.
+    fn finish_dmg_download(&mut self, result: Result<(String, PathBuf)>) -> Result<()> {
+        let body = match result {
+            Ok((v, path)) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                format!(
+                    "Downloaded gideon v{v} to Downloads ({name}).\n\
+                     Drag gideon to Applications, then reopen it."
+                )
+            }
+            Err(e) => {
+                eprintln!("gideon: update download failed: {e:#}");
+                format!("The download failed: {e:#}")
+            }
+        };
+        if matches!(self.stack.last(), Some(Screen::UpdatePrompt { .. })) {
+            self.pop()?; // leave the prompt
+        }
+        self.push(Screen::Message {
+            title: "Updates".to_string(),
+            body,
+        })
+    }
+
     /// Install the update; on success the app restarts itself in place so
     /// the new version is live immediately (no manual close-and-reopen).
     fn install_update(&mut self) -> Result<Flow> {
+        if self.dmg_updates {
+            return self.download_dmg_update();
+        }
+        if !self.updates {
+            // Unreachable through the UI (the check never offers a prompt),
+            // but never stage another platform's binary over this one.
+            self.pop()?; // leave the prompt
+            self.updates_unavailable()?;
+            return Ok(Flow::Continue);
+        }
         self.show_status(&["Downloading update…"])?;
         let body = self
             .gateway
@@ -3100,6 +6337,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         record_chapter_in_index(
             &self.library_dir,
             &self.index_guard,
+            &self.metadata,
             source,
             manga,
             &chapter.id,
@@ -3217,6 +6455,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 gateway,
                 self.library_dir.clone(),
                 Arc::clone(&self.index_guard),
+                self.metadata.clone(),
                 storage_limit,
             ));
             return true;
@@ -3266,6 +6505,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             &self.gateway,
             &self.library_dir,
             &self.index_guard,
+            &self.metadata,
             self.settings_dir.as_deref(),
         );
     }
@@ -3278,6 +6518,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         gateway: &G,
         library_dir: &Path,
         index_guard: &Arc<Mutex<()>>,
+        metadata: &MetadataQueue,
         settings_dir: Option<&Path>,
     ) {
         let Some(plan) = lookahead else {
@@ -3296,6 +6537,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     gateway,
                     library_dir.to_path_buf(),
                     Arc::clone(index_guard),
+                    metadata.clone(),
                     settings.storage_size_limit.bytes(),
                 ));
             }
@@ -3510,7 +6752,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         )
     }
 
-    /// The series card whose shelf cell contains the tap, if any.
+    /// The series card under the tap, if any, in whichever view is on
+    /// screen: a full-width row of [`Self::compose_library_list`], or a cover
+    /// cell of the shelf. Hit-testing the shelf grid while the list is drawn
+    /// misses the right end of every row, opens a series from the blank space
+    /// under a short list, and pages by the wrong count.
     fn library_cell_at(
         &self,
         items: &[SeriesCard],
@@ -3518,6 +6764,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         x: u32,
         y: u32,
     ) -> Option<SeriesCard> {
+        if self.load_settings().library_view == "list" {
+            let local_y = y.checked_sub(self.layout.content_top())?;
+            let per_page = self.list_rows_per_page();
+            let row = (local_y / self.list_row_height()) as usize;
+            if row >= per_page || x >= self.layout.width {
+                return None;
+            }
+            return items.get(page * per_page + row).cloned();
+        }
         let shelf = self.shelf_layout();
         let capacity = shelf.capacity().max(1);
         let local_y = y.saturating_sub(self.layout.content_top());
@@ -3545,6 +6800,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let Some(card) = self.library_cell_at(items, page, x, y) else {
             return Ok(Flow::Continue);
         };
+        let card = card.clone();
+        self.open_series_card(&card)
+    }
+
+    /// Open a series and read on: resume where it was left, and keep going
+    /// into the next chapter (downloaded, or from its source) as the reader
+    /// turns past the last page. Shared by a library tap and Today's Continue
+    /// card, so both land in exactly the same place.
+    fn open_series_card(&mut self, card: &SeriesCard) -> Result<Flow> {
         // Resume the series where it was left: the most recently read
         // unfinished chapter, else its first chapter.
         let mut entry = self.with_progress(|_, store| card.resume_chapter(store).clone());
@@ -3680,6 +6944,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         key: &str,
         next_available: bool,
     ) -> Result<ReaderOutcome> {
+        // The desktop layout reads in the window, not on a panel.
+        if self.desk.is_some() {
+            return self.run_desk_reader(path, key, next_available);
+        }
         let doc =
             CbzDocument::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
         let progress_file = progress_path(&self.library_dir);
@@ -3696,7 +6964,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // The reader works in PANEL coordinates (self.layout may be the
         // rotated menu layout): build its gesture geometry from the
         // display itself, leaving the reader pipeline untouched.
-        let panel = UiLayout::new(self.display.width(), self.display.height());
+        let mut panel = UiLayout::new(self.display.width(), self.display.height());
         let mut rotation = self.reader_rotation;
         // Orientation lock (kept in sync with the app-wide field): locked
         // persists rotation across sessions and ignores the gyro; "auto"
@@ -3707,6 +6975,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // opened by an up-swipe that starts in the bottom eighth of the
         // reading frame.
         let mut sheet_open = false;
+        // The lamp level the edge slide in progress started from, so every
+        // in-flight report of one drag is applied to the same base.
+        let mut slide_base: Option<u8> = None;
         let mut outcome = ReaderOutcome::Back;
         {
             let mut reader = Reader::new(doc, &mut self.display, self.reader_fit, rotation);
@@ -3731,7 +7002,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 let event = if self.sleeper.is_some() {
                     let idle_since = std::time::Instant::now();
                     loop {
-                        match self.input.poll_event(IDLE_SUSPEND_TICK) {
+                        let polled = self.input.poll_event(light_wait(&self.lights));
+                        tick_lights(&mut self.lights);
+                        match polled {
                             Ok(Some(event)) => break Ok(event),
                             Ok(None) => {
                                 if idle_since.elapsed() >= self.idle_suspend {
@@ -3742,13 +7015,32 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         }
                     }
                 } else {
-                    self.input.next_event()
+                    wait_without_sleeper(&mut self.input, &mut self.lights)
+                };
+                // A desktop keyboard's page keys turn pages the way a
+                // Bluetooth remote's do (the Kobo never sends these).
+                let event = match event {
+                    Ok(UiEvent::Key { key, .. }) => match key.page_direction() {
+                        Some(true) => Ok(UiEvent::RemoteNext),
+                        Some(false) => Ok(UiEvent::RemotePrev),
+                        None => event,
+                    },
+                    other => other,
                 };
                 // While the controls sheet is up, taps go to its rows; any
                 // other event closes it (Sleep still suspends below).
                 if sheet_open {
                     match &event {
                         Err(_) => {}
+                        // In-flight motion is not a decision: closing the
+                        // sheet on the first report of a swipe would repaint
+                        // twice for one gesture. The release below closes it.
+                        // Nor is a mouse merely passing over the window.
+                        Ok(
+                            UiEvent::Drag { .. }
+                            | UiEvent::Hover { .. }
+                            | UiEvent::Appearance { .. },
+                        ) => continue,
                         Ok(UiEvent::Tap { x, y }) | Ok(UiEvent::LongPress { x, y }) => {
                             let (_, my) =
                                 layout::map_reader_tap(*x, *y, panel.width, panel.height, rotation);
@@ -3840,6 +7132,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         Ok(UiEvent::Sleep) => {
                             // Fall through: the suspend handling below
                             // repaints in full, wiping the sheet away.
+                            sheet_open = false;
+                        }
+                        // The same for a window resize: the page is laid out
+                        // again below, without the sheet.
+                        Ok(UiEvent::Resize { .. }) => {
                             sheet_open = false;
                         }
                         Ok(UiEvent::Rotate { rotation: target }) => {
@@ -3961,6 +7258,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             reader.show_current_page()?;
                         }
                     }
+                    // The desktop window was resized: refit the page to it,
+                    // and the menus waiting behind the reader with it.
+                    Ok(UiEvent::Resize { width, height }) => {
+                        if reader.resize(width, height) {
+                            panel = UiLayout::new(width, height);
+                            self.layout = if rotation % 180 == 90 {
+                                UiLayout::new(height, width)
+                            } else {
+                                UiLayout::new(width, height)
+                            };
+                            reader.show_current_page()?;
+                        }
+                    }
                     // Every reader gesture follows the READING orientation, the
                     // same as taps: map both swipe endpoints into the reading
                     // frame FIRST, then decide edges and direction there. The
@@ -3968,87 +7278,156 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     // night-light warmth at every rotation, and "up" always
                     // increases — otherwise, in panel space, the controls land
                     // on the wrong edge and invert when the device is turned.
+                    // An edge slide in flight: the lamp follows the finger
+                    // instead of jumping when it lifts. You are adjusting a
+                    // light you are looking at — waiting for the release means
+                    // aiming in the dark and correcting afterwards.
+                    //
+                    // Only the edges scrub. The mid-screen gestures below are
+                    // decisions (leave the manga, rotate, raise the sheet) and
+                    // a decision must not fire halfway through the gesture that
+                    // makes it.
+                    Ok(UiEvent::Drag { x0, y0, x1, y1 }) => {
+                        let Some((lamp, delta)) =
+                            reader_edge_slide(x0, y0, x1, y1, panel.width, panel.height, rotation)
+                        else {
+                            continue;
+                        };
+                        let Some(lights) = self.lights.as_mut() else {
+                            continue;
+                        };
+                        // The level this drag started from. The delta is always
+                        // measured from the finger's start, so applying it to a
+                        // fixed base is idempotent: reports arriving faster than
+                        // the panel repaints cost resolution, never runaway.
+                        let base = *slide_base.get_or_insert_with(|| match lamp {
+                            EdgeLamp::Brightness => lights.brightness(),
+                            EdgeLamp::Warmth => lights.warmth(),
+                        });
+                        let new = (base as i32 + delta).clamp(0, 100) as u8;
+                        let banner = match lamp {
+                            EdgeLamp::Brightness => {
+                                if new == lights.brightness() {
+                                    continue;
+                                }
+                                lights.set_brightness(new);
+                                format!("Brightness {new}%")
+                            }
+                            EdgeLamp::Warmth => {
+                                if new == lights.warmth() {
+                                    continue;
+                                }
+                                lights.set_warmth(new);
+                                format!("Night light {new}%")
+                            }
+                        };
+                        reader.show_banner(&banner)?;
+                    }
                     Ok(UiEvent::Swipe { x0, y0, x1, y1 }) => {
+                        let slid =
+                            reader_edge_slide(x0, y0, x1, y1, panel.width, panel.height, rotation);
+                        // The finger is up: the next gesture starts from
+                        // whatever this one left behind.
+                        let base = slide_base.take();
                         let (rx0, ry0) =
                             layout::map_reader_tap(x0, y0, panel.width, panel.height, rotation);
                         let (rx1, ry1) =
                             layout::map_reader_tap(x1, y1, panel.width, panel.height, rotation);
-                        let (reading_w, reading_h) = if rotation % 180 == 90 {
-                            (panel.height, panel.width)
+                        let reading_h = if rotation % 180 == 90 {
+                            panel.width
                         } else {
-                            (panel.width, panel.height)
+                            panel.height
                         };
-                        let edge = (reading_w / 8).max(1);
-                        let on_right = rx0 >= reading_w - edge && rx1 >= reading_w - edge;
-                        let on_left = rx0 < edge && rx1 < edge;
-                        if !on_right && !on_left {
-                            // Mid-screen gestures: swipe down to leave the manga,
-                            // swipe up to rotate 90° clockwise — for reading on
-                            // your side in bed. Both demand deliberate travel (a
-                            // quarter of the reading height): a sloppy page-turn
-                            // tap drifting past the 30px slop must never exit,
-                            // and certainly never rotate the whole reader.
-                            let min_travel = (reading_h / 4).max(1);
-                            let vertical = ry0.abs_diff(ry1) > rx0.abs_diff(rx1);
-                            // An up-swipe STARTING in the bottom eighth of the
-                            // reading frame opens the controls sheet — distinct
-                            // from the mid-screen rotate gesture below, which
-                            // starts higher up. An eighth of travel is enough:
-                            // it's a flick off the bezel.
-                            let sheet_band = reading_h.saturating_sub((reading_h / 8).max(1));
-                            if ry0 > ry1
-                                && vertical
-                                && ry0 > sheet_band
-                                && ry0 - ry1 >= (reading_h / 8).max(1)
-                            {
-                                sheet_open = true;
-                                show_controls_sheet(
-                                    &mut reader,
-                                    &panel,
-                                    rotation,
-                                    rotation_locked,
-                                    self.auto_rotate_spreads,
-                                )?;
-                                continue;
-                            }
-                            if ry1 > ry0 && vertical && ry1 - ry0 >= min_travel {
-                                break;
-                            }
-                            if ry0 > ry1 && vertical && ry0 - ry1 >= min_travel {
-                                rotate_reader_90(
-                                    &mut reader,
-                                    &mut rotation,
-                                    self.settings_dir.as_deref(),
-                                    rotation_locked,
-                                )?;
-                                self.reader_rotation = rotation;
+                        if slid.is_none() {
+                            // Mid-screen gestures, by the rules both readers
+                            // share (classify_reader_swipe): up from the lower
+                            // page opens the controls, down leaves the manga,
+                            // a long swipe up from higher on the page turns
+                            // the reader 90° — for reading on your side in bed.
+                            match classify_reader_swipe(rx0, ry0, rx1, ry1, reading_h) {
+                                Some(ReaderSwipe::Menu) => {
+                                    sheet_open = true;
+                                    show_controls_sheet(
+                                        &mut reader,
+                                        &panel,
+                                        rotation,
+                                        rotation_locked,
+                                        self.auto_rotate_spreads,
+                                    )?;
+                                }
+                                Some(ReaderSwipe::Close) => break,
+                                Some(ReaderSwipe::Rotate) => {
+                                    rotate_reader_90(
+                                        &mut reader,
+                                        &mut rotation,
+                                        self.settings_dir.as_deref(),
+                                        rotation_locked,
+                                    )?;
+                                    self.reader_rotation = rotation;
+                                }
+                                None => {}
                             }
                             continue;
                         }
+                        let (lamp, delta) = slid.expect("checked above");
                         let Some(lights) = self.lights.as_mut() else {
                             continue;
                         };
-                        // Sliding up (in the reading frame) increases; the full
-                        // reading height is the full 0–100 range.
-                        let delta =
-                            ((ry0 as i64 - ry1 as i64) * 100 / reading_h.max(1) as i64) as i32;
-                        if delta == 0 {
-                            continue;
-                        }
-                        let banner = if on_right {
-                            let new = (lights.brightness() as i32 + delta).clamp(0, 100) as u8;
-                            lights.set_brightness(new);
-                            format!("Brightness {new}%")
-                        } else {
-                            let new = (lights.warmth() as i32 + delta).clamp(0, 100) as u8;
-                            lights.set_warmth(new);
-                            format!("Night light {new}%")
+                        // Land on the exact level. The base is where the drag
+                        // began — the same one every in-flight report used — so
+                        // the release agrees with the last thing shown rather
+                        // than adding the whole delta a second time.
+                        let base = base.unwrap_or(match lamp {
+                            EdgeLamp::Brightness => lights.brightness(),
+                            EdgeLamp::Warmth => lights.warmth(),
+                        });
+                        let new = (base as i32 + delta).clamp(0, 100) as u8;
+                        // The finger is up: whatever the throttle held back
+                        // goes to the lamp now, and is saved once.
+                        let banner = match lamp {
+                            EdgeLamp::Brightness => {
+                                if new == lights.brightness() {
+                                    lights.settle();
+                                    continue;
+                                }
+                                lights.set_brightness(new);
+                                lights.settle();
+                                format!("Brightness {new}%")
+                            }
+                            EdgeLamp::Warmth => {
+                                if new == lights.warmth() {
+                                    lights.settle();
+                                    continue;
+                                }
+                                lights.set_warmth(new);
+                                lights.settle();
+                                format!("Night light {new}%")
+                            }
                         };
                         reader.show_banner(&banner)?;
                     }
                     // Press-and-hold zooms into the comic frame under the finger
                     // (KOReader's panel zoom); holding again leaves zoom. While
                     // zoomed, taps step frames and a centre tap also exits.
+                    // The manga reader acts on the LongPress at lift, as before.
+                    Ok(UiEvent::Hold { .. } | UiEvent::Text { .. }) => {}
+                    // Esc on the desktop keyboard leaves the manga, as the
+                    // middle tap zone does.
+                    Ok(UiEvent::Key {
+                        key: gideon_device::DeskKey::Escape,
+                        ..
+                    }) => break,
+                    // The desktop reader's own mouse and keyboard handling is
+                    // phase 2 of the desktop layout; until then these do
+                    // nothing here.
+                    Ok(
+                        UiEvent::Key { .. }
+                        | UiEvent::Hover { .. }
+                        | UiEvent::ContextClick { .. }
+                        | UiEvent::Scroll { .. }
+                        | UiEvent::Appearance { .. }
+                        | UiEvent::Imported { .. },
+                    ) => {}
                     Ok(UiEvent::LongPress { x, y }) => {
                         if reader.panel_zoom_active() {
                             reader.exit_panel_zoom()?;
@@ -4071,7 +7450,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             continue;
                         }
                         // Save the reading position before the power goes
-                        // down — a dead battery must not lose it.
+                        // down — a dead battery must not lose it. The lamp
+                        // level too, if an adjustment is still settling.
+                        settle_lights(&mut self.lights);
                         reader.save_progress(&mut store, key);
                         store.merge_save(&progress_file)?;
                         // …and get it off the device while there's still a
@@ -4170,6 +7551,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                             &self.gateway,
                             &self.library_dir,
                             &self.index_guard,
+                            &self.metadata,
                             self.settings_dir.as_deref(),
                         );
                         // Anything the pre-sleep flush couldn't send goes out
@@ -4444,6 +7826,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     fn show_status_mode(&mut self, lines: &[&str], mode: RefreshMode) -> Result<()> {
         let page = compose_status(&self.layout, lines);
+        if self.desk.is_some() {
+            return self.present_desk_content(Some(RgbPage::from_gray(&page)), mode);
+        }
         let page = rotate_for_panel(page, self.reader_rotation);
         self.display.blit(&page, 0)?;
         self.display.flush(mode)?;
@@ -4451,6 +7836,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     fn render_current(&mut self, mode: RefreshMode) -> Result<()> {
+        if self.desk.is_some() {
+            return self.render_desk(mode);
+        }
         // Menus are composed in reading orientation (the layout was built
         // on the rotated dims) and rotated into the panel just before the
         // blit, mirroring the reader's own pipeline.
@@ -4465,6 +7853,19 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         // refresh mode passes through: the MTK driver has a non-flashing
         // color waveform (GLRC16) for partials, so shelf page flips don't
         // have to flash.
+        if self.sheet.is_some() {
+            // Compose the screen underneath, then layer the sheet on it. The
+            // sheet is opaque, so nothing below needs its own repaint.
+            let canvas = self.compose_final()?;
+            let canvas = if rotation == 0 {
+                canvas
+            } else {
+                rotate_page_rgb(&canvas, rotation)
+            };
+            self.display.blit_rgb(&canvas, 0)?;
+            self.display.flush(mode)?;
+            return Ok(());
+        }
         if let Some(page) = self.compose_color_current()? {
             let page = if rotation == 0 {
                 page
@@ -4503,14 +7904,59 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if matches!(self.stack.last(), Some(Screen::Stats)) {
             return Ok(Some(self.compose_stats()));
         }
+        if matches!(self.stack.last(), Some(Screen::Settings)) {
+            return Ok(Some(self.compose_settings()));
+        }
+        if matches!(self.stack.last(), Some(Screen::Storage)) {
+            return Ok(Some(self.compose_storage()));
+        }
         if matches!(self.stack.last(), Some(Screen::Home)) {
-            let rows = HOME_ROWS.len() + usize::from(self.home_offline);
-            let mut canvas = RgbPage::from_gray(&self.compose_current()?);
-            // No band (nothing read yet, or no room) means the plain menu is
-            // all there is — fall back to the grayscale path so Home does not
-            // pay for a colour refresh it makes no use of.
-            if self.compose_home_band(&mut canvas, rows).is_none() {
-                return Ok(None);
+            return Ok(Some(self.compose_discover()));
+        }
+        if matches!(self.stack.last(), Some(Screen::BookReader { .. })) {
+            return self.compose_highlighted_page();
+        }
+        match self.stack.last() {
+            Some(Screen::BookResults {
+                query,
+                feed,
+                page,
+                error,
+            }) => {
+                return Ok(Some(
+                    self.paint_book_results(query, feed, *page, error.as_deref())
+                        .into_rgb(),
+                ))
+            }
+            Some(Screen::BookSearch {
+                title,
+                search,
+                query,
+                recent,
+            }) if gideon_sources::archive::is_archive_search(search) => {
+                return Ok(Some(
+                    self.paint_book_search(title, search, query, recent)
+                        .into_rgb(),
+                ))
+            }
+            _ => {}
+        }
+        if let Some(Screen::BookShelf { books, page }) = self.stack.last() {
+            // Like the shelf: a root destination draws its nav bar in RGB.
+            let l = &self.layout;
+            let mut canvas = RgbPage::from_gray(&self.compose_book_shelf(books, *page));
+            if self.screen_has_nav() {
+                let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
+                widgets::draw_nav_bar(
+                    &mut canvas,
+                    0,
+                    l.height.saturating_sub(l.nav_h),
+                    l.width,
+                    l.nav_h,
+                    &self.nav_items(),
+                    l.text_px,
+                    &theme,
+                );
             }
             return Ok(Some(canvas));
         }
@@ -4524,14 +7970,35 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let shelf = self.shelf_layout();
         let capacity = shelf.capacity().max(1);
         let visible = || items.iter().skip(page * capacity).take(capacity);
-        if !visible().any(|c| self.cover_path(c.cover_entry()).exists()) {
+        // The shelf takes the colour path when a cover would show it, and also
+        // whenever it is a top-level destination — the nav bar is drawn in RGB,
+        // and without it the shelf loses every route off the screen.
+        let nav = self.screen_has_nav();
+        if !nav && !visible().any(|c| self.cover_path(c.cover_entry()).exists()) {
             return Ok(None);
         }
         let page_count = items.len().div_ceil(capacity).max(1);
-        let chrome = compose_chrome(l, "Library", *page, page_count);
+        // A screen with the nav bar must not also put paging buttons in the
+        // bottom strip — they land underneath the tabs. Paging lives in the
+        // title bar's "‹ 2/3 ›" instead (see `title_pager_zones`).
+        let mut chrome = compose_chrome_paged(l, "", *page, page_count, !nav, 0, !nav);
+        draw_library_tabs(&mut chrome, l, LibraryTab::Manga);
         let grid = compose_shelf_rgb(&self.shelf_entries_for_page(items, *page, &shelf), &shelf);
         let mut canvas = RgbPage::from_gray(&chrome);
         copy_into_rgb(&mut canvas, &grid, 0, l.content_top());
+        if nav {
+            let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
+            widgets::draw_nav_bar(
+                &mut canvas,
+                0,
+                l.height.saturating_sub(l.nav_h),
+                l.width,
+                l.nav_h,
+                &self.nav_items(),
+                l.text_px,
+                &theme,
+            );
+        }
         Ok(Some(canvas))
     }
 
@@ -4544,110 +8011,53 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     ///
     /// The stats are derived from THIS profile's progress store, so switching
     /// profiles shows that reader's numbers rather than the device's.
+    /// The Today screen: what you have read, and what you were reading.
+    ///
+    /// This is the design's landing screen — stat tiles across the top, the
+    /// activity heatmap under them, the chapter you were on, and the nav bar
+    /// along the bottom. Composed in RGB because the heatmap is a colour ramp
+    /// and the nav indicator a colour block; on a panel with no colour filter
+    /// both collapse to their own greys, which is why every ramp is monotonic
+    /// in luma.
     fn compose_stats(&self) -> RgbPage {
         let l = &self.layout;
-        let stats = self.with_progress(|_, store| gideon_core::ReadingStats::from_store(store));
-        let palette = heatmap::Palette::from_setting(&self.load_settings().color_profile);
-
-        let mut canvas = RgbPage::from_gray(&compose_chrome(l, "Reading stats", 0, 1));
-        let mut gray = GrayPage::new_white(l.width, l.height);
-
-        // Four totals, two per row, so the labels have room at any panel width
-        // rather than being ellipsised into uselessness on the narrow ones.
-        let tiles = [
-            (
-                stats.current_streak.to_string(),
-                format!("day streak - best {}", stats.longest_streak),
-            ),
-            (
-                stats.chapters_finished.to_string(),
-                format!("chapters - {} series", stats.series_count),
-            ),
-            (stats.pages_read.to_string(), "pages read".to_string()),
-            (stats.active_days.to_string(), "days read".to_string()),
-        ];
-        let col_w = (l.width - l.pad * 2) / 2;
-        let tile_h = l.row_h;
-        let mut y = l.content_top() + l.pad;
-        for (i, (value, label)) in tiles.iter().enumerate() {
-            let x = l.pad + (i as u32 % 2) * col_w;
-            if i % 2 == 0 && i > 0 {
-                y += tile_h;
-            }
-            draw_text(&mut gray, x, y, l.text_px * 1.15, value, col_w, true);
-            draw_text(
-                &mut gray,
-                x,
-                y + (l.text_px * 1.3) as u32,
-                l.text_px * 0.62,
-                label,
-                col_w,
-                false,
-            );
-        }
-        y += tile_h + l.pad;
-
-        draw_text(
-            &mut gray,
-            l.pad,
-            y,
-            l.text_px * 0.62,
-            "READING ACTIVITY",
-            l.width - l.pad * 2,
-            true,
-        );
-        y += (l.text_px * 0.95) as u32;
-
-        copy_gray_into_rgb(&mut canvas, &gray);
-
-        // Size the grid to the panel instead of hardcoding a cell, so this is
-        // right on a 1072-wide Clara as well as a 1264-wide Libra Colour.
-        let weeks = STATS_HEATMAP_WEEKS;
-        let layout = heatmap::HeatmapLayout::fit(l.pad, y, weeks, l.width - l.pad * 2, 6);
-        heatmap::draw_heatmap(
-            &mut canvas,
-            &layout,
-            &stats.heatmap(weeks as usize),
-            &palette,
-        );
-        canvas
-    }
-
-    /// Home's data band: the reading totals and the activity heatmap, drawn
-    /// in the space below the menu rows.
-    ///
-    /// The menu keeps every row index it has always had — the band lives
-    /// strictly *below* the last row, so taps, row geometry and the tests
-    /// that depend on them are untouched. On a 1264x1680 Libra Colour the
-    /// seven rows fill 816px of 1680, so this is otherwise dead panel.
-    ///
-    /// Returns `None` when there is nothing to say (no reading recorded yet)
-    /// or no room to say it, so a fresh device shows the plain menu rather
-    /// than a band of zeroes.
-    fn compose_home_band(&self, canvas: &mut RgbPage, first_free_row: usize) -> Option<()> {
-        let l = &self.layout;
-        let top = l.row_top(first_free_row) + l.pad;
-        let bottom = l.height.saturating_sub(l.nav_h);
-        if bottom.saturating_sub(top) < l.row_h * 2 {
-            return None;
-        }
-        let stats = self.with_progress(|_, store| gideon_core::ReadingStats::from_store(store));
-        if stats.chapters_tracked == 0 {
-            return None;
-        }
-        let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
+        let settings = self.load_settings();
+        let stats = self.reading_stats();
+        let theme = widgets::Theme::from_setting(&settings.color_profile);
+        let palette = heatmap::Palette::from_setting(&settings.color_profile);
         let inner = l.width.saturating_sub(l.pad * 2);
 
-        // A separator sets the band apart from the tappable rows above it, so
-        // nothing here reads as another menu entry.
-        fill_rect_rgb(canvas, l.pad, top, inner, 1, [0x55, 0x55, 0x55]);
+        // Today is the landing screen, so it carries what Home's title bar
+        // used to: version, profile, battery, and the power / bell / Bluetooth
+        // status icons. Those belong wherever the device opens, not buried a
+        // level down.
+        let title = home_title(
+            env!("CARGO_PKG_VERSION"),
+            &self.active_profile,
+            self.battery_now(),
+        );
+        let mut chrome = compose_chrome_opts(l, &title, 0, 1, false);
+        draw_power_icon(&mut chrome, l);
+        let mut slot = 1;
+        if !crate::sync::cached_sends(&self.library_dir).is_empty() {
+            draw_bell_icon(&mut chrome, l, slot);
+            slot += 1;
+        }
+        if self.input.bluetooth_connected() {
+            draw_bluetooth_icon(&mut chrome, l, slot);
+        }
+        let mut canvas = RgbPage::from_gray(&chrome);
+        let mut y = l.content_top() + l.pad;
 
-        let tiles_y = top + l.pad;
-        let tile_h = l.row_h;
+        // The totals the web dashboard derives from Supabase — here they come
+        // off the device's own progress store, so they are right offline.
+        // Two rows tall: a tile stacks a value, a label and a qualifier,
+        // and a single row height clips the bottom two away.
+        let tile_h = l.row_h * 2;
         widgets::draw_stat_tiles(
-            canvas,
+            &mut canvas,
             l.pad,
-            tiles_y,
+            y,
             inner,
             tile_h,
             &[
@@ -4663,31 +8073,455 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 },
                 widgets::StatTile {
                     value: &stats.pages_read.to_string(),
-                    label: "pages",
+                    label: "pages read",
                     sub: &format!("{} days", stats.active_days),
                 },
             ],
             l.text_px,
             &theme,
         );
+        y += tile_h + l.pad;
 
-        // Fit the heatmap to whatever is left rather than a fixed cell size,
-        // so this is right on a 1072-wide Clara as well as a Libra Colour.
-        let grid_y = tiles_y + tile_h + l.pad;
-        if bottom.saturating_sub(grid_y) < l.row_h {
-            return Some(());
+        // The chart needs saying what it is. Unlabelled, a block of coloured
+        // squares is decoration; with a header and a key it is a chart, and
+        // the same header style the settings groups use ties it to the rest
+        // of the interface.
+        let head_h = l.row_h * 2 / 3;
+        let calendar = settings.stats_view == "calendar";
+        let heading = if calendar {
+            let (year, month, _) = gideon_core::stats::civil_from_days(stats.today);
+            format!("{} {year}", month_name(month))
+        } else {
+            format!("Reading activity — last {STATS_HEATMAP_WEEKS} weeks")
+        };
+        widgets::draw_section_header(
+            &mut canvas,
+            l.pad,
+            y,
+            inner,
+            head_h,
+            &heading,
+            l.text_px,
+            &theme,
+        );
+        y += head_h + l.pad / 2;
+        if calendar {
+            let month = month_of(stats.today);
+            let cal = calendar::CalendarLayout::fit(l.pad, y, inner, self.calendar_height(), month);
+            let spans = stats.spans(
+                month.first_cell,
+                month.first_cell + i64::from(month.weeks()) * 7,
+            );
+            let spans: Vec<calendar::Span> = spans
+                .iter()
+                .map(|s| calendar::Span {
+                    series: &s.series,
+                    start_day: s.start_day,
+                    end_day: s.end_day,
+                })
+                .collect();
+            calendar::draw_calendar(
+                &mut canvas,
+                &cal,
+                month,
+                &spans,
+                stats.today,
+                l.text_px,
+                &theme,
+            );
+        } else {
+            let weeks = STATS_HEATMAP_WEEKS;
+            let grid = heatmap::HeatmapLayout::fit(l.pad, y, weeks, inner, 6);
+            heatmap::draw_heatmap(&mut canvas, &grid, &stats.heatmap(weeks as usize), &palette);
+            self.draw_heatmap_key(&mut canvas, y + grid.height() + l.pad, &palette);
         }
-        let weeks = STATS_HEATMAP_WEEKS;
-        let layout = heatmap::HeatmapLayout::fit(l.pad, grid_y, weeks, inner, 6);
-        if grid_y + layout.height() <= bottom {
-            heatmap::draw_heatmap(
+        y = self.continue_card_top();
+
+        // Continue: the chapter a tap resumes. Omitted on a fresh device
+        // rather than drawn as an empty card.
+        let nav_top = l.height.saturating_sub(l.nav_h);
+        if let Some((title, chapter, pct)) = self.continue_card() {
+            if nav_top.saturating_sub(y) >= self.continue_card_height() {
+                let mut gray = GrayPage::new_white(l.width, l.height);
+                draw_text(
+                    &mut gray,
+                    l.pad,
+                    y,
+                    l.text_px * 0.6,
+                    "CONTINUE",
+                    inner,
+                    true,
+                );
+                draw_text(
+                    &mut gray,
+                    l.pad,
+                    y + (l.text_px * 0.9) as u32,
+                    l.text_px * 1.1,
+                    &title,
+                    inner,
+                    true,
+                );
+                draw_text(
+                    &mut gray,
+                    l.pad,
+                    y + (l.text_px * 2.4) as u32,
+                    l.text_px * 0.75,
+                    &chapter,
+                    inner,
+                    false,
+                );
+                copy_gray_into_rgb(&mut canvas, &gray);
+                let bar_y = y + (l.text_px * 3.4) as u32;
+                fill_rect_rgb(&mut canvas, l.pad, bar_y, inner, 8, [0xCC, 0xCC, 0xCC]);
+                let filled = (inner as f32 * pct.clamp(0.0, 1.0)) as u32;
+                fill_rect_rgb(&mut canvas, l.pad, bar_y, filled, 8, theme.bar);
+            }
+        }
+
+        // What is on the device and still unread. Today used to end here with
+        // a third of the panel blank, which on a screen whose whole job is
+        // "what should I read next" was the one question it declined to
+        // answer.
+        // The calendar fills the space the waiting list would use, and it
+        // already says which series have been in your hands lately.
+        let waiting = if calendar {
+            Vec::new()
+        } else {
+            self.waiting_rows()
+        };
+        if !waiting.is_empty() {
+            let mut wy = self.waiting_top();
+            widgets::draw_section_header(
+                &mut canvas,
+                l.pad,
+                wy,
+                inner,
+                head_h,
+                "Waiting for you",
+                l.text_px,
+                &theme,
+            );
+            wy += head_h + l.pad;
+            let mut layer = GrayPage::new_white(l.width, l.height);
+            for row in &waiting {
+                let (title, count) = match row {
+                    WaitingRow::Manga(card, unread) => (card.title(), format!("{unread} unread")),
+                    WaitingRow::Book(book) => (book.title.clone(), "book".to_string()),
+                };
+                let cw = measure_text(l.text_px * 0.72, &count, false);
+                let ty = wy + l.row_h.saturating_sub(l.text_px as u32) / 2;
+                draw_text(
+                    &mut layer,
+                    l.pad,
+                    ty,
+                    l.text_px * 0.85,
+                    &title,
+                    inner.saturating_sub(cw + l.pad),
+                    true,
+                );
+                draw_text(
+                    &mut layer,
+                    l.width.saturating_sub(l.pad + cw),
+                    ty,
+                    l.text_px * 0.72,
+                    &count,
+                    cw,
+                    false,
+                );
+                wy += l.row_h;
+                if wy < nav_top {
+                    fill_rect_rgb(&mut canvas, l.pad, wy, inner, 1, [0xDD, 0xDD, 0xDD]);
+                }
+            }
+            copy_gray_into_rgb(&mut canvas, &layer);
+        }
+
+        // The nav bar the whole design is built around.
+        widgets::draw_nav_bar(
+            &mut canvas,
+            0,
+            nav_top,
+            l.width,
+            l.nav_h,
+            &self.nav_items(),
+            l.text_px,
+            &theme,
+        );
+        canvas
+    }
+
+    /// The series and chapter a Continue tap resumes, with its progress: the
+    /// most recently read chapter anywhere in the library.
+    /// The heatmap's key: "Less" ▢▢▢▢▢ "More", drawn at `y`, right-aligned
+    /// under the grid. Without it the ramp is five arbitrary shades — and the
+    /// levels are relative to this reader, which the key is the only place
+    /// that admits.
+    fn draw_heatmap_key(&self, canvas: &mut RgbPage, y: u32, palette: &heatmap::Palette) {
+        let l = &self.layout;
+        let cell = (l.text_px * 0.5) as u32;
+        let gap = cell / 3;
+        let px = l.text_px * 0.6;
+        let strip = 5 * cell + 4 * gap;
+        let more_w = measure_text(px, "More", false);
+        let less_w = measure_text(px, "Less", false);
+        let right = l.width.saturating_sub(l.pad);
+        let strip_x = right.saturating_sub(more_w + gap * 2 + strip);
+        let text_y = y + cell.saturating_sub(px as u32) / 2;
+
+        let mut layer = GrayPage::new_white(l.width, l.height);
+        draw_text(
+            &mut layer,
+            strip_x.saturating_sub(less_w + gap * 2),
+            text_y,
+            px,
+            "Less",
+            less_w,
+            false,
+        );
+        draw_text(
+            &mut layer,
+            right - more_w,
+            text_y,
+            px,
+            "More",
+            more_w,
+            false,
+        );
+        copy_gray_into_rgb(canvas, &layer);
+        for (i, step) in palette.steps.iter().enumerate() {
+            fill_rect_rgb(
                 canvas,
-                &layout,
-                &stats.heatmap(weeks as usize),
-                &heatmap::Palette::from_setting(&self.load_settings().color_profile),
+                strip_x + i as u32 * (cell + gap),
+                y,
+                cell,
+                cell,
+                *step,
             );
         }
-        Some(())
+    }
+
+    /// Top of the Continue card on Today, and the bottom of the area it can
+    /// use. Shared with `compose_stats` so what is drawn is what is tapped —
+    /// the card was drawn for a week before anything would open it.
+    /// How tall the month calendar is drawn: everything between the chart
+    /// heading and the Continue card.
+    ///
+    /// It is taller than the heatmap on purpose — a month of bars carrying
+    /// titles needs the room, and it is why the calendar view drops the
+    /// "waiting for you" list and keeps only the Continue card.
+    fn calendar_height(&self) -> u32 {
+        let l = &self.layout;
+        let head_h = l.row_h * 2 / 3;
+        let top = l.content_top() + l.pad + l.row_h * 2 + l.pad + head_h + l.pad / 2;
+        let bottom = l
+            .nav_top()
+            .saturating_sub(self.continue_card_height() + l.pad * 2);
+        bottom.saturating_sub(top)
+    }
+
+    /// Whether Today is showing the month calendar rather than the heatmap.
+    fn stats_is_calendar(&self) -> bool {
+        self.load_settings().stats_view == "calendar"
+    }
+
+    fn continue_card_top(&self) -> u32 {
+        let l = &self.layout;
+        let grid = heatmap::HeatmapLayout::fit(
+            l.pad,
+            0,
+            STATS_HEATMAP_WEEKS,
+            l.width.saturating_sub(l.pad * 2),
+            6,
+        );
+        // tiles, then the chart heading, the chart, and (for the heatmap)
+        // its key.
+        let head_h = l.row_h * 2 / 3;
+        let top = l.content_top() + l.pad + l.row_h * 2 + l.pad + head_h + l.pad / 2;
+        if self.stats_is_calendar() {
+            // The calendar runs right down to the Continue card.
+            return top + self.calendar_height() + l.pad;
+        }
+        let key_h = (l.text_px * 0.5) as u32;
+        top + grid.height() + l.pad + key_h + l.pad * 2
+    }
+
+    /// How tall the Continue card is: eyebrow, title, chapter line, bar.
+    fn continue_card_height(&self) -> u32 {
+        (self.layout.text_px * 3.8) as u32
+    }
+
+    /// Whether a tap at `y` on Today lands on the Continue card.
+    fn continue_card_hit(&self, y: u32) -> bool {
+        let top = self.continue_card_top();
+        let bottom = (top + self.continue_card_height()).min(self.layout.nav_top());
+        // Measured against the card's own height, not an unrelated two rows:
+        // the calendar view leaves it exactly the room it needs and no more.
+        self.layout.nav_top().saturating_sub(top) >= self.continue_card_height()
+            && y >= top
+            && y < bottom
+    }
+
+    /// Top of the "waiting for you" list: below the Continue card when there
+    /// is one, in its place when there is not.
+    fn waiting_top(&self) -> u32 {
+        let top = self.continue_card_top();
+        if self.continue_card().is_some() {
+            top + self.continue_card_height() + self.layout.pad
+        } else {
+            top
+        }
+    }
+
+    /// The series with downloaded chapters still unread, most recently read
+    /// first, and how many each has waiting. Today's bottom third was empty
+    /// while this — the answer to "what do I have on the device to read" —
+    /// was only derivable by walking the library screen row by row.
+    fn waiting_rows(&self) -> Vec<WaitingRow> {
+        let mut rows = self.waiting_rows_all();
+        rows.truncate(self.waiting_capacity());
+        rows
+    }
+
+    /// Every waiting row, most recently read first (the desktop's Today
+    /// fits as many as its column holds).
+    fn waiting_rows_all(&self) -> Vec<WaitingRow> {
+        let entries = Library::new(&self.library_dir).scan().unwrap_or_default();
+        let cards = group_library(entries);
+        let mut rows: Vec<(WaitingRow, u64)> = self.with_progress(|_, store| {
+            cards
+                .into_iter()
+                .filter_map(|card| {
+                    let unread = card
+                        .chapters
+                        .iter()
+                        .filter(|c| !store.get(&c.relative_path).is_some_and(|p| p.is_finished()))
+                        .count();
+                    let when = card.latest_read_at(store);
+                    (unread > 0).then_some((WaitingRow::Manga(card, unread), when))
+                })
+                .collect()
+        });
+        // Books are on the same list: one not finished is waiting too.
+        let places = gideon_core::BookPlaces::load(&self.books_dir);
+        for book in gideon_core::books::scan(&self.books_dir).unwrap_or_default() {
+            let place = places.get(&book.relative_path);
+            let finished = place.is_some_and(|p| p.is_finished());
+            if book.format == "epub" && !finished {
+                let when = place.map(|p| p.updated_at).unwrap_or(0);
+                rows.push((WaitingRow::Book(book), when));
+            }
+        }
+        // Most recently read first; a series never opened sorts last but
+        // still shows — it is exactly what a reader is looking for here.
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.title().cmp(&b.0.title())));
+        rows.into_iter().map(|(r, _)| r).collect()
+    }
+
+    /// The waiting-list series a tap at `y` lands on, if any. Walks the same
+    /// geometry the compositor draws, one row at a time.
+    fn waiting_row_at(&self, y: u32) -> Option<WaitingRow> {
+        let l = &self.layout;
+        let head_h = l.row_h * 2 / 3;
+        let top = self.waiting_top() + head_h + l.pad;
+        if y < top {
+            return None;
+        }
+        let index = ((y - top) / l.row_h.max(1)) as usize;
+        self.waiting_rows().into_iter().nth(index)
+    }
+
+    /// How many waiting rows fit between the Continue card and the nav bar.
+    fn waiting_capacity(&self) -> usize {
+        let l = &self.layout;
+        let head_h = l.row_h * 2 / 3;
+        let room = l
+            .nav_top()
+            .saturating_sub(self.waiting_top() + head_h + l.pad);
+        (room / l.row_h.max(1)) as usize
+    }
+
+    /// The series the Continue card names: the most recently read one.
+    fn continue_series_card(&self) -> Option<SeriesCard> {
+        let cards = group_library(Library::new(&self.library_dir).scan().ok()?);
+        self.with_progress(|_, store| {
+            cards
+                .iter()
+                .filter(|c| c.latest_read_at(store) > 0)
+                .max_by_key(|c| c.latest_read_at(store))
+                .cloned()
+        })
+    }
+
+    /// The book last read in gideon's reader, with its place.
+    fn continue_book(&self) -> Option<(gideon_core::Book, gideon_core::BookPlace)> {
+        let places = gideon_core::BookPlaces::load(&self.books_dir);
+        let (key, place) = places
+            .places
+            .iter()
+            .filter(|(_, p)| p.updated_at > 0)
+            .max_by_key(|(_, p)| p.updated_at)?;
+        let book = gideon_core::books::scan(&self.books_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|b| b.relative_path == *key)?;
+        Some((book, *place))
+    }
+
+    /// What Continue resumes: whichever of the last manga and the last book
+    /// was in your hands more recently. Picking the device up to carry on a
+    /// novel and being offered a manga would be the screen lying.
+    fn continue_target(&self) -> Option<ContinueTarget> {
+        let manga = self.continue_series_card();
+        let manga_at = manga
+            .as_ref()
+            .map(|c| self.with_progress(|_, store| c.latest_read_at(store)))
+            .unwrap_or(0);
+        let book = self.continue_book();
+        let book_at = book.as_ref().map(|(_, p)| p.updated_at).unwrap_or(0);
+        match (manga, book) {
+            (Some(card), Some((book, place))) => Some(if manga_at >= book_at {
+                ContinueTarget::Manga(card)
+            } else {
+                ContinueTarget::Book(book, place)
+            }),
+            (Some(card), None) => Some(ContinueTarget::Manga(card)),
+            (None, Some((book, place))) => Some(ContinueTarget::Book(book, place)),
+            (None, None) => None,
+        }
+    }
+
+    fn continue_card(&self) -> Option<(String, String, f32)> {
+        match self.continue_target()? {
+            ContinueTarget::Book(book, place) => {
+                let total = place.chapters.max(place.chapter + 1);
+                let pct = place.chapter as f32 / total as f32;
+                let where_at = match &book.author {
+                    Some(a) => format!("{a} — chapter {} of {total}", place.chapter + 1),
+                    None => format!("chapter {} of {total}", place.chapter + 1),
+                };
+                Some((book.title, where_at, pct))
+            }
+            ContinueTarget::Manga(card) => self.continue_card_manga(&card),
+        }
+    }
+
+    fn continue_card_manga(&self, card: &SeriesCard) -> Option<(String, String, f32)> {
+        self.with_progress(|_, store| {
+            let entry = card.resume_chapter(store);
+            let progress = store.get(&entry.relative_path);
+            let pct = progress
+                .filter(|p| p.total_pages > 0)
+                .map(|p| (p.current_page + 1) as f32 / p.total_pages as f32)
+                .unwrap_or(0.0);
+            let label = chapter_label(&entry.relative_path);
+            let where_at = match progress {
+                Some(p) if p.total_pages > 0 => {
+                    format!("{label} — page {} of {}", p.current_page + 1, p.total_pages)
+                }
+                _ => label,
+            };
+            Some((card.title(), where_at, pct))
+        })
     }
 
     /// How many dense library rows fit on a page. Each row carries a cover
@@ -4715,7 +8549,18 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
         let index = gideon_core::SeriesIndex::load(&self.library_dir);
 
-        let mut canvas = RgbPage::from_gray(&compose_chrome(l, "Library", page, page_count));
+        // A top-level destination draws the nav bar in that strip, so the
+        // chrome must not also put a Back button there.
+        let nav = self.screen_has_nav();
+        let mut chrome = compose_chrome_paged(l, "", page, page_count, !nav, 0, !nav);
+        draw_library_tabs(&mut chrome, l, LibraryTab::Manga);
+        // The desktop's first launch lands on an empty managed library: say
+        // where manga goes, as the cover shelf does.
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
+        if items.is_empty() {
+            self.draw_empty_library_hint(&mut chrome);
+        }
+        let mut canvas = RgbPage::from_gray(&chrome);
         let row_h = self.list_row_height();
 
         self.with_progress(|app, store| {
@@ -4726,74 +8571,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 .enumerate()
             {
                 let y = l.content_top() + i as u32 * row_h;
-                let meta = card
-                    .series
-                    .as_deref()
-                    .and_then(|dir| index.get(dir))
-                    .and_then(|r| r.meta.as_ref());
-
-                let finished = card
-                    .chapters
-                    .iter()
-                    .filter(|c| store.get(&c.relative_path).is_some_and(|p| p.is_finished()))
-                    .count();
-                // Total prefers MyAnimeList's chapter count — what the series
-                // actually has — and falls back to what is on disk, so an
-                // un-looked-up series still reads honestly instead of
-                // claiming to be complete.
-                let total = meta
-                    .and_then(|m| m.total_chapters)
-                    .map(|t| t as usize)
-                    .unwrap_or(card.chapters.len())
-                    .max(finished);
-                let downloaded = card.chapters.len();
-                // "18 downloaded" alone does not answer the question you
-                // actually have in front of a library — how much of what is
-                // on the device is still waiting for you. Unread is the
-                // number that decides whether to open this series or another.
-                let unread = card
-                    .chapters
-                    .iter()
-                    .filter(|c| !store.get(&c.relative_path).is_some_and(|p| p.is_finished()))
-                    .count();
-                let genres = meta.map(|m| m.genres.join(" · ")).unwrap_or_default();
-                let when = card.latest_read_at(store);
-
-                let row = widgets::LibraryRow {
-                    title: &card.title(),
-                    score: meta.and_then(|m| m.score),
-                    status: meta.and_then(|m| m.status.as_deref()),
-                    genres: &genres,
-                    downloads: &if unread == 0 {
-                        format!("{downloaded} downloaded · all read")
-                    } else {
-                        format!("{downloaded} downloaded · {unread} unread")
-                    },
-                    when: &app.ago(when),
-                    read: &format!("{finished} / {total}"),
-                    pct: if total == 0 {
-                        0.0
-                    } else {
-                        finished as f32 / total as f32
-                    },
-                    // Three distinct states, which an Option chain quietly
-                    // collapsed into one: nothing read yet, a next chapter
-                    // waiting on disk, and read as far as what is downloaded.
-                    // The last is the common case mid-series and must not
-                    // read as "start reading".
-                    next: &match card.furthest_read(store) {
-                        None => "start reading".to_string(),
-                        Some(current) => match card.next_after(current) {
-                            // Just the chapter, not "Series — Chapter":
-                            // the row is already titled with the series, and
-                            // repeating it crowds out the part that matters.
-                            Some(next) => format!("next: {}", chapter_label(&next.relative_path)),
-                            None if finished >= total => "finished".to_string(),
-                            None => "caught up".to_string(),
-                        },
-                    },
-                    finished: finished > 0 && finished >= total,
-                };
+                let text = app.series_row_text(card, store, &index);
+                let row = text.row();
                 // Cover art first, then hand the row widget the space that
                 // is left. Decoding and caching stay here so the widget
                 // remains a pure drawing routine.
@@ -4801,7 +8580,12 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 let cover_h = row_h.saturating_sub(inset * 2);
                 let cover_w = cover_h * 2 / 3;
                 let thumb = app.shelf_cover(card.cover_entry(), (cover_w, cover_h), per_page);
-                blit_thumb(&mut canvas, &thumb, inset, y + inset, cover_w, cover_h);
+                blit_thumb(
+                    &mut canvas,
+                    &thumb,
+                    (inset, y + inset, cover_w, cover_h),
+                    app.desk_dark(),
+                );
 
                 let text_x = inset + cover_w + inset;
                 widgets::draw_library_row(
@@ -4828,7 +8612,97 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 }
             }
         });
+        if nav {
+            let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
+            widgets::draw_nav_bar(
+                &mut canvas,
+                0,
+                l.height.saturating_sub(l.nav_h),
+                l.width,
+                l.nav_h,
+                &self.nav_items(),
+                l.text_px,
+                &theme,
+            );
+        }
         canvas
+    }
+
+    /// What a library list row says about one series: shared by the Kobo
+    /// list and the desktop layout's list, so the two never disagree.
+    fn series_row_text(
+        &self,
+        card: &SeriesCard,
+        store: &ProgressStore,
+        index: &gideon_core::SeriesIndex,
+    ) -> SeriesRowText {
+        let meta = card
+            .series
+            .as_deref()
+            .and_then(|dir| index.get(dir))
+            .and_then(|r| r.meta.as_ref());
+
+        let finished = card
+            .chapters
+            .iter()
+            .filter(|c| store.get(&c.relative_path).is_some_and(|p| p.is_finished()))
+            .count();
+        // Total prefers MyAnimeList's chapter count — what the series
+        // actually has — and falls back to what is on disk, so an
+        // un-looked-up series still reads honestly instead of
+        // claiming to be complete.
+        let total = meta
+            .and_then(|m| m.total_chapters)
+            .map(|t| t as usize)
+            .unwrap_or(card.chapters.len())
+            .max(finished);
+        let downloaded = card.chapters.len();
+        // "18 downloaded" alone does not answer the question you
+        // actually have in front of a library — how much of what is
+        // on the device is still waiting for you. Unread is the
+        // number that decides whether to open this series or another.
+        let unread = card
+            .chapters
+            .iter()
+            .filter(|c| !store.get(&c.relative_path).is_some_and(|p| p.is_finished()))
+            .count();
+        let genres = meta.map(|m| m.genres.join(" · ")).unwrap_or_default();
+        let when = card.latest_read_at(store);
+        SeriesRowText {
+            title: card.title(),
+            score: meta.and_then(|m| m.score),
+            status: meta.and_then(|m| m.status.clone()),
+            genres,
+            downloads: if unread == 0 {
+                format!("{downloaded} downloaded · all read")
+            } else {
+                format!("{downloaded} downloaded · {unread} unread")
+            },
+            when: self.ago(when),
+            read: format!("{finished} / {total}"),
+            pct: if total == 0 {
+                0.0
+            } else {
+                finished as f32 / total as f32
+            },
+            // Three distinct states, which an Option chain quietly
+            // collapsed into one: nothing read yet, a next chapter
+            // waiting on disk, and read as far as what is downloaded.
+            // The last is the common case mid-series and must not
+            // read as "start reading".
+            next: match card.furthest_read(store) {
+                None => "start reading".to_string(),
+                Some(current) => match card.next_after(current) {
+                    // Just the chapter, not "Series — Chapter":
+                    // the row is already titled with the series, and
+                    // repeating it crowds out the part that matters.
+                    Some(next) => format!("next: {}", chapter_label(&next.relative_path)),
+                    None if finished >= total => "finished".to_string(),
+                    None => "caught up".to_string(),
+                },
+            },
+            finished: finished > 0 && finished >= total,
+        }
     }
 
     /// "3 days ago" for a unix timestamp, or an empty string when nothing
@@ -4838,11 +8712,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if at == 0 {
             return String::new();
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(at);
-        let secs = now.saturating_sub(at);
+        // The app's clock, not the wall clock: tests pin it, and a pinned
+        // frame must not change as real months pass.
+        let secs = (self.clock)().saturating_sub(at);
         match secs {
             s if s < 3600 => "just now".to_string(),
             s if s < 86_400 => format!("{}h ago", s / 3600),
@@ -4866,46 +8738,342 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         self.render_current(RefreshMode::Full)
     }
 
+    /// Settings, grouped under headings.
+    ///
+    /// A flat list of fourteen rows makes you read all of them to find one.
+    /// Grouping by what a setting is ABOUT — reading, the library, the
+    /// device, the account — means you look in one place. The groups also
+    /// say something true: the first two are yours alone, the third is the
+    /// hardware everyone sharing this Kobo shares.
+    /// Discover: the four ways to find something new, as a grid of cards.
+    ///
+    /// Four rows of a list left two thirds of the panel white and made each
+    /// choice look like a line item; four cards fill the screen, give every
+    /// destination a finger-sized target, and have room for the line of
+    /// explanation that says what each one actually does.
+    fn compose_discover(&self) -> RgbPage {
+        let l = &self.layout;
+        let theme = widgets::Theme::from_setting(&self.load_settings().color_profile);
+        // In the desktop window the device's status line (version, battery,
+        // power) means nothing: the heading is the page's name, and the
+        // window's own controls quit.
+        let title = if l.desk {
+            "Discover".to_string()
+        } else {
+            home_title(
+                env!("CARGO_PKG_VERSION"),
+                &self.active_profile,
+                self.battery_now(),
+            )
+        };
+        let mut chrome = compose_chrome_opts(l, &title, 0, 1, false);
+        // Status-icon row, right to left: power (slot 0), then a bell when the
+        // web has queued sends, then Bluetooth when a remote is connected.
+        if !l.desk {
+            draw_power_icon(&mut chrome, l);
+        }
+        let mut slot = 1;
+        if !crate::sync::cached_sends(&self.library_dir).is_empty() {
+            draw_bell_icon(&mut chrome, l, slot);
+            slot += 1;
+        }
+        if self.input.bluetooth_connected() {
+            draw_bluetooth_icon(&mut chrome, l, slot);
+        }
+        let mut canvas = RgbPage::from_gray(&chrome);
+
+        let cards = self.discover_cards();
+        let grid = self.discover_grid(cards.len());
+        for (i, (label, detail)) in cards.iter().enumerate() {
+            let (cx, cy, cw, ch) = grid.cell(i);
+            widgets::draw_tile(
+                &mut canvas,
+                cx,
+                cy,
+                cw,
+                ch,
+                &widgets::Tile {
+                    label: "",
+                    value: label,
+                    detail,
+                },
+                // The tile sets its value small against the row text; the
+                // desktop's row text is already small.
+                if l.desk { l.text_px * 1.35 } else { l.text_px },
+                &theme,
+            );
+        }
+
+        // What is installed, under the cards. It reads off disk, so it is
+        // the one thing on this screen that still says something useful with
+        // the radio off — and it answers "why is search finding nothing?"
+        // without making you open another screen to find out.
+        let head_h = l.row_h * 2 / 3;
+        let mut y = self.discover_sources_top();
+        let inner = l.width.saturating_sub(l.pad * 2);
+        if y + head_h + l.row_h / 2 <= l.nav_top() {
+            let sources = self.gateway.installed_sources().unwrap_or_default();
+            widgets::draw_section_header(
+                &mut canvas,
+                l.pad,
+                y,
+                inner,
+                head_h,
+                "Installed sources",
+                l.text_px,
+                &theme,
+            );
+            y += head_h + l.pad / 2;
+            let line_h = self.discover_source_line_h();
+            let mut layer = GrayPage::new_white(l.width, l.height);
+            if sources.is_empty() {
+                draw_text(
+                    &mut layer,
+                    l.pad,
+                    y,
+                    if l.desk {
+                        l.text_px * 0.95
+                    } else {
+                        l.text_px * 0.7
+                    },
+                    "None yet — Browse sources installs one.",
+                    inner,
+                    false,
+                );
+            } else {
+                for source in &sources {
+                    // The desktop lists them as rows (it scrolls, so all of
+                    // them): the name, a chevron, a hairline under each.
+                    if l.desk {
+                        let ty = y + line_h.saturating_sub(l.text_px as u32 + 4) / 2;
+                        draw_text(&mut layer, l.pad, ty, l.text_px, &source.name, inner, true);
+                        let cw = measure_text(l.text_px, "\u{203A}", false);
+                        draw_text(
+                            &mut layer,
+                            (l.pad + inner).saturating_sub(cw),
+                            ty,
+                            l.text_px,
+                            "\u{203A}",
+                            cw + 1,
+                            false,
+                        );
+                        hline(&mut layer, y + line_h - 1, 0xE3);
+                        y += line_h;
+                        continue;
+                    }
+                    if y + line_h > l.nav_top() {
+                        break;
+                    }
+                    draw_text(
+                        &mut layer,
+                        l.pad,
+                        y,
+                        if l.desk {
+                            l.text_px * 0.95
+                        } else {
+                            l.text_px * 0.7
+                        },
+                        &source.name,
+                        inner,
+                        false,
+                    );
+                    y += line_h;
+                }
+            }
+            copy_gray_into_rgb(&mut canvas, &layer);
+        }
+
+        widgets::draw_nav_bar(
+            &mut canvas,
+            0,
+            l.nav_top(),
+            l.width,
+            l.nav_h,
+            &self.nav_items(),
+            l.text_px,
+            &theme,
+        );
+        canvas
+    }
+
+    /// Top of Discover's installed-source strip: directly under the cards.
+    fn discover_sources_top(&self) -> u32 {
+        let cards = self.discover_cards();
+        let grid = self.discover_grid(cards.len());
+        grid.y + grid.height(cards.len()) + self.layout.pad
+    }
+
+    /// One line per source in the strip. Small, because the strip is a
+    /// reference, not the main event — but a finger still has to hit it.
+    fn discover_source_line_h(&self) -> u32 {
+        // The desktop's are list rows.
+        if self.layout.desk {
+            return self.layout.row_h;
+        }
+        self.layout.row_h * 3 / 4
+    }
+
+    /// The installed source a tap at `y` lands on in Discover's strip.
+    /// Listing what you have installed and then ignoring a tap on it is the
+    /// kind of dead text that teaches people not to try.
+    fn discover_source_at(&self, y: u32) -> Option<SourceEntry> {
+        let l = &self.layout;
+        let head_h = l.row_h * 2 / 3;
+        let top = self.discover_sources_top() + head_h + l.pad / 2;
+        if y < top {
+            return None;
+        }
+        let index = ((y - top) / self.discover_source_line_h().max(1)) as usize;
+        self.gateway
+            .installed_sources()
+            .ok()?
+            .into_iter()
+            .nth(index)
+    }
+
+    /// Discover's cards: the offline reconnect card first when it applies,
+    /// then the four standard destinations.
+    fn discover_cards(&self) -> Vec<(&'static str, &'static str)> {
+        let mut cards: Vec<(&'static str, &'static str)> = Vec::new();
+        if self.home_offline {
+            cards.push((HOME_RECONNECT_ROW, "scan and rejoin your network"));
+        }
+        cards.extend(HOME_ROWS.iter().copied().zip(HOME_DETAILS.iter().copied()));
+        if self.layout.desk {
+            // The Mac app checks for updates from its menu bar and
+            // Preferences, and its books are read here, not by a Kobo.
+            cards.retain(|c| c.0 != "Check for updates");
+            for card in &mut cards {
+                if card.0 == "Books" {
+                    card.1 = "public-domain catalogues";
+                }
+            }
+            return cards;
+        }
+        let notice = *self.update_notice.lock().unwrap_or_else(|e| e.into_inner());
+        let detail = if self.dmg_updates {
+            notice
+        } else if !self.updates {
+            Some(UPDATES_UNAVAILABLE_DETAIL)
+        } else {
+            None
+        };
+        if let Some(detail) = detail {
+            for card in &mut cards {
+                if card.0 == "Check for updates" {
+                    card.1 = detail;
+                }
+            }
+        }
+        cards
+    }
+
+    /// The grid Discover's cards sit on: two columns, filling the content
+    /// area, so the cards grow with the panel instead of leaving it empty.
+    fn discover_grid(&self, count: usize) -> widgets::GridLayout {
+        let l = &self.layout;
+        let gap = l.pad / 2;
+        let top = l.content_top() + gap;
+        if l.desk {
+            // A Mac window: three to a line, each two rows tall.
+            return widgets::GridLayout::new(
+                l.pad,
+                top,
+                l.width.saturating_sub(l.pad * 2),
+                3,
+                l.row_h * 2,
+                gap,
+            );
+        }
+        let avail = l.nav_top().saturating_sub(top + gap);
+        let rows = (count as u32).div_ceil(SETTINGS_COLS).max(1);
+        // Comfortably tall, but not the whole panel: a card with two lines of
+        // text stretched over 700px reads as a mistake. What is left below
+        // the grid goes to the installed-source list.
+        let cell_h = (avail.saturating_sub(gap * rows.saturating_sub(1)) / rows)
+            .clamp(l.row_h, l.row_h * 5 / 2);
+        widgets::GridLayout::new(
+            l.pad,
+            top,
+            l.width.saturating_sub(l.pad * 2),
+            SETTINGS_COLS,
+            cell_h,
+            gap,
+        )
+    }
+
+    fn compose_settings(&self) -> RgbPage {
+        let l = &self.layout;
+        let settings = self.load_settings();
+        let theme = widgets::Theme::from_setting(&settings.color_profile);
+        let inner = l.width.saturating_sub(l.pad * 2);
+        let (page, pages) = self.settings_layout();
+        let at = self.settings_page.min(pages.saturating_sub(1));
+        let mut canvas = RgbPage::from_gray(&compose_chrome_paged(
+            l, "Settings", at, pages, false, 0, false,
+        ));
+
+        let head_h = l.row_h * 2 / 3;
+        let mut y = l.content_top() + l.pad / 2;
+
+        for (heading, rows) in page {
+            widgets::draw_section_header(
+                &mut canvas,
+                l.pad,
+                y,
+                inner,
+                head_h,
+                heading,
+                l.text_px,
+                &theme,
+            );
+            y += head_h;
+            let grid = self.settings_grid(y);
+            for (i, (label, value, detail, _)) in rows.iter().enumerate() {
+                let (cx, cy, cw, ch) = grid.cell(i);
+                widgets::draw_tile(
+                    &mut canvas,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    &widgets::Tile {
+                        label,
+                        value,
+                        detail,
+                    },
+                    l.text_px,
+                    &theme,
+                );
+            }
+            y += grid.height(rows.len()) + SETTINGS_GAP;
+        }
+
+        if self.screen_has_nav() {
+            widgets::draw_nav_bar(
+                &mut canvas,
+                0,
+                l.nav_top(),
+                l.width,
+                l.nav_h,
+                &self.nav_items(),
+                l.text_px,
+                &theme,
+            );
+        }
+        canvas
+    }
+
     fn compose_current(&self) -> Result<GrayPage> {
         let l = &self.layout;
         let per_page = l.rows_per_page();
         let screen = self.stack.last().expect("stack never empty");
         Ok(match screen {
-            Screen::Home => {
-                // When offline (device only), a "reconnect Wi-Fi" row sits at
-                // the very top; the standard entries follow.
-                let mut rows: Vec<(String, bool)> = Vec::new();
-                if self.home_offline {
-                    rows.push((HOME_RECONNECT_ROW.to_string(), true));
-                }
-                rows.extend(HOME_ROWS.iter().map(|r| (r.to_string(), true)));
-                // The version in the title answers "did the update take?"
-                // at a glance; the profile name after it says whose library
-                // this is (tapping the left half switches); the battery
-                // percent closes the line (the panel has no status bar
-                // otherwise). No Back on Home — the power symbol in the
-                // top-right corner opens the restart/close menu instead.
-                let title = home_title(
-                    env!("CARGO_PKG_VERSION"),
-                    &self.active_profile,
-                    self.battery_now(),
-                );
-                let mut canvas = compose_list_opts(l, &title, &rows, 0, 1, false);
-                // Status-icon row, right to left: power (slot 0), then a bell
-                // when the web has queued sends, then the Bluetooth glyph when a
-                // remote is connected — each in the next slot so they never
-                // overlap.
-                draw_power_icon(&mut canvas, l);
-                let mut slot = 1;
-                if !crate::sync::cached_sends(&self.library_dir).is_empty() {
-                    draw_bell_icon(&mut canvas, l, slot);
-                    slot += 1;
-                }
-                if self.input.bluetooth_connected() {
-                    draw_bluetooth_icon(&mut canvas, l, slot);
-                }
-                canvas
-            }
+            // Discover composes in RGB (see `compose_discover`): its cards
+            // carry the accent, and the nav bar it needs is drawn in colour.
+            // The grayscale twin that used to live here is the shape that
+            // let a screen drift out of step with its own tap map.
+            Screen::Home => self.compose_discover().to_gray(),
             Screen::ChapterMenu {
                 title,
                 key,
@@ -4932,41 +9100,6 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 let title = format!("Download — {}", manga.title);
                 compose_list(l, &title, &rows, 0, 1)
             }
-            Screen::BookMenu {
-                series_dir,
-                read_key,
-                ..
-            } => {
-                let unread = match read_key {
-                    Some(key) => format!("Mark \"{}\" as unread", entry_title(key)),
-                    None => "Mark as unread".to_string(),
-                };
-                let rows = vec![
-                    ("All chapters".to_string(), true),
-                    (unread, read_key.is_some()),
-                    ("Delete this chapter".to_string(), true),
-                    ("Delete whole series".to_string(), true),
-                ];
-                compose_list(l, series_dir, &rows, 0, 1)
-            }
-            Screen::ConfirmDelete {
-                entry,
-                series_dir,
-                scope,
-            } => {
-                let (title, confirm) = match scope {
-                    DeleteScope::Chapter => (
-                        format!("Delete \"{}\"?", entry_title(&entry.relative_path)),
-                        "Delete this chapter",
-                    ),
-                    DeleteScope::Series => (
-                        format!("Delete all of \"{series_dir}\"?"),
-                        "Delete whole series",
-                    ),
-                };
-                let rows = vec![(confirm.to_string(), true), ("Cancel".to_string(), true)];
-                compose_list(l, &title, &rows, 0, 1)
-            }
             Screen::ConfirmRemoveSource { source } => {
                 let rows = vec![
                     ("Remove source".to_string(), true),
@@ -4976,31 +9109,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 ];
                 compose_list(l, &format!("Remove \"{}\"?", source.name), &rows, 0, 1)
             }
-            Screen::ProfileMenu { profiles } => {
-                let mut rows: Vec<(String, bool)> = profiles
-                    .iter()
-                    .map(|p| {
-                        let mark = if *p == self.active_profile {
-                            "● "
-                        } else {
-                            ""
-                        };
-                        (format!("{mark}{p}"), true)
-                    })
-                    .collect();
-                rows.push(("New profile…".to_string(), true));
-                // The default profile's library IS the library root — give it a
-                // name and it becomes an ordinary "@name" profile like the rest.
-                // Offered only while a default profile still exists.
-                if profiles.iter().any(|p| p == gideon_core::DEFAULT_PROFILE) {
-                    rows.push(("Name the default profile…".to_string(), true));
-                }
-                compose_list(l, "Profiles", &rows, 0, 1)
-            }
             Screen::NewProfile { name } => {
-                compose_keyboard(l, "New profile", name, "Create", self.keyboard_shift)
+                self.compose_text_entry(l, "New profile", name, "Create", self.keyboard_shift)
             }
-            Screen::ConvertDefault { name } => compose_keyboard(
+            Screen::ConvertDefault { name } => self.compose_text_entry(
                 l,
                 "Name the default profile",
                 name,
@@ -5008,32 +9120,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 self.keyboard_shift,
             ),
             Screen::Stats => self.compose_stats().to_gray(),
-            Screen::Settings => {
-                let settings = self.load_settings();
-                let mut rows = settings_rows(&settings);
-                // A trailing tappable row summarizing storage use; opens the
-                // storage detail screen (SETTINGS_STORAGE_ROW).
-                let stats = self.storage_stats();
-                rows.push((
-                    format!(
-                        "Storage: {} of {} ›",
-                        gideon_core::StorageSize(stats.used),
-                        settings.storage_size_limit
-                    ),
-                    true,
-                ));
-                // Trailing sync-account row (SETTINGS_ACCOUNT_ROW): shows the
-                // signed-in email, or an invitation to sign in.
-                rows.push((
-                    match self.account_email() {
-                        Some(email) => format!("Account: {email} ›"),
-                        None => "Account: sign in to sync ›".to_string(),
-                    },
-                    true,
-                ));
-                compose_list(l, "Settings", &rows, 0, 1)
-            }
-            Screen::Storage => self.compose_storage()?,
+            // Settings is composed in RGB unconditionally (see
+            // `compose_color_current`): its section headers and value column
+            // are the palette's work, and the grayscale twin that used to
+            // live here is what let the screen drift out of step with its own
+            // tap map.
+            Screen::Settings => self.compose_settings().to_gray(),
+            Screen::Storage => self.compose_storage().to_gray(),
             Screen::AccountMenu => {
                 let rows = match self.account_email() {
                     Some(email) => vec![
@@ -5058,9 +9151,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 compose_list(l, "Sync account", &rows, 0, 1)
             }
             Screen::AccountEmail { email } => {
-                compose_keyboard(l, "Your email", email, "Next", self.keyboard_shift)
+                self.compose_text_entry(l, "Your email", email, "Next", self.keyboard_shift)
             }
-            Screen::AccountPassword { email, password } => compose_keyboard(
+            Screen::AccountPassword { email, password } => self.compose_text_entry(
                 l,
                 &format!("Password for {email}"),
                 password,
@@ -5083,8 +9176,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 compose_list(l, "Power", &rows, 0, 1)
             }
             Screen::SentList { items } => {
-                let rows: Vec<(String, bool)> =
-                    items.iter().map(|s| (s.title.clone(), true)).collect();
+                let rows: Vec<(String, bool)> = items
+                    .iter()
+                    .map(|s| match s.kind {
+                        gideon_sync::supabase::SendKind::Title => (s.title.clone(), true),
+                        gideon_sync::supabase::SendKind::File => {
+                            (format!("{} — arrives on next sync", s.title), false)
+                        }
+                    })
+                    .collect();
                 compose_list(l, "Sent to you — tap to find & add", &rows, 0, 1)
             }
             Screen::WifiList { networks } => {
@@ -5107,7 +9207,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 // on; tapping it turns Wi-Fi off.
                 compose_wifi_list(l, title, &nets, true)
             }
-            Screen::WifiPassword { ssid, password } => compose_keyboard(
+            Screen::WifiPassword { ssid, password } => self.compose_text_entry(
                 l,
                 &format!("Password — {ssid}"),
                 password,
@@ -5115,6 +9215,63 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 self.keyboard_shift,
             ),
             Screen::Library { items, page } => self.compose_library(items, *page)?,
+            Screen::BookShelf { books, page } => self.compose_book_shelf(books, *page),
+            Screen::BookSeries { title, books, page } => {
+                let places = gideon_core::BookPlaces::load(&self.books_dir);
+                let rows: Vec<(String, bool)> = paged(books, *page, per_page)
+                    .iter()
+                    .map(|b| (book_row_label(b, &places), false))
+                    .collect();
+                compose_list(l, title, &rows, *page, l.page_count(books.len()))
+            }
+            Screen::BookReader {
+                book,
+                text,
+                chapter,
+                pages,
+                page,
+            } => self.compose_book_page(book, text, *chapter, pages, *page),
+            Screen::BookContents {
+                entries,
+                current,
+                page,
+            } => {
+                let rows: Vec<(String, bool)> = paged(entries, *page, per_page)
+                    .iter()
+                    .map(|e| (e.title.clone(), e.chapter == *current))
+                    .collect();
+                compose_list(l, "Contents", &rows, *page, l.page_count(entries.len()))
+            }
+            Screen::BookBookmarks { entries, page } => {
+                let rows: Vec<(String, bool)> = paged(entries, *page, per_page)
+                    .iter()
+                    .map(|b| (format!("{} · {}", b.chapter + 1, b.snippet), false))
+                    .collect();
+                compose_list(l, "Bookmarks", &rows, *page, l.page_count(entries.len()))
+            }
+            Screen::BookHighlights { entries, page } => {
+                let rows: Vec<(String, bool)> = paged(entries, *page, per_page)
+                    .iter()
+                    .map(|h| {
+                        let note = if h.note.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", h.note)
+                        };
+                        (format!("{} · “{}”{note}", h.chapter + 1, h.text), false)
+                    })
+                    .collect();
+                compose_list(l, "Highlights", &rows, *page, l.page_count(entries.len()))
+            }
+            Screen::HighlightNote { note, .. } => {
+                self.compose_text_entry(l, "Note", note, "Save", self.keyboard_shift)
+            }
+            Screen::Words {
+                entries,
+                book,
+                this_book,
+                page,
+            } => self.paint_words(entries, book, *this_book, *page),
             Screen::Sources { rows, page } => {
                 let labels: Vec<(String, bool)> = paged(rows, *page, per_page)
                     .iter()
@@ -5132,7 +9289,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             }
             Screen::Search { source, query } => {
                 let scope = source.as_ref().map_or("all sources", |s| s.name.as_str());
-                compose_search(l, scope, query, self.keyboard_shift)
+                self.compose_text_entry(
+                    l,
+                    &format!("Search {scope}"),
+                    query,
+                    "Search",
+                    self.keyboard_shift,
+                )
             }
             Screen::RecentSearches { recents } => {
                 let mut rows: Vec<(String, bool)> = vec![("New search…".to_string(), true)];
@@ -5169,6 +9332,48 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     .map(|m| (m.title.clone(), true))
                     .collect();
                 compose_list(l, "Popular manga", &rows, *page, l.page_count(mangas.len()))
+            }
+            Screen::Books { catalogs } => {
+                let rows: Vec<(String, bool)> = catalogs
+                    .iter()
+                    .map(|c| {
+                        let archive = url::Url::parse(c.url.trim())
+                            .is_ok_and(|u| gideon_sources::archive::is_archive(&u));
+                        if archive {
+                            (format!("{} — search free books", c.label()), true)
+                        } else {
+                            (c.label(), true)
+                        }
+                    })
+                    .collect();
+                compose_list(l, "Books", &rows, 0, 1)
+            }
+            Screen::BookList { title, feed, page } => {
+                let all = book_rows(feed);
+                let rows: Vec<(String, bool)> = paged(&all, *page, per_page)
+                    .iter()
+                    .map(|r| match r {
+                        BookRow::Search => ("Search this catalogue".to_string(), true),
+                        BookRow::Entry(i) => (feed.entries[*i].label(), false),
+                        BookRow::More => ("More…".to_string(), true),
+                    })
+                    .collect();
+                compose_list(l, title, &rows, *page, l.page_count(all.len()))
+            }
+            Screen::BookSearch {
+                title,
+                search,
+                query,
+                recent,
+            } => self.paint_book_search(title, search, query, recent).ink,
+            Screen::BookResults {
+                query,
+                feed,
+                page,
+                error,
+            } => {
+                self.paint_book_results(query, feed, *page, error.as_deref())
+                    .ink
             }
             Screen::MangaList {
                 source,
@@ -5262,6 +9467,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 });
                 compose_chapter_list(l, title, &rows, *page, l.page_count(entries.len()), *sort)
             }
+            Screen::UpdatePrompt { body } if l.desk => compose_desk_update_prompt(l, body),
             Screen::UpdatePrompt { body } => compose_message(l, "Update available", body),
             Screen::Message { title, body } => compose_message(l, title, body),
         })
@@ -5269,30 +9475,194 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// The storage detail screen: how much downloaded content is on disk
     /// against the budget, plus the manual "free up space now" action.
-    fn compose_storage(&self) -> Result<GrayPage> {
+    fn compose_storage(&self) -> RgbPage {
         let l = &self.layout;
         let settings = self.load_settings();
         let stats = self.storage_stats();
+        let theme = widgets::Theme::from_setting(&settings.color_profile);
+        let inner = l.width.saturating_sub(l.pad * 2);
         let limit = settings.storage_size_limit;
-        let used = gideon_core::StorageSize(stats.used);
         let pct = if limit.bytes() > 0 {
             (stats.used.saturating_mul(100) / limit.bytes()).min(100)
         } else {
             0
         };
-        let rows = vec![
-            (format!("Used: {used} of {limit} ({pct}%)"), false),
-            (
-                format!("{} chapters · {} series", stats.chapters, stats.series),
-                false,
+
+        let mut canvas = RgbPage::from_gray(&compose_chrome_opts(l, "Storage", 0, 1, true));
+        let mut y = l.content_top() + l.pad;
+
+        // How full the device is, as a bar rather than a sentence: this is
+        // the one number the screen exists for, and "1.7 GB of 2 GB" reads
+        // as trivia until you can see the bar nearly touching its end.
+        let meter_h = l.row_h * 3 / 2;
+        widgets::draw_meter(
+            &mut canvas,
+            l.pad,
+            y,
+            inner,
+            meter_h,
+            if limit.bytes() > 0 {
+                stats.used as f32 / limit.bytes() as f32
+            } else {
+                0.0
+            },
+            &format!("{} of {limit}", human_size(stats.used)),
+            &format!(
+                "{pct}% · {} chapters · {} series",
+                stats.chapters, stats.series
             ),
-            (
-                "Auto-cleanup removes least-recently-read first".to_string(),
-                false,
-            ),
-            ("Free up space now".to_string(), true),
+            l.text_px,
+            &theme,
+        );
+        y += meter_h + l.pad;
+
+        // Where the space actually went. Auto-cleanup takes the
+        // least-recently-read first, which is only reassuring if you can see
+        // what is big and what you have not touched.
+        let head_h = l.row_h * 2 / 3;
+        let by_series = self.storage_by_series();
+        let free_top = l.nav_top().saturating_sub(l.row_h);
+        if !by_series.is_empty() && y + head_h + l.row_h <= free_top {
+            widgets::draw_section_header(
+                &mut canvas,
+                l.pad,
+                y,
+                inner,
+                head_h,
+                "Biggest on disk",
+                l.text_px,
+                &theme,
+            );
+            y += head_h + l.pad / 2;
+            let mut layer = GrayPage::new_white(l.width, l.height);
+            let biggest = by_series.first().map_or(1, |(_, bytes, _)| *bytes).max(1);
+            for (title, bytes, chapters) in &by_series {
+                if y + l.row_h > free_top {
+                    break;
+                }
+                let size = human_size(*bytes);
+                let sw = measure_text(l.text_px * 0.72, &size, false);
+                let ty = y + l.row_h / 2 - (l.text_px * 0.85) as u32;
+                draw_text(
+                    &mut layer,
+                    l.pad,
+                    ty,
+                    l.text_px * 0.85,
+                    title,
+                    inner.saturating_sub(sw + l.pad),
+                    true,
+                );
+                draw_text(
+                    &mut layer,
+                    l.width.saturating_sub(l.pad + sw),
+                    ty,
+                    l.text_px * 0.72,
+                    &size,
+                    sw,
+                    false,
+                );
+                draw_text(
+                    &mut layer,
+                    l.pad,
+                    ty + (l.text_px * 0.95) as u32,
+                    l.text_px * 0.62,
+                    &format!("{chapters} chapters"),
+                    inner,
+                    false,
+                );
+                // A bar proportional to the biggest series, so the list reads
+                // as a chart and not as a column of numbers to compare by eye.
+                let bar_y = y + l.row_h.saturating_sub(6);
+                let filled = (inner as u64 * bytes / biggest) as u32;
+                fill_rect_rgb(&mut canvas, l.pad, bar_y, inner, 4, [0xE4, 0xE4, 0xE4]);
+                fill_rect_rgb(&mut canvas, l.pad, bar_y, filled.max(2), 4, theme.bar);
+                y += l.row_h;
+            }
+            copy_gray_into_rgb(&mut canvas, &layer);
+        }
+
+        // The action, parked on the last row so it never moves.
+        let mut layer = GrayPage::new_white(l.width, l.height);
+        fill_rect_rgb(&mut canvas, l.pad, free_top, inner, 1, [0xDD, 0xDD, 0xDD]);
+        draw_text(
+            &mut layer,
+            l.pad,
+            free_top + l.row_h / 2 - (l.text_px * 0.6) as u32,
+            l.text_px * 0.85,
+            "Free up space now",
+            inner,
+            true,
+        );
+        draw_text(
+            &mut layer,
+            l.pad,
+            free_top + l.row_h / 2 + (l.text_px * 0.15) as u32,
+            l.text_px * 0.62,
+            "removes the least recently read until you are under the limit",
+            inner,
+            false,
+        );
+        copy_gray_into_rgb(&mut canvas, &layer);
+        canvas
+    }
+
+    /// Downloaded bytes and chapter count per series, biggest first.
+    fn storage_by_series(&self) -> Vec<(String, u64, usize)> {
+        let _g = self.index_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let index = gideon_core::SeriesIndex::load(&self.library_dir);
+        let mut rows: Vec<(String, u64, usize)> = index
+            .iter()
+            .filter_map(|(dir, series)| {
+                let mut bytes = 0;
+                let mut chapters = 0;
+                for file in series.downloaded.values() {
+                    if let Ok(meta) = std::fs::metadata(self.library_dir.join(dir).join(file)) {
+                        bytes += meta.len();
+                        chapters += 1;
+                    }
+                }
+                (chapters > 0).then(|| (tidy_title(dir), bytes, chapters))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows
+    }
+
+    /// The second line of the empty Library: where CBZs go. On the Kobo the
+    /// Manga folder over USB; on the desktop, the library's real path.
+    fn empty_library_hint(&self) -> String {
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
+        {
+            let path = self.library_dir.display().to_string();
+            let home = std::env::var("HOME").unwrap_or_default();
+            let path = match path.strip_prefix(&home) {
+                Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+                _ => path,
+            };
+            format!("or copy .cbz files into {path}")
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "macos")))]
+        "or copy .cbz files into the Manga folder over USB.".to_string()
+    }
+
+    /// "No manga yet" and where CBZs go, in the first two content rows.
+    fn draw_empty_library_hint(&self, canvas: &mut GrayPage) {
+        let l = &self.layout;
+        let lines = [
+            "No manga yet — download chapters via Browse sources,".to_string(),
+            self.empty_library_hint(),
         ];
-        Ok(compose_list(l, "Storage", &rows, 0, 1))
+        for (row, line) in lines.iter().enumerate() {
+            draw_text(
+                canvas,
+                l.pad,
+                l.row_top(row) + (l.row_h - l.text_px as u32) / 2,
+                l.text_px,
+                line,
+                l.width - 2 * l.pad,
+                false,
+            );
+        }
     }
 
     fn compose_library(&self, items: &[SeriesCard], page: usize) -> Result<GrayPage> {
@@ -5301,32 +9671,996 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         let capacity = shelf.capacity().max(1);
         let page_count = items.len().div_ceil(capacity).max(1);
 
-        let mut canvas = compose_chrome(l, "Library", page, page_count);
+        let nav = self.screen_has_nav();
+        let mut canvas = compose_chrome_paged(l, "", page, page_count, !nav, 0, !nav);
+        draw_library_tabs(&mut canvas, l, LibraryTab::Manga);
         if items.is_empty() {
-            draw_text(
-                &mut canvas,
-                l.pad,
-                l.row_top(0) + (l.row_h - l.text_px as u32) / 2,
-                l.text_px,
-                "No manga yet — download chapters via Browse sources,",
-                l.width - 2 * l.pad,
-                false,
-            );
-            draw_text(
-                &mut canvas,
-                l.pad,
-                l.row_top(1) + (l.row_h - l.text_px as u32) / 2,
-                l.text_px,
-                "or copy .cbz files into the Manga folder over USB.",
-                l.width - 2 * l.pad,
-                false,
-            );
+            self.draw_empty_library_hint(&mut canvas);
             return Ok(canvas);
         }
 
         let grid = compose_shelf(&self.shelf_entries_for_page(items, page, &shelf), &shelf);
         copy_into(&mut canvas, &grid, 0, l.content_top());
         Ok(canvas)
+    }
+
+    // --- the book reader ---
+
+    /// The reader's page geometry at the current typography: text px, left
+    /// margin, text width, first baseline-top, line height, lines per page.
+    /// The typeface the reader sets books in (the Text sheet's Font).
+    fn book_family(&self) -> FontFamily {
+        FontFamily::from_name(&self.load_settings().book_font)
+    }
+
+    fn book_page_metrics(&self) -> (f32, u32, u32, u32, u32, usize) {
+        let l = &self.layout;
+        let settings = self.load_settings();
+        let mut px = settings.book_text_px as f32;
+        if let Some(desk) = self.desk.as_ref() {
+            // The setting is a Kobo pixel size (default 44 on a 300 ppi
+            // panel); the Mac reads it in points, scaled for the screen,
+            // so the default is 17 pt and Retina is as sharp, not smaller.
+            px = px * DESK_BOOK_PT_PER_PX * desk.scale();
+        }
+        let margin_pads = BOOK_MARGINS
+            .iter()
+            .find(|(n, _)| *n == settings.book_margins)
+            .map_or(3, |(_, pads)| *pads);
+        let spacing = BOOK_LINE_SPACINGS
+            .iter()
+            .find(|(n, _)| *n == settings.book_line_spacing)
+            .map_or(1.45, |(_, ratio)| *ratio);
+        let margin = l.pad * margin_pads;
+        let max_w = l.width.saturating_sub(margin * 2).max(1);
+        let top = l.pad * 2;
+        let line_h = (px * spacing) as u32;
+        // The footer: one small line of status with air around it.
+        let footer_h = (l.text_px * 0.75) as u32 + l.pad * 3;
+        let lines = (l.height.saturating_sub(top + footer_h) / line_h.max(1)).max(1) as usize;
+        (px, margin, max_w, top, line_h, lines)
+    }
+
+    fn layout_book_chapter(
+        &self,
+        text: &gideon_core::EpubText,
+        chapter: usize,
+    ) -> Vec<Vec<BookLine>> {
+        let (px, _, max_w, _, line_h, lines) = self.book_page_metrics();
+        let Some(c) = text.chapters.get(chapter) else {
+            return vec![Vec::new()];
+        };
+        // Only the headers are read here: a chapter's pictures are measured
+        // once at layout and decoded one page at a time when drawn.
+        let path = match self.stack.last() {
+            Some(Screen::BookReader { book, .. }) => Some(book.path.clone()),
+            _ => self.pending_book_path.clone(),
+        };
+        let dims = move |href: &str| -> Option<(u32, u32)> {
+            let path = path.as_ref()?;
+            let bytes = gideon_core::epub::read_entry(path, href).ok()?;
+            gideon_core::epub::image_dimensions(&bytes)
+        };
+        paginate_chapter_with(c, self.book_family(), px, max_w, lines, line_h, &dims)
+    }
+
+    /// Open an EPUB in gideon's reader at the place it was left.
+    fn open_book_reader(&mut self, book: gideon_core::Book) -> Result<()> {
+        self.selection = None;
+        let text = gideon_core::epub::load(&book.path)
+            .map_err(|e| anyhow::anyhow!("couldn't open \"{}\": {e}", book.title))?;
+        if text.chapters.is_empty() {
+            return self.push(Screen::Message {
+                title: book.title.clone(),
+                body: "This book has no readable text — it may be images only.\n\
+                       It is in your Kobo library too, after you close gideon."
+                    .to_string(),
+            });
+        }
+        let place = gideon_core::BookPlaces::load(&self.books_dir)
+            .get(&book.relative_path)
+            .unwrap_or_default();
+        let chapter = place.chapter.min(text.chapters.len() - 1);
+        // The desktop reads in a column of its own: lay the book out for it.
+        if let Some(desk) = self.desk.as_mut() {
+            desk.opening_book = true;
+            self.rebuild_layout();
+        }
+        self.pending_book_path = Some(book.path.clone());
+        let pages = self.layout_book_chapter(&text, chapter);
+        self.pending_book_path = None;
+        if let Some(desk) = self.desk.as_mut() {
+            desk.opening_book = false;
+        }
+        let page = resume_page(&pages, (place.block, place.line));
+        self.book_turns = 0;
+        self.book_turn_times.clear();
+        self.push(Screen::BookReader {
+            book,
+            text: std::sync::Arc::new(text),
+            chapter,
+            pages: std::sync::Arc::new(pages),
+            page,
+        })
+    }
+
+    /// The open book's contents, over the reader. Opens on the page that
+    /// holds the current chapter, so a long list does not start from the
+    /// top every time.
+    fn open_book_contents(&mut self) -> Result<()> {
+        let Some(Screen::BookReader { text, chapter, .. }) = self.stack.last() else {
+            return Ok(());
+        };
+        let entries = text.contents();
+        let current = *chapter;
+        let per_page = self.layout.rows_per_page().max(1);
+        let page = entries
+            .iter()
+            .rposition(|e| e.chapter <= current)
+            .map(|i| i / per_page)
+            .unwrap_or(0);
+        self.push(Screen::BookContents {
+            entries,
+            current,
+            page,
+        })
+    }
+
+    /// The open book's bookmarks, over the reader; a book with none says
+    /// how to make one instead of showing an empty list.
+    fn open_book_bookmarks(&mut self) -> Result<()> {
+        let Some(Screen::BookReader { book, .. }) = self.stack.last() else {
+            return Ok(());
+        };
+        let entries = gideon_core::BookPlaces::load(&self.books_dir)
+            .bookmarks(&book.relative_path)
+            .to_vec();
+        if entries.is_empty() {
+            return self.push(Screen::Message {
+                title: "Bookmarks".to_string(),
+                body: "No bookmarks yet.\nPress and hold a page to mark it.".to_string(),
+            });
+        }
+        self.push(Screen::BookBookmarks { entries, page: 0 })
+    }
+
+    /// Mark the page on screen, or unmark it when it already is. The mark
+    /// is the page's top paragraph and line, with its first words for the
+    /// list. One partial repaint shows the corner mark and a banner.
+    fn toggle_bookmark(&mut self) -> Result<Flow> {
+        if !matches!(self.stack.last(), Some(Screen::BookReader { .. })) {
+            return Ok(Flow::Continue);
+        }
+        let set = self.flip_bookmark();
+        self.book_banner = Some(bookmark_banner(set).to_string());
+        let result = self.render_current(RefreshMode::Partial);
+        self.book_banner = None;
+        result.map(|_| Flow::Continue)
+    }
+
+    /// Whether any mark falls on the page the reader shows.
+    fn page_is_bookmarked(&self) -> bool {
+        let Some(Screen::BookReader {
+            book,
+            chapter,
+            pages,
+            page,
+            ..
+        }) = self.stack.last()
+        else {
+            return false;
+        };
+        let Some(lines) = pages.get(*page) else {
+            return false;
+        };
+        let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+            return false;
+        };
+        let lo = (*chapter, first.block, first.line);
+        let hi = (*chapter, last.block, last.line);
+        gideon_core::BookPlaces::load(&self.books_dir)
+            .bookmarks(&book.relative_path)
+            .iter()
+            .any(|b| (lo..=hi).contains(&b.place()))
+    }
+
+    /// Mark the page the reader shows, or unmark it; `true` when it is now
+    /// marked. Saves; draws nothing.
+    fn flip_bookmark(&mut self) -> bool {
+        let Some(Screen::BookReader {
+            book,
+            chapter,
+            pages,
+            page,
+            ..
+        }) = self.stack.last()
+        else {
+            return false;
+        };
+        let Some(lines) = pages.get(*page) else {
+            return false;
+        };
+        let (block, line) = lines.first().map(BookLine::place).unwrap_or((0, 0));
+        let snippet: String = lines
+            .iter()
+            .find(|l| !l.text.is_empty())
+            .map(|l| l.text.chars().take(48).collect())
+            .unwrap_or_else(|| "[Illustration]".to_string());
+        let mark = gideon_core::Bookmark {
+            chapter: *chapter,
+            block,
+            line,
+            snippet,
+        };
+        let key = book.relative_path.clone();
+        let mut places = gideon_core::BookPlaces::load(&self.books_dir);
+        let set = places.toggle_bookmark(&key, mark);
+        if let Err(e) = places.save(&self.books_dir) {
+            eprintln!("gideon: couldn't save bookmarks: {e}");
+        }
+        set
+    }
+
+    // --- the dictionary ---
+
+    /// Where downloaded dictionaries live: beside settings.json.
+    fn dicts_dir(&self) -> Option<PathBuf> {
+        self.settings_dir.as_ref().map(|d| d.join("dicts"))
+    }
+
+    fn dictionaries(&mut self) -> &mut Vec<gideon_core::Dictionary> {
+        if self.dictionaries.is_none() {
+            let found = self
+                .dicts_dir()
+                .map(|d| gideon_core::Dictionary::installed(&d))
+                .unwrap_or_default();
+            self.dictionaries = Some(found);
+        }
+        self.dictionaries.as_mut().expect("just loaded")
+    }
+
+    /// The word drawn under screen point (x, y) on the reader's page, if
+    /// the point is on one: the line from the page geometry, the word from
+    /// the line's runs and their measured widths.
+    fn book_word_at(&self, x: u32, y: u32) -> Option<String> {
+        let Some(Screen::BookReader { pages, page, .. }) = self.stack.last() else {
+            return None;
+        };
+        let lines = pages.get(*page)?;
+        let (px, margin, _, top, line_h, _) = self.book_page_metrics();
+        let mut ly = top;
+        for line in lines {
+            let rows = line.image.as_ref().map_or(1, |img| img.rows as u32);
+            let h = rows * line_h;
+            if y >= ly && y < ly + h {
+                if line.image.is_some() {
+                    return None;
+                }
+                return word_at_x(px, self.book_family(), &line.spans, x.checked_sub(margin)?);
+            }
+            ly += h;
+        }
+        None
+    }
+
+    /// Look `word` up and show the first dictionary's answer as a sheet.
+    /// No dictionary installed offers the download; no entry says so on
+    /// the page's banner. Every repaint here is partial: the page behind
+    /// has not moved.
+    fn look_up(&mut self, word: &str) -> Result<Flow> {
+        if self.dictionaries().is_empty() {
+            self.sheet = Some(Sheet::NoDictionary);
+            return self
+                .render_current(RefreshMode::Partial)
+                .map(|_| Flow::Continue);
+        }
+        let hit = self.dictionaries().iter_mut().find_map(|d| d.lookup(word));
+        match hit {
+            Some(def) => {
+                // Every lookup in a book is kept (see `words`).
+                self.save_looked_up_word(&def.word, &def.text);
+                let max_w = self.layout.width.saturating_sub(self.layout.pad * 2);
+                let mut lines = wrap_text(self.layout.text_px, &def.text, max_w);
+                if lines.len() > DEFINITION_LINES {
+                    lines.truncate(DEFINITION_LINES);
+                    lines.push("…".to_string());
+                }
+                self.sheet = Some(Sheet::Definition {
+                    word: def.word,
+                    lines,
+                });
+                self.render_current(RefreshMode::Partial)?;
+            }
+            None => {
+                let shown = gideon_core::dict::trim_word(word);
+                self.book_banner = Some(format!("No entry for “{shown}”"));
+                self.selection = None;
+                let result = self.render_current(RefreshMode::Partial);
+                self.book_banner = None;
+                result?;
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Fetch the English dictionary and unpack it beside settings.json.
+    fn install_dictionary(&mut self) -> Result<Flow> {
+        let Some(dicts) = self.dicts_dir() else {
+            self.push(Screen::Message {
+                title: "Dictionary".to_string(),
+                body: "This gideon has nowhere to keep a dictionary.".to_string(),
+            })?;
+            return Ok(Flow::Continue);
+        };
+        self.ensure_online()?;
+        self.show_status(&["Downloading the dictionary…"])?;
+        let url = url::Url::parse(DICTIONARY_URL).expect("a constant URL");
+        let outcome = self
+            .gateway
+            .fetch(&url)
+            .and_then(|bytes| Ok(gideon_core::dict::install_zip(&dicts, &bytes)?));
+        self.dictionaries = None;
+        match outcome {
+            Ok(_) => self.push(Screen::Message {
+                title: "Dictionary".to_string(),
+                body: "Installed WordNet.\n\nPress and hold a word while reading\nto look it up."
+                    .to_string(),
+            })?,
+            Err(e) => {
+                eprintln!("gideon: dictionary download failed: {e:#}");
+                self.push(Screen::Message {
+                    title: "Dictionary".to_string(),
+                    body: format!("Couldn't download the dictionary:\n{e:#}"),
+                })?;
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Jump the reader beneath a list to `chapter`, at the page holding
+    /// `place` (paragraph, line), and come back to it. The whole page
+    /// changes: Full.
+    fn jump_to_place(&mut self, chapter: usize, place: (usize, usize)) -> Result<()> {
+        self.selection = None;
+        if matches!(
+            self.stack.last(),
+            Some(
+                Screen::BookContents { .. }
+                    | Screen::BookBookmarks { .. }
+                    | Screen::BookHighlights { .. }
+            )
+        ) {
+            self.stack.pop();
+        }
+        let Some(Screen::BookReader { text, .. }) = self.stack.last() else {
+            return self.render_current(RefreshMode::Full);
+        };
+        let text = text.clone();
+        let chapter = chapter.min(text.chapters.len().saturating_sub(1));
+        let pages = std::sync::Arc::new(self.layout_book_chapter(&text, chapter));
+        let at = resume_page(&pages, place);
+        if let Some(Screen::BookReader {
+            chapter: c,
+            pages: p,
+            page,
+            ..
+        }) = self.stack.last_mut()
+        {
+            *c = chapter;
+            *p = pages;
+            *page = at;
+        }
+        self.save_book_place(0);
+        self.book_turns = 0;
+        self.book_turn_times.clear();
+        self.render_current(RefreshMode::Full)
+    }
+
+    /// Remember where the reader is, by chapter and paragraph, and log
+    /// `read_pages` pages read today for Today's calendar and heatmap.
+    fn save_book_place(&self, read_pages: u32) {
+        let Some(Screen::BookReader {
+            book,
+            text,
+            chapter,
+            pages,
+            page,
+        }) = self.stack.last()
+        else {
+            return;
+        };
+        let (block, line) = pages
+            .get(*page)
+            .and_then(|p| p.first())
+            .map(BookLine::place)
+            .unwrap_or((0, 0));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut places = gideon_core::BookPlaces::load(&self.books_dir);
+        let before = places.get(&book.relative_path).unwrap_or_default();
+        // The last page of the last chapter is "finished"; reading on from
+        // an earlier page of a finished book keeps it finished.
+        let at_end = *chapter + 1 >= text.chapters.len() && *page + 1 >= pages.len();
+        places.set(
+            &book.relative_path,
+            gideon_core::BookPlace {
+                chapter: *chapter,
+                block,
+                line,
+                chapters: text.chapters.len(),
+                updated_at: now,
+                finished_at: before.finished_at.or(at_end.then_some(now)),
+                keep: before.keep,
+            },
+        );
+        places.record_reading(&book.relative_path, &book.title, now, read_pages, |t| {
+            local_zone().day_index(t as i64)
+        });
+        if let Err(e) = places.save(&self.books_dir) {
+            eprintln!("gideon: couldn't save the reading place: {e}");
+        }
+    }
+
+    /// Turn `delta` pages, crossing into the next or previous chapter at
+    /// the ends; nothing happens past the last page of the book. Partial
+    /// refresh, with a Full every `full_refresh_interval` turns.
+    fn turn_book_page(&mut self, delta: i64) -> Result<()> {
+        self.selection = None;
+        let Some(Screen::BookReader {
+            text,
+            chapter,
+            pages,
+            page,
+            ..
+        }) = self.stack.last()
+        else {
+            return Ok(());
+        };
+        let (text, mut chapter, mut pages, mut page) =
+            (text.clone(), *chapter, pages.clone(), *page);
+        let mut moved = false;
+        // Two columns on a wide Mac window turn a spread at a time; the
+        // Kobo (and one column) turn one page.
+        let step = self.desk_book_step();
+        page -= page % step;
+        if delta > 0 {
+            if page + step < pages.len() {
+                page += step;
+                moved = true;
+            } else if chapter + 1 < text.chapters.len() {
+                chapter += 1;
+                pages = std::sync::Arc::new(self.layout_book_chapter(&text, chapter));
+                page = 0;
+                moved = true;
+            }
+        } else if delta < 0 {
+            if page > 0 {
+                page = page.saturating_sub(step);
+                moved = true;
+            } else if chapter > 0 {
+                chapter -= 1;
+                pages = std::sync::Arc::new(self.layout_book_chapter(&text, chapter));
+                page = pages.len().saturating_sub(1);
+                page -= page % step;
+                moved = true;
+            }
+        }
+        if !moved {
+            return Ok(());
+        }
+        if let Some(Screen::BookReader {
+            chapter: c,
+            pages: p,
+            page: pg,
+            ..
+        }) = self.stack.last_mut()
+        {
+            *c = chapter;
+            *p = pages;
+            *pg = page;
+        }
+        self.save_book_place(u32::from(delta > 0));
+        self.book_turns += 1;
+        self.book_turn_times.push((self.clock)());
+        if self.book_turn_times.len() > 200 {
+            self.book_turn_times.remove(0);
+        }
+        let mode = if self
+            .book_turns
+            .is_multiple_of(self.full_refresh_interval.max(1))
+        {
+            RefreshMode::Full
+        } else {
+            RefreshMode::Partial
+        };
+        self.render_current(mode)
+    }
+
+    /// Re-flow the open chapter at the current typography, keeping the
+    /// paragraph that was at the top of the page.
+    fn reflow_book(&mut self) -> Result<()> {
+        self.selection = None;
+        let top = self.stack.len().saturating_sub(1);
+        if !self.reflow_book_pages(top) {
+            return Ok(());
+        }
+        // Every line moved: a flash, not a partial that ghosts the old text.
+        self.render_current(RefreshMode::Full)
+    }
+
+    /// Lay the book reader at `stack[index]` (if that is one) out again
+    /// against the current layout, keeping the page that holds the first
+    /// line on screen. True if there was a book reader there.
+    fn reflow_book_pages(&mut self, index: usize) -> bool {
+        let Some(Screen::BookReader {
+            text,
+            chapter,
+            pages,
+            page,
+            ..
+        }) = self.stack.get(index)
+        else {
+            return false;
+        };
+        let place = pages
+            .get(*page)
+            .and_then(|p| p.first())
+            .map(BookLine::place)
+            .unwrap_or((0, 0));
+        let fresh = self.layout_book_chapter(text, *chapter);
+        let at = resume_page(&fresh, place);
+        if let Some(Screen::BookReader { pages, page, .. }) = self.stack.get_mut(index) {
+            *pages = std::sync::Arc::new(fresh);
+            *page = at;
+        }
+        true
+    }
+
+    /// A page of the book: the lines, and a footer with the title and
+    /// where in the book this is.
+    fn compose_book_page(
+        &self,
+        book: &gideon_core::Book,
+        text: &gideon_core::EpubText,
+        chapter: usize,
+        pages: &[Vec<BookLine>],
+        page: usize,
+    ) -> GrayPage {
+        let l = &self.layout;
+        let (px, margin, max_w, top, line_h, _) = self.book_page_metrics();
+        let family = self.book_family();
+        let mut canvas = GrayPage::new_white(l.width, l.height);
+        if let Some(banner) = &self.book_banner {
+            crate::reader::draw_banner(&mut canvas, banner);
+        }
+        // A bookmarked page carries a dog-ear in the top-right corner: any
+        // mark whose place falls on this page, so the mark survives a text
+        // size change.
+        if let Some(lines) = pages.get(page) {
+            if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
+                let lo = (chapter, first.block, first.line);
+                let hi = (chapter, last.block, last.line);
+                let marked = gideon_core::BookPlaces::load(&self.books_dir)
+                    .bookmarks(&book.relative_path)
+                    .iter()
+                    .any(|b| (lo..=hi).contains(&b.place()));
+                if marked {
+                    draw_dog_ear(&mut canvas, l.pad * 3);
+                }
+            }
+        }
+        // Highlight bands go down first, so the text is drawn over them.
+        let marks = self.page_marks();
+        self.paint_highlight_bands(&mut canvas, &marks);
+        let mut y = top;
+        for line in pages.get(page).map(|p| p.as_slice()).unwrap_or(&[]) {
+            if let Some(img) = &line.image {
+                // Centred in the text column, scaled at layout time.
+                let x = margin + max_w.saturating_sub(img.width) / 2;
+                match gideon_core::epub::read_entry(&book.path, &img.href)
+                    .ok()
+                    .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                {
+                    Some(decoded) => {
+                        let gray = decoded
+                            .resize_exact(
+                                img.width.max(1),
+                                img.height.max(1),
+                                image::imageops::FilterType::Triangle,
+                            )
+                            .into_luma8();
+                        // Pre-flipped for a dark desktop frame, which flips
+                        // it back (desk::appearance); untouched on a Kobo.
+                        let mut gray = gray;
+                        desk::appearance::protect_gray(&mut gray, self.desk_dark());
+                        for (dx, dy, p) in gray.enumerate_pixels() {
+                            plot(&mut canvas, (x + dx) as i32, (y + dy) as i32, p.0[0]);
+                        }
+                    }
+                    None => {
+                        draw_text(&mut canvas, margin, y, px, "[Illustration]", max_w, false);
+                    }
+                }
+                y += img.rows as u32 * line_h;
+                continue;
+            }
+            if !line.text.is_empty() {
+                let mut x = margin;
+                let right = margin + max_w;
+                for span in &line.spans {
+                    if x >= right {
+                        break;
+                    }
+                    gideon_render::text::draw_text_styled(
+                        &mut canvas,
+                        x,
+                        y,
+                        px,
+                        &span.text,
+                        right - x,
+                        span.style(family),
+                    );
+                    // Advance by the run's own width, not the italic
+                    // overhang, so runs sit flush like one line of type.
+                    x += measure_text_in(px, &span.text, span.bold, family);
+                }
+            }
+            y += line_h;
+        }
+        // Footer: title left, place right, in the UI's small text.
+        let small = l.text_px * 0.75;
+        let fy = l.height.saturating_sub((small as u32) + l.pad * 2);
+        let total = text.chapters.len().max(1);
+        let block = pages
+            .get(page)
+            .and_then(|p| p.first())
+            .map(|l| l.block)
+            .unwrap_or(0);
+        let blocks_in = text
+            .chapters
+            .get(chapter)
+            .map(|c| c.blocks.len())
+            .unwrap_or(1)
+            .max(1);
+        let percent = ((chapter as f32 + block as f32 / blocks_in as f32) / total as f32 * 100.0)
+            .round() as u32;
+        let place = format!(
+            "{} of {} · {}/{} · {percent}%",
+            chapter + 1,
+            total,
+            page + 1,
+            pages.len().max(1)
+        );
+        let place_w = measure_text(small, &place, false);
+        // Like a Kindle's footer: once the pace is known, the time left
+        // stands where the title did.
+        let left = self
+            .time_left_text(text, chapter, pages, page)
+            .unwrap_or_else(|| book.title.clone());
+        draw_text(
+            &mut canvas,
+            margin,
+            fy,
+            small,
+            &left,
+            max_w.saturating_sub(place_w + l.pad * 2),
+            false,
+        );
+        draw_text(
+            &mut canvas,
+            (margin + max_w).saturating_sub(place_w),
+            fy,
+            small,
+            &place,
+            place_w,
+            false,
+        );
+        // The selection last, inverted over its words.
+        Self::paint_selection(&mut canvas, &marks, l.desk);
+        if self.load_settings().book_night {
+            for p in &mut canvas.pixels {
+                *p = 255 - *p;
+            }
+        }
+        canvas
+    }
+
+    /// Leave the book, saving the place: the manga reader's middle tap and
+    /// swipe down, and the reading menu's "Close book".
+    fn close_book(&mut self) -> Result<Flow> {
+        self.sheet = None;
+        self.selection = None;
+        self.save_book_place(0);
+        self.pop()?;
+        Ok(Flow::Continue)
+    }
+
+    /// Turn the reader (and with it every menu) a quarter turn, like the
+    /// manga reader's "Rotate 90°": the layout is rebuilt against the
+    /// rotated panel, the chapter re-flowed to the new width at the same
+    /// paragraph, and the orientation kept for next time. Full: every
+    /// pixel moves.
+    fn rotate_book_reader(&mut self) -> Result<()> {
+        self.selection = None;
+        self.reader_rotation = (self.reader_rotation + 90) % 360;
+        self.rebuild_layout();
+        let degrees = self.reader_rotation;
+        persist_settings(self.settings_dir.as_deref(), |s| {
+            s.reader_rotation = degrees
+        });
+        self.reflow_book()
+    }
+
+    /// Seconds the reader spends on a page: the median gap between page
+    /// turns this session, ignoring gaps over three minutes (a put-down)
+    /// or under a second (a flick back and forth). Needs three gaps.
+    fn book_secs_per_page(&self) -> Option<f32> {
+        let mut gaps: Vec<u64> = self
+            .book_turn_times
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]))
+            .filter(|&g| (1..=180).contains(&g))
+            .collect();
+        if gaps.len() < 3 {
+            return None;
+        }
+        gaps.sort_unstable();
+        Some(gaps[gaps.len() / 2] as f32)
+    }
+
+    /// "12 min left in chapter · 4 h in book", from the reading pace and
+    /// the pages left; the book's other chapters are sized by paragraph
+    /// count against this one's pages. `None` until the pace is known.
+    fn time_left_text(
+        &self,
+        text: &gideon_core::EpubText,
+        chapter: usize,
+        pages: &[Vec<BookLine>],
+        page: usize,
+    ) -> Option<String> {
+        let spp = self.book_secs_per_page()?;
+        let pages_left = pages.len().saturating_sub(page + 1) as f32;
+        let blocks_here = text
+            .chapters
+            .get(chapter)
+            .map(|c| c.blocks.len())
+            .unwrap_or(1)
+            .max(1) as f32;
+        let pages_per_block = pages.len().max(1) as f32 / blocks_here;
+        let blocks_after: usize = text
+            .chapters
+            .iter()
+            .skip(chapter + 1)
+            .map(|c| c.blocks.len())
+            .sum();
+        let book_pages_left = pages_left + blocks_after as f32 * pages_per_block;
+        Some(format!(
+            "{} left in chapter · {} in book",
+            duration_words(pages_left * spp),
+            duration_words(book_pages_left * spp)
+        ))
+    }
+
+    /// The Books tab: one row per book, "Title — Author", in title order.
+    /// Grayscale like every list; the colour path wraps it for the nav bar.
+    fn compose_book_shelf(&self, books: &[gideon_core::Book], page: usize) -> GrayPage {
+        let l = &self.layout;
+        let cards = self.book_cards(books);
+        let per_page = self.books_page_capacity();
+        let page_count = cards.len().div_ceil(per_page).max(1);
+        let nav = self.screen_has_nav();
+        let mut canvas = compose_chrome_paged(l, "", page, page_count, !nav, 0, !nav);
+        draw_library_tabs(&mut canvas, l, LibraryTab::Books);
+        if books.is_empty() {
+            for (i, line) in [
+                "No books yet — download one via Discover › Books,",
+                "or send an EPUB or PDF from the phone app.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                draw_text(
+                    &mut canvas,
+                    l.pad,
+                    l.row_top(i) + (l.row_h - l.text_px as u32) / 2,
+                    l.text_px,
+                    line,
+                    l.width - 2 * l.pad,
+                    false,
+                );
+            }
+            return canvas;
+        }
+        if self.load_settings().library_view != "list" {
+            // The cover shelf, as the manga tab draws it.
+            let shelf = self.shelf_layout();
+            let cell = (
+                shelf.cell_width(),
+                shelf
+                    .cell_height()
+                    .saturating_sub(shelf.title_height + shelf.progress_bar_height),
+            );
+            let entries: Vec<ShelfEntry> = paged(&cards, page, per_page)
+                .iter()
+                .map(|card| ShelfEntry {
+                    cover: self.book_cover(card, cell, per_page),
+                    title: card.title.clone(),
+                    progress: card.progress,
+                })
+                .collect();
+            let grid = compose_shelf(&entries, &shelf);
+            copy_into(&mut canvas, &grid, 0, l.content_top());
+            return canvas;
+        }
+        let places = gideon_core::BookPlaces::load(&self.books_dir);
+        for (i, card) in paged(&cards, page, per_page).iter().enumerate() {
+            let top = l.row_top(i);
+            let row_label = match card.books.as_slice() {
+                [book] => book_row_label(book, &places),
+                volumes => {
+                    let mut label = card.title.clone();
+                    if let Some(a) = &card.author {
+                        label.push_str(&format!(" — {a}"));
+                    }
+                    label.push_str(&format!(" · {} volumes", volumes.len()));
+                    label
+                }
+            };
+            draw_text(
+                &mut canvas,
+                l.pad,
+                top + (l.row_h - l.text_px as u32) / 2,
+                l.text_px,
+                &row_label,
+                l.width - 2 * l.pad,
+                false,
+            );
+            hline(&mut canvas, top + l.row_h - 1, 200);
+        }
+        canvas
+    }
+
+    /// How many cards a Books page holds in the active view.
+    fn books_page_capacity(&self) -> usize {
+        if self.load_settings().library_view == "list" {
+            self.layout.rows_per_page()
+        } else {
+            self.shelf_layout().capacity()
+        }
+        .max(1)
+    }
+
+    /// Whether `book` has been read to its end (or marked so).
+    fn book_finished(&self, book: &gideon_core::Book) -> bool {
+        gideon_core::BookPlaces::load(&self.books_dir)
+            .get(&book.relative_path)
+            .is_some_and(|p| p.is_finished())
+    }
+
+    /// The Books tab's cards: volumes of one series under one card, the
+    /// rest one card each, the most recently read first and the unread in
+    /// title order after them.
+    fn book_cards(&self, books: &[gideon_core::Book]) -> Vec<BookCard> {
+        book_cards(books, &gideon_core::BookPlaces::load(&self.books_dir))
+    }
+
+    /// The card whose shelf cell contains the tap, if any.
+    fn book_cell_at(&self, cards: &[BookCard], page: usize, x: u32, y: u32) -> Option<BookCard> {
+        let shelf = self.shelf_layout();
+        let capacity = shelf.capacity().max(1);
+        let local_y = y.checked_sub(self.layout.content_top())?;
+        let visible = cards.len().saturating_sub(page * capacity).min(capacity);
+        (0..visible).find_map(|cell| {
+            let (cx, cy) = shelf.cell_origin(cell);
+            (x >= cx
+                && x < cx + shelf.cell_width()
+                && local_y >= cy
+                && local_y < cy + shelf.cell_height())
+            .then(|| cards[page * capacity + cell].clone())
+        })
+    }
+
+    /// A tapped card: one book raises its sheet over the shelf (the shelf
+    /// has not moved: Partial); a series pushes its volume list (Full).
+    fn open_book_card(&mut self, card: BookCard) -> Result<()> {
+        match card.books.as_slice() {
+            [book] => {
+                self.sheet = Some(Sheet::BookFile { book: book.clone() });
+                self.render_current(RefreshMode::Partial)
+            }
+            _ => self.push(Screen::BookSeries {
+                title: card.title.clone(),
+                books: card.books.clone(),
+                page: 0,
+            }),
+        }
+    }
+
+    /// The card's cover at cell size: the EPUB's cover picture, decoded once
+    /// into a `.cover.jpg` beside the book (Nickel ignores dotfiles) and
+    /// thumbnailed through the shelf's cover cache; a plain card when the
+    /// book has none. A series shows its first volume's cover.
+    fn book_cover(
+        &self,
+        card: &BookCard,
+        cell: (u32, u32),
+        capacity: usize,
+    ) -> image::DynamicImage {
+        let Some(book) = card.books.first() else {
+            return placeholder_cover();
+        };
+        let Some(dir) = book.path.parent() else {
+            return placeholder_cover();
+        };
+        let stem = book
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cover_path = dir.join(format!(".{stem}.cover.jpg"));
+        if !cover_path.exists() {
+            if book.format != "epub" {
+                return placeholder_cover();
+            }
+            let Some(decoded) = gideon_core::epub::cover_image(&book.path)
+                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            else {
+                return placeholder_cover();
+            };
+            // Keep the cache small: the shelf never shows more than a cell.
+            let small = decoded.resize(
+                cell.0 * 2,
+                cell.1 * 2,
+                image::imageops::FilterType::Triangle,
+            );
+            if small.to_rgb8().save(&cover_path).is_err() {
+                return small.resize(cell.0, cell.1, image::imageops::FilterType::Triangle);
+            }
+        }
+        self.cover_file_thumb(cover_path, cell, capacity)
+    }
+
+    /// A cover image file's cell-sized thumbnail, through the shelf's cover
+    /// cache (keyed by the file and its mtime); the plain card when it
+    /// cannot be read.
+    fn cover_file_thumb(
+        &self,
+        cover_path: PathBuf,
+        cell: (u32, u32),
+        capacity: usize,
+    ) -> image::DynamicImage {
+        let mtime = std::fs::metadata(&cover_path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let mut cache = self.cover_cache.borrow_mut();
+        cache.tick += 1;
+        let tick = cache.tick;
+        let key = (cover_path, mtime, cell);
+        if let Some((stamp, image)) = cache.entries.get_mut(&key) {
+            *stamp = tick;
+            return image.clone();
+        }
+        match image::open(&key.0).ok() {
+            Some(image) => {
+                let thumb = image.resize(cell.0, cell.1, image::imageops::FilterType::Triangle);
+                while cache.entries.len() >= 2 * capacity.max(1) {
+                    let Some(oldest) = cache
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, (stamp, _))| *stamp)
+                        .map(|(key, _)| key.clone())
+                    else {
+                        break;
+                    };
+                    cache.entries.remove(&oldest);
+                }
+                cache.entries.insert(key, (tick, thumb.clone()));
+                thumb
+            }
+            None => placeholder_cover(),
+        }
     }
 
     /// The series cover art for a library entry (fetched at download time).
@@ -5374,6 +10708,15 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Run `f` with the (cached) ProgressStore: the disk read + JSON parse
     /// happen at most once between [`Self::invalidate_progress_cache`]
     /// calls, not once per repaint.
+    /// This profile's reading statistics: its manga progress store and the
+    /// books' reading days.
+    fn reading_stats(&self) -> gideon_core::ReadingStats {
+        let books = gideon_core::BookPlaces::load(&self.books_dir);
+        self.with_progress(|_, store| {
+            gideon_core::ReadingStats::from_store_and_books(store, &books)
+        })
+    }
+
     fn with_progress<R>(&self, f: impl FnOnce(&Self, &ProgressStore) -> R) -> R {
         let store = self.progress_cache.borrow_mut().take().unwrap_or_else(|| {
             ProgressStore::load(&progress_path(&self.library_dir)).unwrap_or_default()
@@ -5590,6 +10933,113 @@ fn controls_sheet_origin(panel_w: u32, panel_h: u32, sheet_h: u32, rotation: u32
 /// Draw the controls sheet over the current page: composed in reading
 /// orientation, rotated into the panel and stamped via the reader's
 /// chrome overlay (a partial flush; the next page repaint wipes it).
+/// Which lamp an edge gesture is working, and by how much.
+///
+/// The reader's RIGHT edge is brightness and its LEFT edge is night warmth at
+/// every rotation, and "up" always increases — so both endpoints are mapped
+/// into the reading frame before the edges are decided. In panel space the
+/// controls land on the wrong edge and invert when the device is turned.
+///
+/// `None` means the gesture was not an edge slide; the caller's mid-screen
+/// gestures take it from there. Shared by the in-flight drag and the release
+/// so a scrub and its landing can never disagree about which lamp it is.
+fn reader_edge_slide(
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    panel_w: u32,
+    panel_h: u32,
+    rotation: u32,
+) -> Option<(EdgeLamp, i32)> {
+    let (rx0, ry0) = layout::map_reader_tap(x0, y0, panel_w, panel_h, rotation);
+    let (rx1, ry1) = layout::map_reader_tap(x1, y1, panel_w, panel_h, rotation);
+    let (reading_w, reading_h) = if rotation % 180 == 90 {
+        (panel_h, panel_w)
+    } else {
+        (panel_w, panel_h)
+    };
+    let edge = (reading_w / 8).max(1);
+    let lamp = if rx0 >= reading_w - edge && rx1 >= reading_w - edge {
+        EdgeLamp::Brightness
+    } else if rx0 < edge && rx1 < edge {
+        EdgeLamp::Warmth
+    } else {
+        return None;
+    };
+    // Sliding up (in the reading frame) increases; the full reading height is
+    // the full 0–100 range. Measured from where the finger STARTED, so the
+    // same drag reported again gives the same answer — that is what lets a
+    // live scrub apply it against the level the drag began at without the
+    // value running away as the reports come in.
+    let delta = ((ry0 as i64 - ry1 as i64) * 100 / reading_h.max(1) as i64) as i32;
+    Some((lamp, delta))
+}
+
+/// The lamp an edge slide is working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeLamp {
+    Brightness,
+    Warmth,
+}
+
+/// Where an edge slide in progress started, which lamp it works, and the
+/// level that lamp had when the finger went down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlideBase {
+    start: (u32, u32),
+    lamp: EdgeLamp,
+    level: u8,
+}
+
+/// What a mid-page swipe in a reader means. One set of rules for the manga
+/// reader and the book reader, so the two can never drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderSwipe {
+    /// Up from the lower part of the page: the reading menu.
+    Menu,
+    /// Down: leave the book or the manga.
+    Close,
+    /// A long, deliberate swipe up from higher on the page: turn a quarter.
+    Rotate,
+}
+
+/// Classify a released mid-page swipe, in reading-frame coordinates (edge
+/// slides are the lamp, decided before this). The rules are forgiving where
+/// a miss is merely annoying and strict where a mistake is disruptive:
+///
+/// * **Menu** — up, starting anywhere in the bottom third, travelling a
+///   tenth of the height. It used to need a start in the bottom eighth;
+///   a flick that began a little higher was read as Rotate and turned the
+///   page sideways, which is what made the gesture feel unreliable.
+/// * **Close** — down, a fifth of the height.
+/// * **Rotate** — up, starting above the menu's third, a full third of the
+///   height: only ever on purpose.
+///
+/// "Up" and "down" mean mostly vertical (more vertical travel than
+/// sideways), so a sloppy page-turn never counts.
+fn classify_reader_swipe(
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    reading_h: u32,
+) -> Option<ReaderSwipe> {
+    let h = reading_h.max(1);
+    let dy = y0.abs_diff(y1);
+    if dy <= x0.abs_diff(x1) {
+        return None;
+    }
+    if y1 > y0 {
+        return (dy >= h / 5).then_some(ReaderSwipe::Close);
+    }
+    let menu_band = h - h / 3;
+    if y0 >= menu_band {
+        return (dy >= h / 10).then_some(ReaderSwipe::Menu);
+    }
+    (dy >= h / 3).then_some(ReaderSwipe::Rotate)
+}
+
 fn show_controls_sheet<D: Display>(
     reader: &mut Reader<D>,
     panel: &UiLayout,
@@ -5713,6 +11163,112 @@ fn compose_chrome(l: &UiLayout, title: &str, page: usize, page_count: usize) -> 
 
 /// Like [`compose_chrome`], but Home passes `show_back = false`: its
 /// bottom-left corner has no Back (quitting goes through the power menu).
+/// The page indicator's text: `"2/3"`.
+fn page_label(page: usize, page_count: usize) -> String {
+    format!("{}/{}", page + 1, page_count)
+}
+
+/// Where the title bar's pager sits: `(prev zone, next zone, label x)`, each
+/// zone an `(x0, x1)` pair.
+///
+/// One function for drawing and for hit-testing, because a chevron you can
+/// see but not hit is worse than no chevron. The zones are a full title-bar
+/// height wide so they are finger-sized rather than glyph-sized.
+/// What the Books-tab sheet offers for one book. gideon reads an EPUB
+/// itself. There is deliberately no "Read in the Kobo reader": it was a
+/// way out of gideon dressed as a reading option, and every way out
+/// restarts Nickel (closing from the power menu does the same, knowingly).
+/// The rows of a library card's long-press sheet. `read_key` is the
+/// chapter "mark as unread" clears (see [`Sheet::Book`]).
+fn book_sheet_rows(read_key: Option<&str>) -> Vec<(String, String, bool)> {
+    let unread = match read_key {
+        Some(key) => format!("Mark \"{}\" as unread", entry_title(key)),
+        None => "Mark as unread".to_string(),
+    };
+    vec![
+        ("All chapters".into(), "›".into(), false),
+        (unread, String::new(), false),
+        ("Delete this chapter".into(), String::new(), false),
+        ("Delete whole series".into(), String::new(), false),
+        ("Close".into(), String::new(), true),
+    ]
+}
+
+fn book_file_rows(book: &gideon_core::Book, finished: bool) -> Vec<(String, String, bool)> {
+    let mut rows = Vec::new();
+    if book.format == "epub" {
+        rows.push(("Read".to_string(), String::new(), false));
+    }
+    rows.push((
+        if finished {
+            "Mark as unread"
+        } else {
+            "Mark as finished"
+        }
+        .to_string(),
+        String::new(),
+        false,
+    ));
+    rows.push(("Delete this book".to_string(), String::new(), false));
+    rows.push(("Close".to_string(), String::new(), true));
+    rows
+}
+
+/// The Library's two tabs, as `(x0, x1)` tap zones in the title bar:
+/// "Manga" then "Books", each padded to a finger's width. Shared by the
+/// drawing and the hit test so the two can never drift apart.
+fn library_tab_zones(l: &UiLayout) -> [(u32, u32); 2] {
+    let gap = l.pad * 2;
+    let manga_w = measure_text(l.text_px, "Manga", true) + gap;
+    let books_w = measure_text(l.text_px, "Books", true) + gap;
+    let manga = (0, l.pad + manga_w);
+    let books = (manga.1, manga.1 + books_w);
+    [manga, books]
+}
+
+/// Draw the Manga | Books tab strip into a title bar composed with an empty
+/// title. The active tab is bold with a thick bar beneath it; the other is
+/// plain. Two cues, because the colour layer is not one of them: this strip
+/// has to read on a grey panel.
+fn draw_library_tabs(canvas: &mut GrayPage, l: &UiLayout, active: LibraryTab) {
+    let zones = library_tab_zones(l);
+    let text_y = l.title_h.saturating_sub(l.text_px as u32 + 4) / 2;
+    let bar_h = (l.pad / 2).max(3);
+    let bar_y = l.title_h.saturating_sub(bar_h + 2);
+    for (i, (label, tab)) in [("Manga", LibraryTab::Manga), ("Books", LibraryTab::Books)]
+        .iter()
+        .enumerate()
+    {
+        let on = *tab == active;
+        let (x0, x1) = zones[i];
+        let x = if i == 0 { l.pad } else { x0 + l.pad };
+        let w = measure_text(l.text_px, label, true);
+        draw_text(canvas, x, text_y, l.text_px, label, w, on);
+        if on {
+            for y in bar_y..bar_y + bar_h {
+                for px in x..(x + w).min(x1).min(l.width) {
+                    plot(canvas, px as i32, y as i32, 0);
+                }
+            }
+        }
+    }
+}
+
+fn title_pager_zones(
+    l: &UiLayout,
+    page: usize,
+    page_count: usize,
+    right_reserved: u32,
+) -> ((u32, u32), (u32, u32), u32) {
+    let label_w = measure_text(l.text_px, &page_label(page, page_count), false).min(l.width / 3);
+    let hit = l.title_h.max(l.pad * 2);
+    let right = l.width.saturating_sub(l.pad + right_reserved);
+    let next = (right.saturating_sub(hit), right);
+    let label_x = next.0.saturating_sub(label_w);
+    let prev = (label_x.saturating_sub(hit), label_x);
+    (prev, next, label_x)
+}
+
 fn compose_chrome_opts(
     l: &UiLayout,
     title: &str,
@@ -5734,40 +11290,91 @@ fn compose_chrome_reserved(
     show_back: bool,
     right_reserved: u32,
 ) -> GrayPage {
+    compose_chrome_paged(
+        l,
+        title,
+        page,
+        page_count,
+        show_back,
+        right_reserved,
+        page_count > 1,
+    )
+}
+
+/// The chrome, with the bottom paging buttons under separate control from the
+/// "n/m" indicator. A screen that carries the four-tab nav bar in the bottom
+/// strip wants the indicator without the buttons — drawing both puts
+/// First/Prev/Next/Last on top of Library/Today/Discover/Settings, which is
+/// how the cover shelf once stranded the user with no way back.
+#[allow(clippy::too_many_arguments)]
+fn compose_chrome_paged(
+    l: &UiLayout,
+    title: &str,
+    page: usize,
+    page_count: usize,
+    show_back: bool,
+    right_reserved: u32,
+    paged_nav: bool,
+) -> GrayPage {
     let mut canvas = GrayPage::new_white(l.width, l.height);
     let text_y = |top: u32, h: u32| top + h.saturating_sub(l.text_px as u32 + 4) / 2;
 
-    // Title bar with a separator line.
-    draw_text(
-        &mut canvas,
-        l.pad,
-        text_y(0, l.title_h),
-        l.text_px,
-        title,
-        l.width.saturating_sub(2 * l.pad) * 2 / 3,
-        true,
-    );
-    if page_count > 1 {
-        let label = format!("{}/{}", page + 1, page_count);
-        let w = measure_text(l.text_px, &label, false).min(l.width / 3);
+    // Title bar with a separator line. In the desktop window the title is
+    // the toolbar's (as in any Mac app), so the strip only carries the
+    // screen's own controls (pager, sort) and a hairline under them.
+    if l.desk {
+        desk::set_screen_title(title);
+    } else {
         draw_text(
             &mut canvas,
-            l.width.saturating_sub(w + l.pad + right_reserved),
+            l.pad,
             text_y(0, l.title_h),
             l.text_px,
-            &label,
-            w,
-            false,
+            title,
+            l.width.saturating_sub(2 * l.pad) * 2 / 3,
+            true,
         );
     }
-    hline(&mut canvas, l.title_h - 1, 0x55);
+    // The desktop scrolls its lists instead (`desk::scroll`).
+    if page_count > 1 && !l.desk {
+        // The page indicator IS the pager: "‹ 2/3 ›" in the title bar, with
+        // the chevrons as the tap targets. A separate row of Previous/Next
+        // above the nav bar said the same thing twice and cost a row of
+        // content to do it.
+        let (prev, next, label_x) = title_pager_zones(l, page, page_count, right_reserved);
+        let label = page_label(page, page_count);
+        let w = measure_text(l.text_px, &label, false).min(l.width / 3);
+        let y = text_y(0, l.title_h);
+        draw_text(&mut canvas, label_x, y, l.text_px, &label, w, false);
+        for (zone, glyph) in [(prev, "‹"), (next, "›")] {
+            let gw = measure_text(l.text_px, glyph, true);
+            draw_text(
+                &mut canvas,
+                zone.0 + (zone.1 - zone.0).saturating_sub(gw) / 2,
+                y,
+                l.text_px,
+                glyph,
+                gw,
+                true,
+            );
+        }
+    }
+    // The desktop's strip holds no pager, and so no hairline.
+    if !l.desk {
+        hline(&mut canvas, l.title_h - 1, if l.desk { 0xE3 } else { 0x55 });
+    }
 
     // Bottom navigation bar. A single-page list shows just [< Back]; a
     // multi-page one splits into [< Back][First][Prev][Next][Last] (see
-    // [`UiLayout::nav_buttons`]).
+    // [`UiLayout::nav_buttons`]). The desktop window has no bottom bar:
+    // Back is the toolbar's (and ⌘[ / Esc), and the title strip's
+    // "‹ 2/3 ›" pages.
+    if l.desk {
+        return canvas;
+    }
     hline(&mut canvas, l.nav_top(), 0x55);
     let nav_y = text_y(l.nav_top(), l.nav_h);
-    for (target, bx, bw) in l.nav_buttons(page_count > 1) {
+    for (target, bx, bw) in l.nav_buttons(paged_nav) {
         let label = match target {
             TapTarget::Back if show_back => "< Back",
             TapTarget::Back => continue,
@@ -5791,6 +11398,49 @@ fn compose_chrome_reserved(
 }
 
 /// A list screen: chrome + one text row per entry, with separators.
+/// One row of a [`Screen::BookList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BookRow {
+    /// "Search this catalogue" — only when the feed says it can be searched.
+    Search,
+    /// `feed.entries[i]`.
+    Entry(usize),
+    /// "More…" — only when the feed has a next page.
+    More,
+}
+
+/// The rows a feed shows, in order. One function for both the painter and
+/// the tap map, so they cannot disagree about which row is which.
+fn book_rows(feed: &gateway::BookFeed) -> Vec<BookRow> {
+    let mut rows = Vec::with_capacity(feed.entries.len() + 2);
+    if feed.search.is_some() {
+        rows.push(BookRow::Search);
+    }
+    rows.extend((0..feed.entries.len()).map(BookRow::Entry));
+    if feed.next.is_some() {
+        rows.push(BookRow::More);
+    }
+    rows
+}
+
+/// Where books go: a `Books` folder beside the manga library
+/// (`/mnt/onboard/Manga` → `/mnt/onboard/Books`), which is inside the
+/// Kobo's own library root so Nickel finds them. A library with no parent
+/// (a bare root) keeps them under itself. `main` passes this explicitly so
+/// the on-device path is visible where the library path is chosen.
+pub fn books_dir_for(library: &Path) -> PathBuf {
+    // A profile's library is `<root>/@name`; books are per device, not per
+    // reader (Nickel has no profiles), so step up to the root first.
+    let root = match library.file_name().and_then(|n| n.to_str()) {
+        Some(name) if name.starts_with('@') => library.parent().unwrap_or(library),
+        _ => library,
+    };
+    root.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("Books"))
+        .unwrap_or_else(|| root.join("Books"))
+}
+
 fn compose_list(
     l: &UiLayout,
     title: &str,
@@ -5842,16 +11492,19 @@ fn compose_chapter_list(
 ) -> GrayPage {
     let sort_w = sort_button_width(l);
     let mut canvas = compose_chrome_reserved(l, title, page, page_count, true, sort_w + l.pad);
-    // The sort button lives at the right edge of the title bar.
-    draw_text(
-        &mut canvas,
-        sort_button_x(l) + l.pad,
-        l.title_h.saturating_sub(l.text_px as u32 + 4) / 2,
-        l.text_px,
-        sort.label(),
-        sort_w.saturating_sub(l.pad),
-        false,
-    );
+    // The sort button lives at the right edge of the title bar (the
+    // desktop's is in its toolbar).
+    if !l.desk {
+        draw_text(
+            &mut canvas,
+            sort_button_x(l) + l.pad,
+            l.title_h.saturating_sub(l.text_px as u32 + 4) / 2,
+            l.text_px,
+            sort.label(),
+            sort_w.saturating_sub(l.pad),
+            false,
+        );
+    }
     let icon = (l.row_h as f32 * 0.5) as u32;
     let gap = 5u32;
     let gutter = 2 * icon + 2 * gap;
@@ -6195,11 +11848,6 @@ fn apply_key_edit(buffer: &str, key: Key, shift: bool) -> Option<String> {
     }
 }
 
-/// The search screen: chrome + the query line + the on-screen keyboard.
-fn compose_search(l: &UiLayout, source_name: &str, query: &str, shift: bool) -> GrayPage {
-    compose_keyboard(l, &format!("Search {source_name}"), query, "Search", shift)
-}
-
 /// A keyboard screen: chrome + the edited line + the on-screen keyboard,
 /// with the action key labeled `action` ("Search", "Create"…).
 fn compose_keyboard(
@@ -6277,6 +11925,71 @@ fn compose_status(l: &UiLayout, lines: &[&str]) -> GrayPage {
     canvas
 }
 
+/// The desktop update prompt's buttons, Download then Not now, as
+/// `(x, y, w, h)` in content pixels. One function for drawing and hit
+/// testing.
+fn desk_prompt_buttons(l: &UiLayout) -> [(u32, u32, u32, u32); 2] {
+    let h = l.row_h;
+    let w = measure_text(l.text_px, "Not now", true) + l.pad * 2;
+    let y = l.row_top(2) + l.row_h / 4;
+    [(l.pad, y, w + l.pad, h), (l.pad * 2 + w + l.pad, y, w, h)]
+}
+
+/// The update prompt in the desktop window: what is available, and two
+/// buttons. A click anywhere else does nothing (on the Kobo the whole
+/// screen is the "install" target and Back is the way out).
+fn compose_desk_update_prompt(l: &UiLayout, body: &str) -> GrayPage {
+    let headline = body.lines().next().unwrap_or(body);
+    let mut canvas = compose_chrome(l, "Update available", 0, 1);
+    draw_text(
+        &mut canvas,
+        l.pad,
+        l.row_top(0) + l.row_h.saturating_sub(l.text_px as u32 + 4) / 2,
+        l.text_px,
+        headline,
+        l.width.saturating_sub(2 * l.pad),
+        false,
+    );
+    for ((x, y, w, h), (label, primary)) in desk_prompt_buttons(l)
+        .into_iter()
+        .zip([("Download", true), ("Not now", false)])
+    {
+        if primary {
+            book_search::fill_gray(&mut canvas, (x, y, w, h), 0x00);
+        } else {
+            for (rx, ry, rw, rh) in [
+                (x, y, w, 1),
+                (x, y + h - 1, w, 1),
+                (x, y, 1, h),
+                (x + w - 1, y, 1, h),
+            ] {
+                book_search::fill_gray(&mut canvas, (rx, ry, rw, rh), 0x00);
+            }
+        }
+        let tw = measure_text(l.text_px, label, true);
+        let tx = x + w.saturating_sub(tw) / 2;
+        let ty = y + h.saturating_sub(l.text_px as u32 + 4) / 2;
+        if primary {
+            // White on black: draw on a scratch layer and invert it in.
+            let mut layer = GrayPage::new_white(tw + 2, l.text_px as u32 * 2);
+            draw_text(&mut layer, 0, 0, l.text_px, label, tw + 1, true);
+            for ly in 0..layer.height {
+                for lx in 0..layer.width {
+                    let (cx, cy) = (tx + lx, ty + ly);
+                    if cx < canvas.width && cy < canvas.height {
+                        let v = 255 - layer.pixels[(ly * layer.width + lx) as usize];
+                        let i = (cy * canvas.width + cx) as usize;
+                        canvas.pixels[i] = canvas.pixels[i].max(v);
+                    }
+                }
+            }
+        } else {
+            draw_text(&mut canvas, tx, ty, l.text_px, label, tw + 1, true);
+        }
+    }
+    canvas
+}
+
 /// An error/info screen: chrome + word-wrapped body + a Back row.
 fn compose_message(l: &UiLayout, title: &str, body: &str) -> GrayPage {
     let mut canvas = compose_chrome(l, title, 0, 1);
@@ -6297,15 +12010,17 @@ fn compose_message(l: &UiLayout, title: &str, body: &str) -> GrayPage {
         );
         row += 1;
     }
-    draw_text(
-        &mut canvas,
-        l.pad,
-        l.row_top(row + 1) + l.row_h.saturating_sub(l.text_px as u32 + 4) / 2,
-        l.text_px,
-        "< Back",
-        max_w,
-        true,
-    );
+    if !l.desk {
+        draw_text(
+            &mut canvas,
+            l.pad,
+            l.row_top(row + 1) + l.row_h.saturating_sub(l.text_px as u32 + 4) / 2,
+            l.text_px,
+            "< Back",
+            max_w,
+            true,
+        );
+    }
     canvas
 }
 
@@ -6440,6 +12155,21 @@ fn rect_outline(canvas: &mut GrayPage, x: u32, y: u32, w: u32, h: u32, value: u8
             if xx < canvas.width {
                 canvas.pixels[(yy * canvas.width + xx) as usize] = value;
             }
+        }
+    }
+}
+
+/// A filled triangle in the top-right corner, `size` px on each edge: the
+/// bookmark mark. Solid black so it survives the colour filter and a
+/// partial refresh alike.
+fn draw_dog_ear(canvas: &mut GrayPage, size: u32) {
+    let size = size.min(canvas.width).min(canvas.height);
+    // Row dy runs from the hypotenuse to the right edge: the right angle
+    // sits in the corner.
+    for dy in 0..size {
+        for dx in dy..size {
+            let x = canvas.width - size + dx;
+            plot(canvas, x as i32, dy as i32, 0);
         }
     }
 }
@@ -6666,12 +12396,19 @@ fn copy_into(dst: &mut GrayPage, src: &GrayPage, off_x: u32, off_y: u32) {
 /// Draw a decoded cover into an RGB canvas, scaled to fit its box and centred
 /// in it, clipped to the canvas. Covers keep their colour — this is the one
 /// place on the panel where Kaleido earns its keep.
-fn blit_thumb(dst: &mut RgbPage, img: &image::DynamicImage, x: u32, y: u32, w: u32, h: u32) {
+/// `dark` draws it pre-flipped for a dark desktop frame (desk::appearance).
+fn blit_thumb(
+    dst: &mut RgbPage,
+    img: &image::DynamicImage,
+    (x, y, w, h): (u32, u32, u32, u32),
+    dark: bool,
+) {
     if w == 0 || h == 0 || x >= dst.width || y >= dst.height {
         return;
     }
     let scaled = img.resize(w, h, image::imageops::FilterType::Triangle);
-    let rgb = scaled.to_rgb8();
+    let mut rgb = scaled.to_rgb8();
+    desk::appearance::protect_rgb(&mut rgb, dark);
     let (iw, ih) = (rgb.width(), rgb.height());
     // Centre whatever the aspect-preserving resize produced, so a square page
     // and a tall cover both sit in the middle of their box.
@@ -6782,6 +12519,7 @@ impl Predownloader {
         gateway: Box<dyn SourceGateway + Send>,
         library_dir: PathBuf,
         index_guard: Arc<Mutex<()>>,
+        metadata: MetadataQueue,
         storage_limit: u64,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<PreloadJob>();
@@ -6863,6 +12601,7 @@ impl Predownloader {
                             record_chapter_in_index(
                                 &library_dir,
                                 &index_guard,
+                                &metadata,
                                 &job.source,
                                 &job.manga,
                                 &job.chapter_id,
@@ -7101,6 +12840,7 @@ fn chapter_on_disk(
 fn record_chapter_in_index(
     library_dir: &Path,
     guard: &Mutex<()>,
+    metadata: &MetadataQueue,
     source: &SourceEntry,
     manga: &MangaEntry,
     chapter_id: &str,
@@ -7129,14 +12869,12 @@ fn record_chapter_in_index(
     if let Err(e) = index.save(library_dir) {
         eprintln!("gideon: couldn't save the series index: {e}");
     }
-    // Drop the index guard before the metadata lookup: it reloads and saves
-    // the index itself, and it may touch the network. Holding the lock across
-    // a request would stall every other download's bookkeeping behind it.
     drop(_g);
-    // Best-effort, and deliberately after the chapter is safely on disk: this
-    // can't fail the download, and it no-ops when offline, when the series
-    // already has metadata, or when MyAnimeList has never heard of it.
-    crate::manga::cache_series_metadata(library_dir, &dir);
+    // Best-effort, and only queued: the lookup runs on the metadata thread,
+    // never in front of the next chapter of a batch (a blackholed MyAnimeList
+    // used to hold the batch here for ~90 s). It no-ops when offline, when the
+    // series already has metadata, or when MyAnimeList has never heard of it.
+    metadata.request_series(library_dir, &dir);
 }
 
 /// Card name for a library entry: "Series — Chapter" when it lives in a
@@ -7247,65 +12985,6 @@ fn home_title(version: &str, profile: &str, battery: Option<u8>) -> String {
     title
 }
 
-/// The Settings screen's rows, showing current values.
-fn settings_rows(s: &gideon_core::Settings) -> Vec<(String, bool)> {
-    let fit = match gideon_render::FitMode::from_setting(&s.reader_fit) {
-        gideon_render::FitMode::FitWidth => "fit-width",
-        _ => "contain",
-    };
-    let auto = if s.auto_check_updates { "on" } else { "off" };
-    let color = gideon_device::ColorPostProcess::from_setting(&s.color_post_process).as_setting();
-    // Live Wi-Fi status (one probe per Settings paint); off-device this reads
-    // "connected" and the controls no-op.
-    let wifi = if gideon_device::network::is_online() {
-        "Wi-Fi: connected (tap to manage)".to_string()
-    } else {
-        "Wi-Fi: off (tap to scan)".to_string()
-    };
-    let auto_connect = if s.wifi_auto_connect { "on" } else { "off" };
-    vec![
-        (
-            format!("Pre-download ahead: {}", s.predownload_unread_chapters),
-            true,
-        ),
-        (format!("Storage limit: {}", s.storage_size_limit), true),
-        (format!("Reader fit: {fit}"), true),
-        (format!("Check updates automatically: {auto}"), true),
-        (format!("Color boost: {color}"), true),
-        (
-            format!(
-                "Full refresh: every {} pages",
-                s.reader_full_refresh_interval
-            ),
-            true,
-        ),
-        (wifi, true),
-        (format!("Auto-connect Wi-Fi: {auto_connect}"), true),
-        (
-            format!(
-                "Rotate wide spreads: {}",
-                if s.auto_rotate_spreads { "on" } else { "off" }
-            ),
-            true,
-        ),
-        (
-            format!(
-                "Sleep when idle: {}",
-                idle_suspend_label(s.idle_suspend_minutes)
-            ),
-            true,
-        ),
-        (format!("Colour profile: {}", s.color_profile), true),
-        (
-            format!(
-                "Delete finished chapters: {}",
-                cleanup_label(s.finished_cleanup_hours)
-            ),
-            true,
-        ),
-    ]
-}
-
 /// How the finished-chapter cleanup delay reads on the settings row.
 /// "never" rather than "0 hours", because zero is a decision, not a duration.
 fn cleanup_label(hours: u32) -> String {
@@ -7321,6 +13000,258 @@ fn cleanup_label(hours: u32) -> String {
 /// The colour profiles the settings row cycles through, in the order the
 /// palette reference presents them.
 const COLOR_PROFILE_STEPS: [&str; 5] = ["ink-rust", "indigo", "sumi", "botanical", "mono"];
+
+/// One drawn settings row: label, current value, the one-line detail under
+/// it, and what a tap on it does.
+type SettingsRow = (String, String, String, SettingAction);
+/// A heading and the rows under it.
+type SettingsGroup = (&'static str, Vec<SettingsRow>);
+
+/// Split the settings groups into pages that actually fit `avail` pixels of
+/// content, measuring in GRID rows rather than list rows: a group of five
+/// settings is three rows of a two-column grid, not five rows of a list.
+///
+/// At the sizes gideon runs on everything lands on one page — which is the
+/// point of the grid — but the packing stays because a small panel, a large
+/// font or another group of settings can all overflow it, and the failure
+/// mode without it is a row drawn past the fold: visible nowhere, tappable
+/// nowhere. A group too tall for one page is split, and its heading repeats
+/// on the continuation.
+fn paginate_settings(
+    groups: Vec<SettingsGroup>,
+    head_h: u32,
+    cell_h: u32,
+    gap: u32,
+    cols: usize,
+    avail: u32,
+) -> Vec<Vec<SettingsGroup>> {
+    let cols = cols.max(1);
+    // Height a group of `n` settings needs, heading included.
+    let cost = |n: usize| -> u32 {
+        let rows = n.div_ceil(cols) as u32;
+        head_h + rows * cell_h + gap * rows.saturating_sub(1)
+    };
+    let mut pages: Vec<Vec<SettingsGroup>> = Vec::new();
+    let mut page: Vec<SettingsGroup> = Vec::new();
+    let mut used = 0;
+    for (heading, rows) in groups {
+        let mut rest = rows;
+        loop {
+            if used + cost(1) > avail && !page.is_empty() {
+                pages.push(std::mem::take(&mut page));
+                used = 0;
+            }
+            // How many of `rest` fit in what is left of this page.
+            let room = avail.saturating_sub(used + head_h);
+            let fits = (((room + gap) / (cell_h + gap)) as usize * cols).max(cols);
+            if fits >= rest.len() {
+                used += cost(rest.len()) + gap;
+                page.push((heading, rest));
+                break;
+            }
+            let tail = rest.split_off(fits);
+            page.push((heading, rest));
+            pages.push(std::mem::take(&mut page));
+            used = 0;
+            rest = tail;
+        }
+    }
+    if !page.is_empty() {
+        pages.push(page);
+    }
+    if pages.is_empty() {
+        pages.push(Vec::new());
+    }
+    pages
+}
+
+/// Settings, grouped by what each one is about. The order is deliberate:
+/// the things you change often come first, the hardware you set once comes
+/// last, and the split also marks scope — Reading and Library are per
+/// profile, Device is shared by everyone using this Kobo.
+///
+/// Returns `(heading, [(label, value, detail)])` so the compositor stays a
+/// drawing routine and the copy lives in one place.
+fn settings_groups(s: &gideon_core::Settings) -> Vec<SettingsGroup> {
+    let fit = match gideon_render::FitMode::from_setting(&s.reader_fit) {
+        gideon_render::FitMode::FitWidth => "fit-width",
+        _ => "contain",
+    };
+    let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
+    let row = |l: &str, v: String, d: &str, a: SettingAction| (l.to_string(), v, d.to_string(), a);
+
+    vec![
+        (
+            "Reading",
+            vec![
+                row(
+                    "Reader fit",
+                    fit.to_string(),
+                    "how a page is scaled to the panel",
+                    SettingAction::ReaderFit,
+                ),
+                row(
+                    "Full refresh",
+                    format!("every {} pages", s.reader_full_refresh_interval),
+                    "flashes the panel clean to clear ghosting",
+                    SettingAction::FullRefresh,
+                ),
+                row(
+                    "Rotate wide spreads",
+                    on_off(s.auto_rotate_spreads),
+                    "turn double pages to landscape",
+                    SettingAction::RotateSpreads,
+                ),
+                row(
+                    "Colour profile",
+                    s.color_profile.clone(),
+                    "the palette the interface draws in",
+                    SettingAction::ColorProfile,
+                ),
+            ],
+        ),
+        (
+            "Library",
+            vec![
+                row(
+                    "Library view",
+                    s.library_view.clone(),
+                    "dense list, or the cover shelf",
+                    SettingAction::LibraryView,
+                ),
+                row(
+                    "Today's chart",
+                    s.stats_view.clone(),
+                    "months at a glance, or this month by series",
+                    SettingAction::StatsView,
+                ),
+                row(
+                    "Pre-download ahead",
+                    s.predownload_unread_chapters.to_string(),
+                    "chapters fetched past the one you are on",
+                    SettingAction::Predownload,
+                ),
+                row(
+                    "Delete finished chapters",
+                    cleanup_label(s.finished_cleanup_hours),
+                    "reclaims space once you are done with them",
+                    SettingAction::CleanupHours,
+                ),
+                row(
+                    "Storage limit",
+                    s.storage_size_limit.to_string(),
+                    "downloads are evicted past this",
+                    SettingAction::StorageLimit,
+                ),
+                row(
+                    "Storage",
+                    "›".to_string(),
+                    "what is using space, and free it up",
+                    SettingAction::OpenStorage,
+                ),
+            ],
+        ),
+        (
+            "Device",
+            vec![
+                row(
+                    "Sleep when idle",
+                    idle_suspend_label(s.idle_suspend_minutes),
+                    "shared by every profile",
+                    SettingAction::IdleSuspend,
+                ),
+                row(
+                    "Auto-connect Wi-Fi",
+                    on_off(s.wifi_auto_connect),
+                    "reconnect without asking",
+                    SettingAction::WifiAutoConnect,
+                ),
+                row(
+                    "Wi-Fi",
+                    "›".to_string(),
+                    "scan for and join a network",
+                    SettingAction::OpenWifi,
+                ),
+                row(
+                    "Colour boost",
+                    gideon_device::ColorPostProcess::from_setting(&s.color_post_process)
+                        .as_setting()
+                        .to_string(),
+                    "Kaleido saturation; vivid can band gradients",
+                    SettingAction::ColorBoost,
+                ),
+                row(
+                    "Check updates automatically",
+                    on_off(s.auto_check_updates),
+                    "look for new releases on start",
+                    SettingAction::AutoUpdate,
+                ),
+                row(
+                    "Account",
+                    "›".to_string(),
+                    "sign in to sync progress across devices",
+                    SettingAction::OpenAccount,
+                ),
+            ],
+        ),
+    ]
+}
+
+/// A byte count for a person to read: KB under a megabyte, one decimal up to
+/// a gigabyte, two beyond. `StorageSize`'s own Display is the settings-file
+/// format and has to round-trip through the parser, so it floors everything
+/// to whole MB — which renders a 700 KB chapter as "0 MB".
+fn human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{} KB", (b / KB).round() as u64)
+    }
+}
+
+/// The month a local day index falls in, as the calendar widget needs it.
+fn month_of(day: i64) -> calendar::Month {
+    use gideon_core::stats::{civil_from_days, days_from_civil, weekday};
+    let (year, month, _) = civil_from_days(day);
+    let first_day = days_from_civil(year, month, 1);
+    let next = if month == 12 {
+        days_from_civil(year + 1, 1, 1)
+    } else {
+        days_from_civil(year, month + 1, 1)
+    };
+    // Monday-first: `weekday` is Sunday-first, so Monday is 1.
+    let column = (weekday(first_day) + 6) % 7;
+    calendar::Month {
+        first_cell: first_day - i64::from(column),
+        first_day,
+        days: (next - first_day) as u32,
+    }
+}
+
+/// English month name, for the calendar heading.
+fn month_name(month: u32) -> &'static str {
+    const NAMES: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    NAMES[(month.clamp(1, 12) - 1) as usize]
+}
 
 /// Next value in a cycle: the entry after `current`, wrapping around; the
 /// first entry when `current` isn't in the list (hand-edited settings).
@@ -7367,4 +13298,12 @@ fn progress_key(library_dir: &Path, path: &Path) -> String {
     path.strip_prefix(library_dir)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.display().to_string())
+}
+
+/// The device's time zone, read once: the book reader asks on every page
+/// turn, and the zoneinfo file does not change while gideon runs.
+fn local_zone() -> &'static gideon_core::stats::LocalTimeZone {
+    static ZONE: std::sync::OnceLock<gideon_core::stats::LocalTimeZone> =
+        std::sync::OnceLock::new();
+    ZONE.get_or_init(gideon_core::stats::LocalTimeZone::system)
 }

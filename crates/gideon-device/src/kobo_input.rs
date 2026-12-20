@@ -26,6 +26,11 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 
+use crate::gesture::{
+    classify_gesture, classify_hold, classify_motion, queue, remote_key_to_page, KEY_DOWN,
+    KEY_ENTER, KEY_LEFT, KEY_NEXTSONG, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PREVIOUSSONG, KEY_RIGHT,
+    KEY_SPACE, KEY_UP, KEY_VOLUMEDOWN, KEY_VOLUMEUP, LONG_PRESS_MS,
+};
 use crate::input::{InputSource, TouchTransform, UiEvent};
 use crate::{Error, Result};
 
@@ -66,45 +71,6 @@ const KEY_POWER_COVER: u16 = 35;
 const KEY_PAGE_BACK: u16 = 193;
 /// Physical page-forward button (KOReader: `[194] = "RPgFwd"`).
 const KEY_PAGE_FWD: u16 = 194;
-
-// --- Bluetooth page-turn remote keys (standard HID, linux/input-event-codes.h)
-//
-// Cheap BT "page turner" / camera-shutter remotes present as an HID keyboard or
-// consumer-control device and send one of a handful of common keys. There's no
-// single standard, so we accept the whole family and map each to a page turn,
-// splitting them into an intuitive "forward" (down/right/louder/next) and
-// "back" (up/left/quieter/previous). In the reader these turn the page; in a
-// list they page it — the same as the Libra's physical buttons.
-const KEY_ENTER: u16 = 28;
-const KEY_SPACE: u16 = 57;
-const KEY_UP: u16 = 103;
-const KEY_PAGEUP: u16 = 104;
-const KEY_LEFT: u16 = 105;
-const KEY_RIGHT: u16 = 106;
-const KEY_DOWN: u16 = 108;
-const KEY_PAGEDOWN: u16 = 109;
-const KEY_VOLUMEDOWN: u16 = 114;
-const KEY_VOLUMEUP: u16 = 115;
-const KEY_NEXTSONG: u16 = 163;
-const KEY_PREVIOUSSONG: u16 = 165;
-
-/// Map a Bluetooth-remote key code to the page turn it should trigger, or
-/// `None` if it isn't one of the keys these remotes send. Forward =
-/// down / right / page-down / volume-up / next; back = the opposites.
-///
-/// These are [`UiEvent::RemoteNext`]/[`UiEvent::RemotePrev`], NOT the bezel
-/// buttons' `PageForward`/`PageBack`: a remote doesn't rotate with the device,
-/// so its direction must stay fixed no matter how the Kobo is held.
-fn remote_key_to_page(code: u16) -> Option<UiEvent> {
-    match code {
-        KEY_VOLUMEUP | KEY_PAGEDOWN | KEY_RIGHT | KEY_DOWN | KEY_SPACE | KEY_ENTER
-        | KEY_NEXTSONG => Some(UiEvent::RemoteNext),
-        KEY_VOLUMEDOWN | KEY_PAGEUP | KEY_LEFT | KEY_UP | KEY_PREVIOUSSONG => {
-            Some(UiEvent::RemotePrev)
-        }
-        _ => None,
-    }
-}
 
 /// The remote keys, for the capability probe that decides whether to open a
 /// node (a BT page-turner is otherwise none of touch/power/cover/pages/gyro).
@@ -176,10 +142,34 @@ pub struct TouchTracker {
     down_ms: Option<u64>,
     touching: bool,
     release_seen: bool,
+    /// The position of the last in-flight report we emitted, so a finger
+    /// holding still does not generate motion at the panel's report rate.
+    reported: Option<(i32, i32)>,
+    /// This contact has already been offered as a hold (see
+    /// [`RawTouch::Held`]); a contact is offered once.
+    hold_offered: bool,
+    /// When this contact began, by this process's clock — what the hold
+    /// timer counts from. A finger held still makes most Kobo panels go
+    /// quiet, so the hold cannot wait for a report: the input loop wakes
+    /// itself at `down_at + LONG_PRESS_MS` (see [`TouchTracker::hold_due`]).
+    down_at: Option<std::time::Instant>,
 }
 
 /// A completed raw gesture: start position, end position, hold time (ms).
 pub type RawGesture = ((u32, u32), (u32, u32), u64);
+
+/// What one batch of raw events amounted to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawTouch {
+    /// The finger is still down and has moved since the last report.
+    Moved { start: (u32, u32), at: (u32, u32) },
+    /// The finger has been down for the long-press time and is still down.
+    /// Offered once per contact; whether it counts as a hold (it has not
+    /// travelled) is the caller's call, in screen pixels.
+    Held { start: (u32, u32), at: (u32, u32) },
+    /// The finger lifted.
+    Done(RawGesture),
+}
 
 /// Kernel timestamp of an event, in milliseconds.
 fn ev_millis(ev: &libc::input_event) -> u64 {
@@ -191,9 +181,11 @@ impl TouchTracker {
         Self::default()
     }
 
-    /// Process one event. Returns the raw `(start, end)` positions and the
-    /// contact duration (ms) of a completed gesture when the finger lifts.
-    pub fn push(&mut self, ev: &libc::input_event) -> Option<RawGesture> {
+    /// Process one event. Returns [`RawTouch::Done`] with the raw
+    /// `(start, end)` positions and the contact duration (ms) when the finger
+    /// lifts, and [`RawTouch::Moved`] at each report the finger moves while
+    /// it is still down.
+    pub fn push(&mut self, ev: &libc::input_event) -> Option<RawTouch> {
         match (ev.type_, ev.code) {
             (EV_ABS, ABS_MT_POSITION_X) | (EV_ABS, ABS_X) => {
                 if self.first_x.is_none() {
@@ -236,9 +228,94 @@ impl TouchTracker {
             (EV_SYN, SYN_REPORT) if self.release_seen => {
                 return self.finish_tap(ev_millis(ev));
             }
+            // A report boundary with the finger still down: the contact has a
+            // new position, so anything tracking it (a slider being scrubbed)
+            // can follow. Only on actual movement — a finger resting on the
+            // panel reports continuously.
+            (EV_SYN, SYN_REPORT) if self.touching => {
+                if let Some(held) = self.held(ev_millis(ev)) {
+                    return Some(held);
+                }
+                return self.moved();
+            }
             _ => {}
         }
         None
+    }
+
+    /// The in-flight position, if the finger has moved since the last one we
+    /// reported.
+    fn moved(&mut self) -> Option<RawTouch> {
+        let (x, y) = (self.last_x?, self.last_y?);
+        // The first report of a contact is where the finger landed, not
+        // motion; it only establishes the baseline the next one is measured
+        // against.
+        let first_report = self.reported.is_none();
+        if self.reported == Some((x, y)) {
+            return None;
+        }
+        self.reported = Some((x, y));
+        if first_report {
+            return None;
+        }
+        Some(RawTouch::Moved {
+            start: (
+                self.first_x.unwrap_or(x).max(0) as u32,
+                self.first_y.unwrap_or(y).max(0) as u32,
+            ),
+            at: (x.max(0) as u32, y.max(0) as u32),
+        })
+    }
+
+    /// How long until the finger now down has been held for the long-press
+    /// time, if one is down and has not been offered yet: the input loop
+    /// caps its wait at this, so the hold arrives on time even when the
+    /// panel reports nothing for a finger that is not moving.
+    pub fn time_until_hold(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if !self.touching || self.hold_offered || self.release_seen {
+            return None;
+        }
+        let due = self.down_at? + std::time::Duration::from_millis(LONG_PRESS_MS);
+        Some(due.saturating_duration_since(now))
+    }
+
+    /// The hold, by the clock: once the finger has been down for the
+    /// long-press time (and was not offered already), offer it where it is
+    /// now. The caller decides, in screen pixels, whether it stayed still.
+    pub fn hold_due(&mut self, now: std::time::Instant) -> Option<RawTouch> {
+        if self.time_until_hold(now)? > std::time::Duration::ZERO {
+            return None;
+        }
+        self.hold_offered = true;
+        let (x, y) = (self.last_x?, self.last_y?);
+        Some(RawTouch::Held {
+            start: (
+                self.first_x.unwrap_or(x).max(0) as u32,
+                self.first_y.unwrap_or(y).max(0) as u32,
+            ),
+            at: (x.max(0) as u32, y.max(0) as u32),
+        })
+    }
+
+    /// Offer the contact as a hold the first time a report arrives after
+    /// the long-press time with the finger still down.
+    fn held(&mut self, now_ms: u64) -> Option<RawTouch> {
+        if self.hold_offered {
+            return None;
+        }
+        let down = self.down_ms?;
+        if now_ms.saturating_sub(down) < LONG_PRESS_MS {
+            return None;
+        }
+        self.hold_offered = true;
+        let (x, y) = (self.last_x?, self.last_y?);
+        Some(RawTouch::Held {
+            start: (
+                self.first_x.unwrap_or(x).max(0) as u32,
+                self.first_y.unwrap_or(y).max(0) as u32,
+            ),
+            at: (x.max(0) as u32, y.max(0) as u32),
+        })
     }
 
     /// Mark the contact as active, stamping its start time on the
@@ -246,12 +323,16 @@ impl TouchTracker {
     fn begin_contact(&mut self, ev: &libc::input_event) {
         if !self.touching {
             self.down_ms = Some(ev_millis(ev));
+            self.down_at = Some(std::time::Instant::now());
         }
         self.touching = true;
     }
 
-    fn finish_tap(&mut self, now_ms: u64) -> Option<RawGesture> {
+    fn finish_tap(&mut self, now_ms: u64) -> Option<RawTouch> {
         self.release_seen = false;
+        self.reported = None;
+        self.hold_offered = false;
+        self.down_at = None;
         let (first_x, first_y) = (self.first_x.take(), self.first_y.take());
         let down_ms = self.down_ms.take();
         if !self.touching {
@@ -266,34 +347,9 @@ impl TouchTracker {
                     first_y.unwrap_or(y).max(0) as u32,
                 );
                 let held = now_ms.saturating_sub(down_ms.unwrap_or(now_ms));
-                Some((start, end, held))
+                Some(RawTouch::Done((start, end, held)))
             }
             _ => None,
-        }
-    }
-}
-
-/// Drags shorter than this (in screen pixels, either axis) are taps.
-const TAP_SLOP_PX: u32 = 30;
-
-/// Contacts held at least this long without travel are long-presses.
-const LONG_PRESS_MS: u64 = 600;
-
-/// Turn a completed gesture (screen coordinates + hold time) into a
-/// [`UiEvent`].
-fn classify_gesture(start: (u32, u32), end: (u32, u32), held_ms: u64) -> UiEvent {
-    if start.0.abs_diff(end.0) <= TAP_SLOP_PX && start.1.abs_diff(end.1) <= TAP_SLOP_PX {
-        if held_ms >= LONG_PRESS_MS {
-            UiEvent::LongPress { x: end.0, y: end.1 }
-        } else {
-            UiEvent::Tap { x: end.0, y: end.1 }
-        }
-    } else {
-        UiEvent::Swipe {
-            x0: start.0,
-            y0: start.1,
-            x1: end.0,
-            y1: end.1,
         }
     }
 }
@@ -843,8 +899,12 @@ impl KoboTouch {
         // Wait indefinitely, unless the gyro has an orientation settling or the
         // caller capped the wait: then poll only that long, so a rotation fires
         // on its timeout and a caller-supplied timeout is honored.
-        let settle = self.gyro.time_until_settle(std::time::Instant::now());
-        let timeout = match settle.into_iter().chain(max_wait).min() {
+        let wait_from = std::time::Instant::now();
+        let settle = self.gyro.time_until_settle(wait_from);
+        // A finger down and not yet held: wake at the long-press time even if
+        // the panel stays quiet, so a hold is never missed (see hold_due).
+        let hold = self.tracker.time_until_hold(wait_from);
+        let timeout = match settle.into_iter().chain(hold).chain(max_wait).min() {
             Some(d) => (d.as_millis().min(i32::MAX as u128) as libc::c_int).max(0),
             None => -1,
         };
@@ -885,22 +945,29 @@ impl KoboTouch {
             let (screen_w, screen_h) = (self.screen_w, self.screen_h);
             let drain = drain_events(pfd.fd, |ev| {
                 if is_touch {
-                    if let Some((raw_start, raw_end, held_ms)) = tracker.push(ev) {
-                        let start = transform.apply(
-                            raw_start.0,
-                            raw_start.1,
-                            max_x,
-                            max_y,
-                            screen_w,
-                            screen_h,
-                        );
-                        let end =
-                            transform.apply(raw_end.0, raw_end.1, max_x, max_y, screen_w, screen_h);
-                        pending.push_back(classify_gesture(start, end, held_ms));
+                    let screen =
+                        |p: (u32, u32)| transform.apply(p.0, p.1, max_x, max_y, screen_w, screen_h);
+                    match tracker.push(ev) {
+                        Some(RawTouch::Done((raw_start, raw_end, held_ms))) => {
+                            let event =
+                                classify_gesture(screen(raw_start), screen(raw_end), held_ms);
+                            queue(pending, event);
+                        }
+                        Some(RawTouch::Moved { start, at }) => {
+                            if let Some(event) = classify_motion(screen(start), screen(at)) {
+                                queue(pending, event);
+                            }
+                        }
+                        Some(RawTouch::Held { start, at }) => {
+                            if let Some(event) = classify_hold(screen(start), screen(at)) {
+                                queue(pending, event);
+                            }
+                        }
+                        None => {}
                     }
                 }
                 if let Some(event) = buttons.push(ev) {
-                    pending.push_back(event);
+                    queue(pending, event);
                 }
                 gyro.observe(ev, now);
             });
@@ -915,6 +982,21 @@ impl KoboTouch {
         // re-report from the driver.
         if let Some(event) = self.gyro.settled(std::time::Instant::now()) {
             self.pending.push_back(event);
+        }
+
+        // The hold timer: the finger has been down for the long-press time.
+        // Also reached on a bare poll timeout, which is the point — a still
+        // finger often sends nothing. A lift drained above has already ended
+        // the contact, so a tap or a swipe never turns into a hold.
+        if let Some(RawTouch::Held { start, at }) = self.tracker.hold_due(std::time::Instant::now())
+        {
+            let (transform, max_x, max_y) = (self.transform, self.max_x, self.max_y);
+            let (screen_w, screen_h) = (self.screen_w, self.screen_h);
+            let screen =
+                |p: (u32, u32)| transform.apply(p.0, p.1, max_x, max_y, screen_w, screen_h);
+            if let Some(event) = classify_hold(screen(start), screen(at)) {
+                queue(&mut self.pending, event);
+            }
         }
 
         let mut lost_touch = false;
@@ -1136,7 +1218,7 @@ mod tests {
         assert_eq!(t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1)), None);
         assert_eq!(
             t.push(&ev(EV_SYN, SYN_REPORT, 0)),
-            Some(((320, 540), (320, 540), 0))
+            Some(RawTouch::Done(((320, 540), (320, 540), 0)))
         );
         // Nothing further without a new touch.
         assert_eq!(t.push(&ev(EV_SYN, SYN_REPORT, 0)), None);
@@ -1151,7 +1233,7 @@ mod tests {
         assert_eq!(t.push(&ev(EV_SYN, SYN_REPORT, 0)), None);
         assert_eq!(
             t.push(&ev(EV_KEY, BTN_TOUCH, 0)),
-            Some(((10, 20), (10, 20), 0))
+            Some(RawTouch::Done(((10, 20), (10, 20), 0)))
         );
         // The trailing SYN_REPORT must not double-emit.
         assert_eq!(t.push(&ev(EV_SYN, SYN_REPORT, 0)), None);
@@ -1170,7 +1252,48 @@ mod tests {
         // A drag: the gesture carries both where it started and ended.
         assert_eq!(
             t.push(&ev(EV_SYN, SYN_REPORT, 0)),
-            Some(((100, 100), (250, 300), 0))
+            Some(RawTouch::Done(((100, 100), (250, 300), 0)))
+        );
+    }
+
+    #[test]
+    fn a_finger_still_down_reports_where_it_has_moved_to() {
+        // A slider you scrub has to follow the finger, so motion cannot wait
+        // for the lift. Contact, then two moves, then release.
+        let mut t = TouchTracker::new();
+        t.push(&ev(EV_ABS, ABS_MT_POSITION_X, 100));
+        t.push(&ev(EV_ABS, ABS_MT_POSITION_Y, 100));
+        assert_eq!(
+            t.push(&ev(EV_SYN, SYN_REPORT, 0)),
+            None,
+            "landing is not motion"
+        );
+        t.push(&ev(EV_ABS, ABS_MT_POSITION_X, 400));
+        assert_eq!(
+            t.push(&ev(EV_SYN, SYN_REPORT, 0)),
+            Some(RawTouch::Moved {
+                start: (100, 100),
+                at: (400, 100)
+            })
+        );
+        assert_eq!(
+            t.push(&ev(EV_SYN, SYN_REPORT, 0)),
+            None,
+            "a finger resting still must not report over and over"
+        );
+        t.push(&ev(EV_ABS, ABS_MT_POSITION_X, 200));
+        assert_eq!(
+            t.push(&ev(EV_SYN, SYN_REPORT, 0)),
+            Some(RawTouch::Moved {
+                start: (100, 100),
+                at: (200, 100)
+            }),
+            "scrubbing back the other way reports too"
+        );
+        t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1));
+        assert_eq!(
+            t.push(&ev(EV_SYN, SYN_REPORT, 0)),
+            Some(RawTouch::Done(((100, 100), (200, 100), 0)))
         );
     }
 
@@ -1189,7 +1312,7 @@ mod tests {
         t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1));
         assert_eq!(
             t.push(&ev(EV_SYN, SYN_REPORT, 0)),
-            Some(((0, 7), (0, 7), 0))
+            Some(RawTouch::Done(((0, 7), (0, 7), 0)))
         );
     }
 
@@ -1201,7 +1324,7 @@ mod tests {
         t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1));
         assert_eq!(
             t.push(&ev(EV_SYN, SYN_REPORT, 0)),
-            Some(((1, 2), (1, 2), 0))
+            Some(RawTouch::Done(((1, 2), (1, 2), 0)))
         );
 
         t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, 3));
@@ -1210,7 +1333,7 @@ mod tests {
         t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1));
         assert_eq!(
             t.push(&ev(EV_SYN, SYN_REPORT, 0)),
-            Some(((9, 8), (9, 8), 0))
+            Some(RawTouch::Done(((9, 8), (9, 8), 0)))
         );
     }
 
@@ -1234,7 +1357,7 @@ mod tests {
         assert_eq!(t.push(&ev(EV_ABS, ABS_MT_PRESSURE, 0)), None);
         assert_eq!(
             t.push(&ev(EV_SYN, SYN_REPORT, 0)),
-            Some(((100, 200), (100, 200), 0)),
+            Some(RawTouch::Done(((100, 200), (100, 200), 0))),
             "pressure 0 + SYN should tap"
         );
     }
@@ -1288,38 +1411,7 @@ mod tests {
     // --- Bluetooth page-turn remote ---
 
     #[test]
-    fn remote_keys_map_forward_and_back() {
-        // "Advance" keys → RemoteNext (orientation-independent, unlike the
-        // bezel buttons' PageForward).
-        for code in [
-            KEY_VOLUMEUP,
-            KEY_PAGEDOWN,
-            KEY_RIGHT,
-            KEY_DOWN,
-            KEY_SPACE,
-            KEY_ENTER,
-            KEY_NEXTSONG,
-        ] {
-            assert_eq!(
-                remote_key_to_page(code),
-                Some(UiEvent::RemoteNext),
-                "key {code} should page forward"
-            );
-        }
-        // "Go back" keys → RemotePrev.
-        for code in [
-            KEY_VOLUMEDOWN,
-            KEY_PAGEUP,
-            KEY_LEFT,
-            KEY_UP,
-            KEY_PREVIOUSSONG,
-        ] {
-            assert_eq!(
-                remote_key_to_page(code),
-                Some(UiEvent::RemotePrev),
-                "key {code} should page back"
-            );
-        }
+    fn every_probed_remote_key_maps_to_a_page_turn() {
         // Every advertised remote key maps to *some* page turn (probe ↔ map
         // stay in sync).
         for code in REMOTE_KEYS {
@@ -1593,7 +1685,7 @@ mod tests {
             ev(EV_SYN, SYN_REPORT, 0),
         ];
         for e in &stream {
-            if let Some((start, end, held)) = touch.push(e) {
+            if let Some(RawTouch::Done((start, end, held))) = touch.push(e) {
                 out.push(classify_gesture(start, end, held));
             }
             if let Some(event) = buttons.push(e) {
@@ -1640,50 +1732,104 @@ mod tests {
     // --- gesture classification (tap vs swipe) ---
 
     #[test]
-    fn short_travel_is_a_tap_at_the_release_point() {
+    fn a_finger_held_still_is_offered_once_as_a_hold_while_still_down() {
+        let at = |ms: u64, type_: u16, code: u16, value: i32| {
+            let mut e = ev(type_, code, value);
+            e.time.tv_sec = (ms / 1000) as _;
+            e.time.tv_usec = ((ms % 1000) * 1000) as _;
+            e
+        };
+        let mut t = TouchTracker::new();
+        assert_eq!(t.push(&at(1000, EV_ABS, ABS_MT_POSITION_X, 50)), None);
+        assert_eq!(t.push(&at(1000, EV_ABS, ABS_MT_POSITION_Y, 60)), None);
+        assert_eq!(t.push(&at(1000, EV_SYN, SYN_REPORT, 0)), None);
+        // Before the long-press time: nothing (the finger has not moved).
+        assert_eq!(t.push(&at(1300, EV_SYN, SYN_REPORT, 0)), None);
+        // At it: offered once, with the finger still down…
         assert_eq!(
-            classify_gesture((100, 100), (110, 120), 80),
-            UiEvent::Tap { x: 110, y: 120 }
+            t.push(&at(1000 + LONG_PRESS_MS, EV_SYN, SYN_REPORT, 0)),
+            Some(RawTouch::Held {
+                start: (50, 60),
+                at: (50, 60)
+            })
         );
-        // Exactly at the slop still counts as a tap (finger wobble).
+        // …and never again for this contact.
+        assert_eq!(t.push(&at(1800, EV_SYN, SYN_REPORT, 0)), None);
+        // The lift still reports the whole gesture, so the LongPress at
+        // release is unchanged.
+        assert_eq!(t.push(&at(1900, EV_ABS, ABS_MT_TRACKING_ID, -1)), None);
         assert_eq!(
-            classify_gesture((100, 100), (100 + TAP_SLOP_PX, 100), 80),
-            UiEvent::Tap {
-                x: 100 + TAP_SLOP_PX,
-                y: 100
-            }
+            t.push(&at(1900, EV_SYN, SYN_REPORT, 0)),
+            Some(RawTouch::Done(((50, 60), (50, 60), 900)))
         );
+        // A new contact can be held again.
+        t.push(&at(3000, EV_ABS, ABS_MT_POSITION_X, 10));
+        t.push(&at(3000, EV_ABS, ABS_MT_POSITION_Y, 10));
+        t.push(&at(3000, EV_SYN, SYN_REPORT, 0));
+        assert!(matches!(
+            t.push(&at(3000 + LONG_PRESS_MS, EV_SYN, SYN_REPORT, 0)),
+            Some(RawTouch::Held { .. })
+        ));
     }
 
     #[test]
-    fn long_travel_is_a_swipe_with_both_endpoints() {
+    fn a_still_finger_is_held_by_the_clock_even_when_the_panel_goes_quiet() {
+        use std::time::{Duration, Instant};
+        let mut t = TouchTracker::new();
+        // Nothing down: no timer.
+        assert_eq!(t.time_until_hold(Instant::now()), None);
+        t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, 3));
+        t.push(&ev(EV_ABS, ABS_MT_POSITION_X, 200));
+        t.push(&ev(EV_ABS, ABS_MT_POSITION_Y, 300));
+        t.push(&ev(EV_SYN, SYN_REPORT, 0));
+        let start = t.down_at.unwrap();
+        // The loop is told when to wake…
+        let wait = t.time_until_hold(start).unwrap();
+        assert_eq!(wait, Duration::from_millis(LONG_PRESS_MS));
+        // …not due before then, with no report at all in between…
         assert_eq!(
-            classify_gesture((1200, 1400), (1210, 600), 200),
-            UiEvent::Swipe {
-                x0: 1200,
-                y0: 1400,
-                x1: 1210,
-                y1: 600
-            }
+            t.hold_due(start + Duration::from_millis(LONG_PRESS_MS - 1)),
+            None
         );
+        // …and due at it: offered once, where the finger is.
+        assert_eq!(
+            t.hold_due(start + Duration::from_millis(LONG_PRESS_MS)),
+            Some(RawTouch::Held {
+                start: (200, 300),
+                at: (200, 300)
+            })
+        );
+        assert_eq!(t.hold_due(start + Duration::from_secs(5)), None);
+        assert_eq!(
+            t.time_until_hold(start),
+            None,
+            "no more waking for this contact"
+        );
+        // A report after it does not offer it twice.
+        let _ = Instant::now();
+        t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1));
+        assert!(matches!(
+            t.push(&ev(EV_SYN, SYN_REPORT, 0)),
+            Some(RawTouch::Done(_))
+        ));
+        assert_eq!(t.time_until_hold(Instant::now()), None, "lifted");
     }
 
     #[test]
-    fn held_contact_without_travel_is_a_long_press() {
-        assert_eq!(
-            classify_gesture((100, 100), (105, 102), LONG_PRESS_MS),
-            UiEvent::LongPress { x: 105, y: 102 }
-        );
-        // Held but dragged: still a swipe, not a long press.
-        assert_eq!(
-            classify_gesture((100, 100), (100, 900), LONG_PRESS_MS * 2),
-            UiEvent::Swipe {
-                x0: 100,
-                y0: 100,
-                x1: 100,
-                y1: 900
-            }
-        );
+    fn a_tap_lifted_before_the_long_press_time_is_never_held() {
+        use std::time::{Duration, Instant};
+        let mut t = TouchTracker::new();
+        t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, 3));
+        t.push(&ev(EV_ABS, ABS_MT_POSITION_X, 10));
+        t.push(&ev(EV_ABS, ABS_MT_POSITION_Y, 10));
+        t.push(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1));
+        // Release seen but not yet reported: the timer must not fire.
+        assert_eq!(t.time_until_hold(Instant::now()), None);
+        assert!(matches!(
+            t.push(&ev(EV_SYN, SYN_REPORT, 0)),
+            Some(RawTouch::Done(_))
+        ));
+        assert_eq!(t.hold_due(Instant::now() + Duration::from_secs(2)), None);
     }
 
     #[test]
@@ -1700,7 +1846,7 @@ mod tests {
         assert_eq!(t.push(&at(1700, EV_ABS, ABS_MT_TRACKING_ID, -1)), None);
         assert_eq!(
             t.push(&at(1700, EV_SYN, SYN_REPORT, 0)),
-            Some(((50, 60), (50, 60), 700)),
+            Some(RawTouch::Done(((50, 60), (50, 60), 700))),
             "held 700ms"
         );
     }

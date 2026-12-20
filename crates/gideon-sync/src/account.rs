@@ -18,9 +18,13 @@
 
 use std::path::{Path, PathBuf};
 
-use gideon_core::ProgressStore;
+use std::collections::BTreeMap;
 
-use crate::supabase::{AuthClient, SendItem, Session, SupabaseConfig, SupabaseTransport};
+use gideon_core::{BookPlaces, ProgressStore};
+
+use crate::supabase::{
+    AuthClient, RemoteCatalog, SendItem, Session, SupabaseConfig, SupabaseTransport,
+};
 use crate::{Result, SyncOutcome, SyncState, Syncer};
 
 const SESSION_FILE: &str = "sync_session.json";
@@ -30,6 +34,13 @@ const PROGRESS_FILE: &str = "progress.json";
 /// session, it survives sign-out — so signing a profile into a *different*
 /// account is detected even across the usual sign-out-then-sign-in flow.
 const OWNER_FILE: &str = "sync_owner";
+/// When the MAL sync last ran and how it went (see [`crate::mal::SyncMark`]).
+const MAL_MARK_FILE: &str = "mal_sync.json";
+/// A MAL token pair this device refreshed but could not store with the
+/// account yet. MAL may already have retired the previous refresh token, so
+/// losing this pair could disconnect MAL everywhere; it is pushed first thing
+/// on the next run.
+const MAL_PENDING_FILE: &str = "mal_pending.json";
 
 /// Reading-progress sync for one profile against one Supabase project.
 pub struct Account {
@@ -109,6 +120,8 @@ impl Account {
             // new account (in either direction).
             let _ = std::fs::remove_file(self.progress_path());
             let _ = std::fs::remove_file(self.state_path());
+            let _ = std::fs::remove_file(self.dir.join(MAL_MARK_FILE));
+            let _ = std::fs::remove_file(self.dir.join(MAL_PENDING_FILE));
         }
         self.write_owner(&session.email)?;
         self.save_session(&session)?;
@@ -175,6 +188,203 @@ impl Account {
         !crate::pending_pushes(&store, &self.load_state()).is_empty()
     }
 
+    /// Like [`Account::has_unpushed`], for the book places under `books_dir`.
+    pub fn has_unpushed_places(&self, books_dir: &Path) -> bool {
+        if !self.is_signed_in() {
+            return false;
+        }
+        let places = BookPlaces::load(books_dir);
+        !crate::pending_place_pushes(&places, &BTreeMap::new(), &self.load_state()).is_empty()
+    }
+
+    /// Reconcile the book places in `books_dir` (the device's Books folder)
+    /// the way [`Account::sync`] does manga progress: pull, merge
+    /// furthest-place-wins, push what this device is further into. Titles
+    /// and authors come from the shelf so the dashboard can name the books.
+    pub fn sync_places(&self, now: u64, books_dir: &Path) -> Result<SyncOutcome> {
+        let session = self.ensure_fresh_session(now)?;
+        let mut places = BookPlaces::load(books_dir);
+        let mut state = self.load_state();
+        let names: BTreeMap<String, (String, Option<String>)> = gideon_core::books::scan(books_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| (b.relative_path, (b.title, b.author)))
+            .collect();
+        let transport = SupabaseTransport::new(self.config.clone(), session.access_token.clone());
+        let outcome = Syncer::new(transport).sync_places(&mut places, &names, &mut state, now)?;
+        // The reader may have turned a page while this ran: fold, never
+        // overwrite.
+        places
+            .merge_save(books_dir)
+            .map_err(|e| crate::Error::Transport(e.to_string()))?;
+        self.save_state(&state)?;
+        Ok(outcome)
+    }
+
+    /// Bring the account's MyAnimeList list up to date with what it has read
+    /// (every device's synced manga chapters and books — see [`crate::mal`]).
+    ///
+    /// Does nothing — `Ok(None)` — when the account has no MAL connection (or
+    /// the user disconnected it), nothing has been finished, nothing changed
+    /// since the last good run, or an earlier failure's backoff hasn't
+    /// passed. `web_base` is the gideon web origin, whose proxy talks to MAL;
+    /// `books_dir` is this device's book library, whose local "finished"
+    /// marks count alongside the synced places. Blocking and slow (one MAL
+    /// request per series, paced): run it off the UI thread.
+    pub fn sync_mal(
+        &self,
+        now: u64,
+        web_base: &str,
+        books_dir: &Path,
+    ) -> Result<Option<crate::mal::RunOutcome>> {
+        use crate::mal;
+        use crate::{BookPlaceTransport, ProgressTransport};
+
+        let session = self.ensure_fresh_session(now)?;
+        let transport = SupabaseTransport::new(self.config.clone(), session.access_token.clone());
+        let conn = match transport.fetch_mal_connection()? {
+            mal::MalRow::Connected(conn) => conn,
+            mal::MalRow::Disconnected => {
+                // A pair refreshed here before the disconnect must not
+                // outlive it.
+                let _ = std::fs::remove_file(self.dir.join(MAL_PENDING_FILE));
+                return Ok(None);
+            }
+            mal::MalRow::Missing => return Ok(None),
+        };
+        let rows = transport.pull(None)?;
+        // Books are optional: a project without book places still syncs manga.
+        let places = transport.pull_places(None).unwrap_or_default();
+        let local = BookPlaces::load(books_dir);
+        let finished_here = |key: &str| local.get(key).is_some_and(|p| p.is_finished());
+        let manga = mal::manga_from_progress(&rows);
+        let (novels, _unplaced) = mal::novels_from_places(&places, &finished_here);
+        if manga.is_empty() && novels.is_empty() {
+            return Ok(None);
+        }
+        let sig = mal::signature(&manga, &novels);
+        let mark: Option<mal::SyncMark> = std::fs::read(self.dir.join(MAL_MARK_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        if !mal::is_due(mark.as_ref(), &sig, now) {
+            return Ok(None);
+        }
+        let outcome = match self.mal_token(&transport, &session.email, conn, now, web_base) {
+            Ok(Some(token)) => {
+                let api = mal::ProxyMal::new(web_base, token);
+                mal::run(&api, &manga, &novels, &|ms| {
+                    std::thread::sleep(std::time::Duration::from_millis(ms))
+                })
+            }
+            Ok(None) => return Ok(None), // disconnected while this ran
+            // Includes a grant MAL rejected for good: that backs off like any
+            // failure (and the web's Connect fixes it), rather than retrying
+            // every sync.
+            Err(e) => mal::RunOutcome {
+                rate_limited: e.status == Some(429),
+                error: Some(e.to_string()),
+                ..Default::default()
+            },
+        };
+        self.write_json(
+            &self.dir.join(MAL_MARK_FILE),
+            &mal::next_mark(mark.as_ref(), sig, &outcome, now),
+        )?;
+        Ok(Some(outcome))
+    }
+
+    /// A usable MAL access token: the account copy's, or a refreshed one
+    /// (written back to the account, since MAL rotates the refresh token).
+    /// `Ok(None)` means the user disconnected MAL meanwhile. This never
+    /// deletes the account copy: a pair that fails here may still be good
+    /// somewhere else, and only the user's Disconnect ends a connection.
+    fn mal_token(
+        &self,
+        transport: &SupabaseTransport,
+        email: &str,
+        account_copy: crate::mal::MalConnection,
+        now: u64,
+        web_base: &str,
+    ) -> std::result::Result<Option<String>, crate::mal::MalError> {
+        use crate::mal;
+
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Pending {
+            email: String,
+            conn: mal::MalConnection,
+        }
+        let pending_path = self.dir.join(MAL_PENDING_FILE);
+        let pending: Option<Pending> = std::fs::read(&pending_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .filter(|p: &Pending| p.email == email);
+        let mut conn = account_copy;
+        if let Some(p) = pending {
+            if p.conn.expires_at > conn.expires_at {
+                match transport.save_mal_connection(&p.conn) {
+                    Ok(true) => {
+                        let _ = std::fs::remove_file(&pending_path);
+                    }
+                    Ok(false) => {
+                        let _ = std::fs::remove_file(&pending_path);
+                        return Ok(None); // disconnected since the fetch
+                    }
+                    Err(_) => {} // keep it for next time
+                }
+                conn = p.conn;
+            } else {
+                let _ = std::fs::remove_file(&pending_path); // the account has newer
+            }
+        }
+        if conn.is_fresh(now) {
+            return Ok(Some(conn.access_token));
+        }
+        let store = |fresh: mal::MalConnection| -> Option<String> {
+            match transport.save_mal_connection(&fresh) {
+                Ok(true) => Some(fresh.access_token),
+                Ok(false) => None, // disconnected since the fetch
+                Err(_) => {
+                    // MAL already retired the old refresh token: keep the
+                    // new pair until the account can take it.
+                    let token = fresh.access_token.clone();
+                    let _ = self.write_json(
+                        &pending_path,
+                        &Pending {
+                            email: email.to_string(),
+                            conn: fresh,
+                        },
+                    );
+                    Some(token)
+                }
+            }
+        };
+        match mal::refresh(web_base, &conn.refresh_token, now) {
+            Ok(mut fresh) => {
+                fresh.username = conn.username.clone();
+                Ok(store(fresh))
+            }
+            Err(e) if matches!(e.status, Some(400 | 401)) => {
+                // Another client (the web) may have rotated the pair under
+                // us: use theirs.
+                match transport.fetch_mal_connection() {
+                    Ok(mal::MalRow::Connected(latest))
+                        if latest.refresh_token != conn.refresh_token =>
+                    {
+                        if latest.is_fresh(now) {
+                            return Ok(Some(latest.access_token));
+                        }
+                        let mut fresh = mal::refresh(web_base, &latest.refresh_token, now)?;
+                        fresh.username = latest.username;
+                        Ok(store(fresh))
+                    }
+                    Ok(mal::MalRow::Disconnected) => Ok(None),
+                    _ => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Load the signed-in session, refreshing (and persisting) the access token
     /// if it's near expiry. Errors if signed out or the refresh fails.
     fn ensure_fresh_session(&self, now: u64) -> Result<Session> {
@@ -216,6 +426,34 @@ impl Account {
         let session = self.ensure_fresh_session(now)?;
         let transport = SupabaseTransport::new(self.config.clone(), session.access_token);
         transport.fetch_pending_sends()
+    }
+
+    /// The bytes of a file the phone uploaded (a `kind = file` send).
+    pub fn download_upload(&self, now: u64, object_path: &str) -> Result<Vec<u8>> {
+        let session = self.ensure_fresh_session(now)?;
+        let transport = SupabaseTransport::new(self.config.clone(), session.access_token);
+        transport.download_upload(object_path)
+    }
+
+    /// Delete an uploaded file once it is on the device.
+    pub fn delete_upload(&self, now: u64, object_path: &str) -> Result<()> {
+        let session = self.ensure_fresh_session(now)?;
+        let transport = SupabaseTransport::new(self.config.clone(), session.access_token);
+        transport.delete_upload(object_path)
+    }
+
+    /// The OPDS catalogues added on the phone, oldest first.
+    pub fn fetch_book_catalogs(&self, now: u64) -> Result<Vec<RemoteCatalog>> {
+        let session = self.ensure_fresh_session(now)?;
+        let transport = SupabaseTransport::new(self.config.clone(), session.access_token);
+        transport.fetch_book_catalogs()
+    }
+
+    /// Mark a file send failed, with the reason the phone should show.
+    pub fn mark_send_failed(&self, now: u64, id: &str, error: &str) -> Result<()> {
+        let session = self.ensure_fresh_session(now)?;
+        let transport = SupabaseTransport::new(self.config.clone(), session.access_token);
+        transport.mark_send_failed(id, error)
     }
 
     /// Mark a send as opened (the device has shown/handled it) so it clears from

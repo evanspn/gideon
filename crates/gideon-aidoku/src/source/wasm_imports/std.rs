@@ -1,9 +1,8 @@
 #![allow(clippy::too_many_arguments)]
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use log::debug;
-use pared::sync::Parc;
 use wasm_macros::{aidoku_wasm_function, register_wasm_function};
 use wasm_shared::{
     get_memory,
@@ -574,21 +573,16 @@ fn object_get(
     let key = read_memory_string(&memory, &caller, key_offset, key_len)
         .context("failed to read key string in object_get")?;
     let wasm_store = caller.data_mut();
-    let object_ref = wasm_store
+    let value_ref = wasm_store
         .get_std_value(descriptor)
-        .context("failed to get value in object_get")?
-        .try_project(|value| match value {
-            Value::Object(obj) => Ok(obj),
-            _ => Err(anyhow!("expected Object value in object_get")),
-        })?;
-    let value = match object_ref.as_ref() {
-        ObjectValue::ValueMap(_) => object_ref.try_project(|object| {
-            if let ObjectValue::ValueMap(map) = object {
-                map.get(&key).context("key not found in ValueMap")
-            } else {
-                bail!("expected ValueMap in object_get")
-            }
-        })?,
+        .context("failed to get value in object_get")?;
+    let Value::Object(object) = value_ref.as_ref() else {
+        bail!("expected Object value in object_get")
+    };
+    let value = match object {
+        ObjectValue::ValueMap(_) => value_ref
+            .project_key(&key)
+            .context("key not found in ValueMap")?,
         ObjectValue::Manga(m) => m
             .field_as_value(&key)
             .context("key not found in Manga in object_get")?
@@ -637,7 +631,7 @@ fn object_set(
         .context("failed to get value in object_set")?
         .as_ref()
         .clone();
-    let mut hm_value = Parc::unwrap_or_clone(
+    let mut hm_value = ValueRef::unwrap_or_clone(
         wasm_store
             .get_std_value(descriptor)
             .context("failed to take value in object_set")?,
@@ -676,7 +670,7 @@ fn object_remove(
     let key = read_memory_string(&memory, &caller, key_offset, key_len)
         .context("failed to read key string in object_remove")?;
     let wasm_store = caller.data_mut();
-    let mut value = Parc::unwrap_or_clone(
+    let mut value = ValueRef::unwrap_or_clone(
         wasm_store
             .get_std_value(descriptor)
             .context("failed to take value in object_remove")?,
@@ -765,11 +759,8 @@ fn array_get(
     let value_ref = wasm_store
         .get_std_value(descriptor)
         .context("failed to get value in array_get")?
-        .try_project(|maybe_array| match maybe_array {
-            Value::Array(arr) => arr.get(index).ok_or(()),
-            _ => Err(()),
-        })
-        .map_err(|_| anyhow::anyhow!("expected array and valid index in array_get"))?;
+        .project_index(index)
+        .context("expected array and valid index in array_get")?;
     Ok(wasm_store.store_std_value(value_ref, Some(descriptor)) as i32)
 }
 
@@ -790,7 +781,7 @@ fn array_set(
     let value_ref = wasm_store
         .get_std_value(value_descriptor)
         .context("failed to get value in array_set")?;
-    let mut array_value = Parc::unwrap_or_clone(
+    let mut array_value = ValueRef::unwrap_or_clone(
         wasm_store
             .get_std_value(descriptor)
             .context("failed to take value in array_set")?,
@@ -829,13 +820,13 @@ fn array_append(
         .get_std_value(descriptor)
         .context("failed to take value in array_append")?;
     wasm_store.take_std_value(descriptor);
-    if Parc::strong_count(&array_value_ref) > 1 {
+    if ValueRef::strong_count(&array_value_ref) > 1 {
         debug!(
             "attempting to add to array with more than 1 reference (got {}), slow!",
-            Parc::strong_count(&array_value_ref)
+            ValueRef::strong_count(&array_value_ref)
         );
     }
-    let mut array_value_ref = Parc::unwrap_or_clone(array_value_ref);
+    let mut array_value_ref = ValueRef::unwrap_or_clone(array_value_ref);
     let array_value = array_value_ref
         .try_unwrap_array_mut()
         .map_err(|_| anyhow::anyhow!("expected array in array_append"))?;

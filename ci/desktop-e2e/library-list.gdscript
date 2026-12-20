@@ -1,0 +1,33 @@
+# Library tab (list view, the default), tap a row at its left part: it
+# opens the series in the reader. Centre tap comes back to the Library,
+# and a tap at the right end of the row opens it again.
+
+tap 158 1625
+wait-frame
+expect-pixel 158 1675 #a85f38 8
+# The row's progress bar: the Sample Manga row is there.
+expect-pixel 300 272 #cccccc 8
+shot library.png
+
+tap 300 200
+wait-frame
+expect-flush full
+expect-changed
+expect-pixel 632 840 #ffffff
+shot opened.png
+
+tap 632 840
+wait-frame
+expect-changed
+expect-pixel 158 1675 #a85f38 8
+shot back.png
+
+# The right end of a row opens it too: library_cell_at hit-tests the list
+# rows the list view draws, not the cover shelf's cells.
+tap 1150 200
+wait-frame 2000
+expect-flush full
+expect-changed
+expect-pixel 632 840 #ffffff
+shot opened-right-end.png
+quit

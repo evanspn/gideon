@@ -70,6 +70,20 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// A pale wash of the accent, for a band behind a heading.
+    ///
+    /// Derived from `accent` rather than stored per profile: a fifth
+    /// constant is a fifth thing a new profile can forget, and the point of
+    /// a wash is that it IS the accent, only quieter. Mixed toward white by
+    /// 85%, which keeps black text on it well clear of the contrast floor
+    /// and survives the colour filter as a visible-but-calm block.
+    pub fn accent_wash(&self) -> [u8; 3] {
+        self.accent.map(|c| {
+            let mixed = 0xFF - ((0xFF - c as u32) * 15 / 100);
+            mixed as u8
+        })
+    }
+
     /// Ink & Rust — the default profile. Warm earth.
     pub const INK_RUST: Theme = Theme {
         accent: [0xA8, 0x5F, 0x38],
@@ -405,7 +419,7 @@ pub fn draw_stat_tiles(
         return;
     }
     let pad = scaled(text_px, 0.35, 2);
-    let mark_h = scaled(text_px, 0.16, 2);
+    let mark_h = scaled(text_px, 0.26, 6);
     let inner = col_w.saturating_sub(pad);
     if inner == 0 {
         return;
@@ -605,24 +619,30 @@ pub fn draw_library_row(
             cx += used + gap / 2;
         }
     }
+    // Genres are plain text, not a second chip. Two tinted pills a single
+    // luma level apart read as one smear at 150ppi, and on a panel without a
+    // colour filter they were literally the same grey — so the two roles
+    // separate by FORM: the status is a filled chip because it is one of a
+    // few fixed states, the genres are a line of words because they are a
+    // list.
     if !row.genres.is_empty() {
-        draw_chip(
-            canvas,
-            &mut layer,
-            &clip,
-            cx,
-            chip_y,
-            chips_right.saturating_sub(cx),
-            chip_h,
-            row.genres,
-            small,
-            t.genre_tint,
-        );
+        let room = chips_right.saturating_sub(cx);
+        if room > 0 {
+            draw_text(
+                &mut layer,
+                cx.saturating_sub(clip.x0),
+                center_y(b1, band, small).saturating_sub(clip.y0),
+                small,
+                row.genres,
+                room,
+                false,
+            );
+        }
     }
 
     // --- band 2: progress bar, then how much is read and what is next.
     let b2 = y + band * 2;
-    let bar_h = scaled(text_px, 0.22, 3);
+    let bar_h = scaled(text_px, 0.32, 6);
     let bar_w = (avail * 2 / 5).max(1);
     draw_progress(
         canvas,
@@ -711,7 +731,7 @@ pub fn draw_nav_bar(
         return;
     }
     let pad = scaled(text_px, 0.3, 2);
-    let mark_h = scaled(text_px, 0.18, 2);
+    let mark_h = scaled(text_px, 0.28, 6);
     let inner = slot.saturating_sub(pad * 2);
 
     for (i, item) in items.iter().enumerate() {
@@ -911,9 +931,17 @@ pub fn draw_section_header(
 
     let pad = scaled(text_px, 0.3, 2);
     let gap = scaled(text_px, 0.35, 3);
-    let mark_w = scaled(text_px, 0.22, 2);
+    // Chunky on purpose. The colour layer resolves at half the black
+    // resolution, so a 2px mark of accent is a grey smudge on the panel
+    // however clean it looks on a monitor — colour has to arrive in blocks
+    // big enough to survive the filter.
+    let mark_w = scaled(text_px, 0.42, 7);
     // The band the label lives in: everything above the closing rule.
     let band = h.saturating_sub(1).max(1);
+    // A wash of the accent behind the whole band, so a heading reads as a
+    // band of the profile's colour rather than a line of text with a tick
+    // beside it.
+    fill_rect(canvas, &clip, x, y, w, band, t.accent_wash());
 
     // The accent block, inset from the top and bottom of the band so it reads
     // as a marker beside the label rather than a full-height slab.
@@ -998,7 +1026,7 @@ pub fn draw_setting_row(
     let pad = scaled(text_px, 0.35, 2);
     let gap = scaled(text_px, 0.4, 3);
     let small = text_px * 0.62;
-    let mark_w = scaled(text_px, 0.2, 2);
+    let mark_w = scaled(text_px, 0.32, 6);
 
     if row.selected {
         // A block down the left edge, inset from the row's own rule.
@@ -1114,7 +1142,7 @@ pub fn draw_meter(
     }
 
     let line_h = scaled(text_px, 1.25, 1);
-    let bar_h = scaled(text_px, 0.3, 3);
+    let bar_h = scaled(text_px, 0.4, 7);
     let gap = scaled(text_px, 0.25, 1);
 
     // The label, on its own line above the track.
@@ -1296,7 +1324,165 @@ mod tests {
     }
 
     fn ink_pixels(c: &RgbPage) -> usize {
-        c.pixels.chunks_exact(3).filter(|p| *p != WHITE).count()
+        c.pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|p| **p != WHITE)
+            .count()
+    }
+
+    /// Pixels dark enough to be text rather than a tint or a rule. Counting
+    /// "not white" stopped distinguishing a drawn label from an empty one
+    /// once headings gained a washed band behind them.
+    fn text_pixels(c: &RgbPage) -> usize {
+        c.pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|p| p.iter().all(|&v| v < 0x60))
+            .count()
+    }
+
+    /// Rows of the canvas that carry any accent-coloured pixel.
+    fn accent_rows(c: &RgbPage, t: &Theme) -> Vec<u32> {
+        (0..c.height)
+            .filter(|&y| (0..c.width).any(|x| c.pixel(x, y) == t.accent))
+            .collect()
+    }
+
+    #[test]
+    fn a_tiles_name_leads_and_its_value_follows() {
+        // This was backwards: the value was set loud and the name of the
+        // setting whispered under it, so scanning a grid of tiles for the one
+        // you came for meant reading the quiet line on every card.
+        //
+        // Same string on both lines, so the ONLY difference measured here is
+        // the styling.
+        let t = Theme::INK_RUST;
+        let (w, h) = (240u32, 120u32);
+        let mut c = RgbPage::new_white(w, h);
+        let tile = Tile {
+            label: "Mmmm",
+            value: "Mmmm",
+            detail: "",
+        };
+        draw_tile(&mut c, 0, 0, w, h, &tile, 40.0, &t);
+
+        let ink_between = |from: u32, to: u32| {
+            (from..to)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .filter(|&(x, y)| c.pixel(x, y).iter().all(|&v| v < 0x60))
+                .count()
+        };
+        // Split at the gap between the two lines: whichever row inside the
+        // text block carries the least ink.
+        let rows: Vec<u32> = (0..h).filter(|&y| ink_between(y, y + 1) > 0).collect();
+        let (first, last) = (rows[0], rows[rows.len() - 1]);
+        let split = (first..=last)
+            .min_by_key(|&y| ink_between(y, y + 1))
+            .unwrap();
+        let (name, value) = (ink_between(first, split), ink_between(split, last + 1));
+        assert!(
+            name > value,
+            "the value ({value} px) is set louder than the name ({name} px)"
+        );
+    }
+
+    // --- sliders ---
+
+    #[test]
+    fn a_slider_is_a_slab_you_could_put_a_thumb_on() {
+        // This control is dragged, not watched: a hairline reads as a
+        // progress bar, and at 150ppi a hairline is the first thing to smear.
+        let t = Theme::INK_RUST;
+        let (w, h) = (400u32, 100u32);
+        let mut c = RgbPage::new_white(w, h);
+        draw_slider(&mut c, 0, 0, w, h, "Brightness", 50, 40.0, &t);
+
+        let rows = accent_rows(&c, &t);
+        let (top, bottom) = (rows[0], rows[rows.len() - 1]);
+        assert!(
+            bottom - top >= h / 8,
+            "the track is {}px in a {h}px row — too thin to grab",
+            bottom - top
+        );
+        assert!(bottom < h, "the track has to stay inside its own row");
+    }
+
+    #[test]
+    fn a_sliders_track_sits_under_its_own_label_not_the_next_ones() {
+        // Stacked sliders put every label directly above the track it names.
+        // Pushing the track to the bottom of the row leaves it nearer the
+        // NEXT label than its own, and then you drag the wrong lamp.
+        let t = Theme::INK_RUST;
+        let (w, h) = (400u32, 100u32);
+        let mut c = RgbPage::new_white(w, h);
+        draw_slider(&mut c, 0, 0, w, h, "Brightness", 50, 40.0, &t);
+        let rows = accent_rows(&c, &t);
+        let track_top = rows[0];
+        let label_bottom = (0..h)
+            .rfind(|&y| (0..w).any(|x| c.pixel(x, y).iter().all(|&v| v < 0x60)))
+            .expect("the label is drawn");
+        assert!(
+            label_bottom < track_top,
+            "the label sits on top of its own track"
+        );
+        assert!(
+            track_top - label_bottom <= h / 8,
+            "{}px of air between a label and its track — from a row away it \
+             belongs to whichever label is nearer",
+            track_top - label_bottom
+        );
+    }
+
+    #[test]
+    fn the_fill_is_the_value_at_both_ends_of_the_track() {
+        // The position IS the value — that is what makes scrubbing from
+        // anywhere on the track meaningful.
+        let t = Theme::INK_RUST;
+        let (w, h) = (400u32, 100u32);
+        // One reference render fixes the row to sample; at 0% there is no
+        // fill to find the track by.
+        let mid = {
+            let mut c = RgbPage::new_white(w, h);
+            draw_slider(&mut c, 0, 0, w, h, "Brightness", 50, 40.0, &t);
+            let rows = accent_rows(&c, &t);
+            rows[rows.len() / 2]
+        };
+        let width_at = |percent: u8| {
+            let mut c = RgbPage::new_white(w, h);
+            draw_slider(&mut c, 0, 0, w, h, "Brightness", percent, 40.0, &t);
+            (0..w).filter(|&x| c.pixel(x, mid) == t.accent).count()
+        };
+        let (quarter, half, full) = (width_at(25), width_at(50), width_at(100));
+        assert!(quarter < half && half < full, "{quarter} {half} {full}");
+        assert!(
+            full >= w as usize - 2,
+            "100% has to fill the track, not stop short"
+        );
+        assert_eq!(width_at(0), 0, "0% draws no fill at all");
+    }
+
+    #[test]
+    fn nothing_a_slider_draws_escapes_its_box() {
+        // Including the leading edge, which deliberately stands proud of the
+        // track: proud of the TRACK, still inside the ROW.
+        let t = Theme::INK_RUST;
+        let mut c = RgbPage::new_white(400, 200);
+        draw_slider(&mut c, 40, 60, 300, 60, "Night warmth", 63, 40.0, &t);
+        for y in 0..200u32 {
+            for x in 0..400u32 {
+                let inside = (40..340).contains(&x) && (60..120).contains(&y);
+                if !inside {
+                    assert_eq!(
+                        c.pixel(x, y),
+                        [0xFF, 0xFF, 0xFF],
+                        "painted outside the row at ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 
     // --- themes ---
@@ -1622,7 +1808,12 @@ mod tests {
             let mut c = RgbPage::new_white(300, 60);
             let clip = Clip::new(&c, 0, 0, 300, 60);
             draw_progress(&mut c, &clip, 10, 10, 200, 8, pct, false, &t);
-            c.pixels.chunks_exact(3).filter(|p| *p == t.bar).count()
+            c.pixels
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|p| **p == t.bar)
+                .count()
         };
         assert_eq!(bar_pixels(0.0), 0);
         assert!(bar_pixels(0.5) > 0);
@@ -1747,7 +1938,7 @@ mod tests {
         bare.genres = "";
         let mut c = RgbPage::new_white(300, 100);
         draw_library_row(&mut c, 5, 5, 280, 90, &bare, 20.0, &t);
-        let has = |color: [u8; 3]| c.pixels.chunks_exact(3).any(|p| p == color);
+        let has = |color: [u8; 3]| c.pixels.as_chunks::<3>().0.contains(&color);
         assert!(!has(t.star), "a scoreless row drew a score marker");
         assert!(!has(t.status_tint), "a statusless row drew a status chip");
         assert!(!has(t.genre_tint), "a genreless row drew a genre chip");
@@ -1859,14 +2050,24 @@ mod tests {
             "the header has no accent block"
         );
         assert_eq!(c.pixel(w / 2, h - 1), RULE, "the header does not close");
-        // The block is a marker, not a slab: the far side of the band is not
-        // painted with it.
-        assert_eq!(c.pixel(w - 1, h / 2), WHITE);
+        // The band behind the label is a wash of the accent, not the accent:
+        // black text sits on it, so it has to stay near white…
+        let wash = c.pixel(w - 1, h / 2);
+        assert_eq!(wash, t.accent_wash());
+        assert!(
+            wash.iter().all(|&c| c > 0xD0),
+            "the wash must stay light enough to hold black text: {wash:?}"
+        );
+        // …and the marker still has to stand out against it.
+        assert_ne!(wash, t.accent, "the marker is a block, not the whole band");
         // An empty label still draws the band's furniture, nothing more.
         let mut bare = RgbPage::new_white(w, h);
         draw_section_header(&mut bare, 0, 0, w, h, "", 20.0, &t);
         assert!(ink_pixels(&bare) > 0);
-        assert!(ink_pixels(&c) > ink_pixels(&bare), "the label drew no ink");
+        assert!(
+            text_pixels(&c) > text_pixels(&bare),
+            "the label drew no ink"
+        );
     }
 
     #[test]
@@ -2005,7 +2206,12 @@ mod tests {
             let filled = |f: f32| {
                 let mut c = RgbPage::new_white(320, 100);
                 draw_meter(&mut c, 5, 5, 300, 90, f, "", "", 20.0, &t);
-                c.pixels.chunks_exact(3).filter(|p| *p == t.bar).count()
+                c.pixels
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .filter(|p| **p == t.bar)
+                    .count()
             };
             assert_eq!(filled(0.0), 0, "{name} filled an empty meter");
             assert!(filled(0.5) > 0, "{name} drew no fill at all");
@@ -2035,6 +2241,104 @@ mod tests {
         assert_ne!(mono.pixels, color.pixels, "the themes are not different");
     }
 
+    /// The box of every pixel that differs between two renders: what the
+    /// title alone put on the canvas.
+    fn diff_bbox(a: &RgbPage, b: &RgbPage) -> Option<(u32, u32, u32, u32)> {
+        let mut bb: Option<(u32, u32, u32, u32)> = None;
+        for y in 0..a.height {
+            for x in 0..a.width {
+                if a.pixel(x, y) != b.pixel(x, y) {
+                    bb = Some(match bb {
+                        None => (x, y, x, y),
+                        Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                    });
+                }
+            }
+        }
+        bb
+    }
+
+    /// Check a sheet title sits clear of its accent bar, the way a section
+    /// header's label does: it starts at the bar's right edge plus the
+    /// section header's gap, and no accent pixel lies inside its glyphs.
+    fn assert_title_clears_the_bar(
+        name: &str,
+        draw: impl Fn(&mut RgbPage, &str),
+        title: &str,
+        text_px: f32,
+        t: &Theme,
+    ) {
+        let (w, h) = (1264u32, 400u32);
+        let mut with = RgbPage::new_white(w, h);
+        draw(&mut with, title);
+        let mut bare = RgbPage::new_white(w, h);
+        draw(&mut bare, "");
+        let (x0, y0, x1, y1) = diff_bbox(&with, &bare).expect("the title drew nothing");
+        // Where the bar ends, read off the bare render rather than assumed:
+        // within the title's rows (below the heavy top rule, which MONO's
+        // black accent would match) and left of the ×.
+        let bar_end = (0..w / 2)
+            .filter(|&x| (y0.max(3)..=y1).any(|y| bare.pixel(x, y) == t.accent))
+            .max()
+            .expect("the sheet carries an accent bar")
+            + 1;
+        let gap = scaled(text_px, 0.35, 3);
+        assert!(
+            x0 >= bar_end + gap,
+            "{name}: title ink starts at x={x0}, inside the bar or its gap (bar ends {bar_end}, gap {gap})"
+        );
+        // The bar is read off the untitled render: in MONO the accent is the
+        // same black as the glyphs, so the titled one cannot tell them apart.
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                assert_ne!(
+                    bare.pixel(x, y),
+                    t.accent,
+                    "{name}: accent bar pixel at ({x}, {y}) inside the title glyphs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sheet_titles_start_clear_of_the_accent_bar() {
+        // On the device the bar covered the first letter of the title — the
+        // "S" of a series name on the long-press sheet, the "Q" of "Quick
+        // settings". Page section headers set their label after the bar plus
+        // a gap; sheets must too. Libra Colour metrics: 1264 wide, 38.5px.
+        let px = 38.5;
+        for (name, t) in THEMES {
+            let rows = [
+                SheetRow {
+                    label: "Open",
+                    value: "",
+                    dismiss: false,
+                },
+                SheetRow {
+                    label: "Cancel",
+                    value: "",
+                    dismiss: true,
+                },
+            ];
+            assert_title_clears_the_bar(
+                &format!("{name} sheet"),
+                |c, title| draw_sheet(c, 0, 0, 1264, 300, title, &rows, px, &t),
+                "Sample Manga",
+                px,
+                &t,
+            );
+            assert_title_clears_the_bar(
+                &format!("{name} panel"),
+                |c, title| {
+                    draw_panel(c, 0, 0, 1264, 300, title, px, &t);
+                },
+                "Quick settings",
+                px,
+                &t,
+            );
+        }
+    }
+
     #[test]
     fn the_settings_widgets_resolve_in_every_theme() {
         for (name, t) in THEMES {
@@ -2055,4 +2359,524 @@ mod tests {
             }
         }
     }
+}
+
+/// One row in a [`draw_sheet`] modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SheetRow<'a> {
+    pub label: &'a str,
+    /// The current value, right-aligned — empty for a plain action row.
+    pub value: &'a str,
+    /// Draws the row as the way out of the sheet rather than a choice in it.
+    pub dismiss: bool,
+}
+
+/// Height a sheet needs for `rows` at `row_h`, including its title bar.
+pub fn sheet_height(rows: usize, row_h: u32) -> u32 {
+    row_h + row_h * rows as u32
+}
+
+/// The × a panel's title bar carries.
+const CLOSE_GLYPH: &str = "\u{00d7}";
+
+/// The dismiss target in a panel's title bar: a square at the top right,
+/// sized to a finger rather than to the glyph inside it.
+///
+/// One source of truth — `draw_panel` centres the × in this box and the
+/// caller hit-tests against the same one, so the target can never drift away
+/// from the mark that advertises it.
+pub fn panel_close_box(x: u32, y: u32, w: u32, text_px: f32) -> (u32, u32, u32, u32) {
+    let title_h = (text_px * 1.6) as u32;
+    let side = title_h.min(w);
+    ((x + w).saturating_sub(side), y, side, title_h)
+}
+
+/// The left edge of a sheet title, and the accent bar beside it as
+/// `(bar_x, bar_w)`.
+///
+/// Spaced exactly like [`draw_section_header`]: the label starts after the
+/// bar plus the same gap, so a sheet's title never runs under its own mark.
+fn sheet_title_geometry(x: u32, text_px: f32) -> (u32, u32, u32) {
+    let pad = (text_px * 0.5) as u32;
+    let bar_x = x + pad / 2;
+    let bar_w = scaled(text_px, 0.34, 7);
+    let gap = scaled(text_px, 0.35, 3);
+    (bar_x + bar_w + gap, bar_x, bar_w)
+}
+
+/// A bottom-sheet modal: a solid panel anchored to the bottom of the screen,
+/// carrying a title and a short list of choices.
+///
+/// Deliberately NOT a dimmed backdrop. E-ink has no cheap translucency, and
+/// tinting the whole screen behind the sheet would force a full flashing
+/// refresh of everything the sheet is supposed to be layered over. Instead
+/// the panel is opaque and its top edge is a heavy 3px rule — the same trick
+/// the reader's controls sheet uses — so it reads as *in front of* the screen
+/// without repainting it.
+///
+/// The caller places it; `sheet_height` says how tall it wants to be. Rows are
+/// `row_h` tall so they clear the 88px touch floor at any panel size the
+/// layout produces.
+#[allow(clippy::too_many_arguments)] // the caller's contract; see draw_stat_tiles
+/// The bare sheet: opaque panel, heavy top edge, accent-marked title. Returns
+/// the y its content may start at.
+///
+/// Split out of [`draw_sheet`] because a sheet of VALUES wants a grid and a
+/// sheet of ACTIONS wants rows, and the panel itself is the same either way.
+/// Opaque, never a dimmed backdrop: dimming what a sheet covers means
+/// repainting it, which on this panel means flashing the very content the
+/// sheet is supposed to leave alone.
+pub fn draw_panel(
+    canvas: &mut RgbPage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    title: &str,
+    text_px: f32,
+    t: &Theme,
+) -> u32 {
+    let clip = Clip::new(canvas, x, y, w, h);
+    if clip.is_empty() {
+        return y;
+    }
+    fill_rect(canvas, &clip, x, y, w, h, [0xFF, 0xFF, 0xFF]);
+    fill_rect(canvas, &clip, x, y, w, 3, [0x00, 0x00, 0x00]);
+
+    let pad = (text_px * 0.5) as u32;
+    let title_h = (text_px * 1.6) as u32;
+    let mut layer = GrayPage::new_white(w.max(1), title_h.max(1));
+    // The dismiss target eats into the title's width, so a long title runs
+    // out of room rather than under the ×.
+    let (bx, _, bw, _) = panel_close_box(x, y, w, text_px);
+    let (title_x, bar_x, bar_w) = sheet_title_geometry(x, text_px);
+    draw_text(
+        &mut layer,
+        title_x - x,
+        (title_h.saturating_sub(text_px as u32)) / 2,
+        text_px * 0.95,
+        title,
+        bx.saturating_sub(title_x).saturating_sub(pad),
+        true,
+    );
+    // The way out, where every sheet on every platform puts it. Tapping
+    // outside still dismisses; this is for the times the sheet covers almost
+    // everything and there is barely an outside left to hit.
+    let close_px = text_px * 1.15;
+    let glyph_w = measure_text(close_px, CLOSE_GLYPH, true);
+    draw_text(
+        &mut layer,
+        (bx + bw.saturating_sub(glyph_w) / 2).saturating_sub(x),
+        (title_h.saturating_sub(close_px as u32)) / 2,
+        close_px,
+        CLOSE_GLYPH,
+        glyph_w,
+        true,
+    );
+    fill_rect(
+        canvas,
+        &clip,
+        bar_x,
+        y + pad,
+        bar_w,
+        title_h.saturating_sub(pad * 2),
+        t.accent,
+    );
+    overlay_ink_at(canvas, &layer, x, y);
+    y + title_h
+}
+
+#[allow(clippy::too_many_arguments)] // the caller's contract; see draw_stat_tiles
+pub fn draw_sheet(
+    canvas: &mut RgbPage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    title: &str,
+    rows: &[SheetRow],
+    text_px: f32,
+    t: &Theme,
+) {
+    let clip = Clip::new(canvas, x, y, w, h);
+    if clip.is_empty() {
+        return;
+    }
+    // Opaque panel, so whatever it covers needs no repaint.
+    fill_rect(canvas, &clip, x, y, w, h, [0xFF, 0xFF, 0xFF]);
+    // The heavy top edge is what makes it read as layered.
+    fill_rect(canvas, &clip, x, y, w, 3, [0x00, 0x00, 0x00]);
+
+    let row_h = if rows.is_empty() {
+        h
+    } else {
+        (h.saturating_sub(h / (rows.len() as u32 + 1))) / rows.len().max(1) as u32
+    };
+    let title_h = h.saturating_sub(row_h * rows.len() as u32);
+    let pad = (text_px * 0.5) as u32;
+
+    let mut layer = GrayPage::new_white(w.max(1), h.max(1));
+    // The title names what the sheet acts on, so it leads the rows rather
+    // than whispering above them: a modal whose subject is set smaller than
+    // its choices reads as a caption on someone else's menu.
+    let (title_x, bar_x, bar_w) = sheet_title_geometry(x, text_px);
+    draw_text(
+        &mut layer,
+        title_x - x,
+        (title_h.saturating_sub(text_px as u32)) / 2,
+        text_px * 0.95,
+        title,
+        (x + w).saturating_sub(title_x).saturating_sub(pad),
+        true,
+    );
+
+    for (i, row) in rows.iter().enumerate() {
+        let ry = title_h + i as u32 * row_h;
+        // A hairline between choices, never around them.
+        if i > 0 {
+            fill_rect(
+                canvas,
+                &clip,
+                x + pad,
+                y + ry,
+                w.saturating_sub(pad * 2),
+                1,
+                RULE,
+            );
+        }
+        let text_y = ry + (row_h.saturating_sub(text_px as u32)) / 2;
+        draw_text(
+            &mut layer,
+            pad,
+            text_y,
+            text_px * 0.85,
+            row.label,
+            w.saturating_sub(pad * 2),
+            !row.dismiss,
+        );
+        if !row.value.is_empty() {
+            let vw = measure_text(text_px * 0.85, row.value, false);
+            draw_text(
+                &mut layer,
+                w.saturating_sub(pad + vw),
+                text_y,
+                text_px * 0.85,
+                row.value,
+                vw + pad,
+                false,
+            );
+        }
+    }
+    // An accent stripe down the title, the same mark section headers carry, so
+    // the sheet belongs to the same family rather than looking like an alert.
+    fill_rect(
+        canvas,
+        &clip,
+        bar_x,
+        y + pad,
+        bar_w,
+        title_h.saturating_sub(pad * 2),
+        t.accent,
+    );
+    overlay_ink_at(canvas, &layer, x, y);
+}
+
+// ---------------------------------------------------------------------------
+// Grids
+// ---------------------------------------------------------------------------
+
+/// A grid of equal cells inside a box, and the arithmetic to place them.
+///
+/// Kept as data rather than baked into a draw call because every grid on the
+/// device has to be hit-tested as well as drawn, and the only way those two
+/// stay in agreement is to ask the same value for both. Rows are derived from
+/// the item count, never from the height: a grid that quietly reflowed under a
+/// caller's feet would put a tap on the wrong cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridLayout {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub cols: u32,
+    pub cell_h: u32,
+    pub gap: u32,
+}
+
+impl GridLayout {
+    /// A grid `cols` wide with cells `cell_h` tall.
+    pub fn new(x: u32, y: u32, width: u32, cols: u32, cell_h: u32, gap: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            cols: cols.max(1),
+            cell_h,
+            gap,
+        }
+    }
+
+    /// Cell width: the leftover after the gaps between columns.
+    pub fn cell_w(&self) -> u32 {
+        let gaps = self.gap.saturating_mul(self.cols.saturating_sub(1));
+        self.width.saturating_sub(gaps) / self.cols
+    }
+
+    /// Rows needed for `count` cells.
+    pub fn rows(&self, count: usize) -> u32 {
+        (count as u32).div_ceil(self.cols)
+    }
+
+    /// Total height for `count` cells, gaps included.
+    pub fn height(&self, count: usize) -> u32 {
+        let rows = self.rows(count);
+        rows.saturating_mul(self.cell_h)
+            .saturating_add(self.gap.saturating_mul(rows.saturating_sub(1)))
+    }
+
+    /// The rect of cell `index`: `(x, y, w, h)`.
+    pub fn cell(&self, index: usize) -> (u32, u32, u32, u32) {
+        let col = index as u32 % self.cols;
+        let row = index as u32 / self.cols;
+        (
+            self.x + col * (self.cell_w() + self.gap),
+            self.y + row * (self.cell_h + self.gap),
+            self.cell_w(),
+            self.cell_h,
+        )
+    }
+
+    /// Which cell a point lands in, or `None` for the gaps and everything
+    /// outside. `count` bounds it so a tap past the last cell in a ragged
+    /// final row does nothing instead of activating a cell that isn't there.
+    pub fn hit(&self, x: u32, y: u32, count: usize) -> Option<usize> {
+        (0..count).find(|i| {
+            let (cx, cy, cw, ch) = self.cell(*i);
+            x >= cx && x < cx + cw && y >= cy && y < cy + ch
+        })
+    }
+}
+
+/// One cell of a settings grid: what it is, what it is set to, and the line
+/// of explanation under it.
+pub struct Tile<'a> {
+    pub label: &'a str,
+    /// The current value. Empty for a cell that navigates rather than cycles.
+    pub value: &'a str,
+    pub detail: &'a str,
+}
+
+/// Draw one tile: label above, value below it in the size that carries, and
+/// the detail line last.
+///
+/// A framed cell rather than a full row, because on a panel this shape a
+/// fifteen-item list is two screens of scrolling while the same fifteen items
+/// as tiles are one screen you can take in at a glance. The frame is a 1px
+/// rule and the fills are flat — a partial refresh has to be able to repaint
+/// one cell without the panel reconstructing a gradient.
+#[allow(clippy::too_many_arguments)] // the caller's contract; see draw_stat_tiles
+pub fn draw_tile(
+    canvas: &mut RgbPage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    tile: &Tile,
+    text_px: f32,
+    t: &Theme,
+) {
+    let clip = Clip::new(canvas, x, y, w, h);
+    if clip.is_empty() || w == 0 || h == 0 {
+        return;
+    }
+    let mut layer = clip.text_layer();
+
+    let pad = scaled(text_px, 0.32, 3);
+    // The NAME leads, bold. A tile is read to find the setting you came for;
+    // the value only matters once you have found it, and setting the value in
+    // the loud style put every tile's changing half in charge of the scan.
+    let label_px = text_px * 0.8;
+    let value_px = text_px * 0.72;
+    let detail_px = text_px * 0.55;
+    let inner = w.saturating_sub(pad * 2);
+
+    // The frame, and an accent bar down its left edge — the same mark the
+    // section headers carry, so a tile reads as part of the same family.
+    fill_rect(canvas, &clip, x, y, w, 1, RULE);
+    fill_rect(canvas, &clip, x, y + h.saturating_sub(1), w, 1, RULE);
+    fill_rect(canvas, &clip, x, y, 1, h, RULE);
+    fill_rect(canvas, &clip, x + w.saturating_sub(1), y, 1, h, RULE);
+    // Wide enough to read as a block of colour at 150ppi rather than a
+    // coloured hairline, which is what the filter turns a thin one into.
+    let mark_w = scaled(text_px, 0.34, 7);
+    fill_rect(canvas, &clip, x, y, mark_w, h, t.accent);
+
+    let tx = x + mark_w + pad;
+    let inner = inner.saturating_sub(mark_w);
+    // A tile that navigates rather than cycles carries a chevron at its top
+    // right instead of a value: "›" set as the value read as a shrug on a
+    // line of its own.
+    let navigates = tile.value == "›";
+
+    // Lines first, then centre the block: a grid sizes its cells to fill the
+    // panel, and two lines pinned to the top-left of a tall card read as a
+    // rendering accident rather than a card.
+    let mut lines: Vec<(&str, f32, bool)> = Vec::new();
+    if !tile.label.is_empty() {
+        lines.push((tile.label, label_px, true));
+    }
+    if !tile.value.is_empty() && !navigates {
+        lines.push((tile.value, value_px, false));
+    }
+    if !tile.detail.is_empty() {
+        lines.push((tile.detail, detail_px, false));
+    }
+    let block: u32 = lines.iter().map(|(_, px, _)| (px * 1.3) as u32).sum();
+    let mut ty = y + (h.saturating_sub(block) / 2).max(pad);
+
+    let chevron_w = if navigates {
+        measure_text(label_px, "›", false)
+    } else {
+        0
+    };
+    if navigates {
+        draw_text(
+            &mut layer,
+            (x + w).saturating_sub(pad + chevron_w + clip.x0),
+            ty.saturating_sub(clip.y0),
+            label_px,
+            "›",
+            chevron_w,
+            false,
+        );
+    }
+    for (i, (text, px, bold)) in lines.iter().enumerate() {
+        if ty + *px as u32 > y + h {
+            break;
+        }
+        // Only the first line makes room for the chevron; the lines under it
+        // run the full width.
+        let width = if i == 0 {
+            inner.saturating_sub(chevron_w)
+        } else {
+            inner
+        };
+        draw_text(
+            &mut layer,
+            tx.saturating_sub(clip.x0),
+            ty.saturating_sub(clip.y0),
+            *px,
+            text,
+            width,
+            *bold,
+        );
+        ty += (px * 1.3) as u32;
+    }
+    overlay_ink_at(canvas, &layer, clip.x0, clip.y0);
+}
+
+/// A labelled slider: a track with a filled portion, the value at the right,
+/// and tick marks at the quarters.
+///
+/// Drawn rather than dragged — the caller decides what a tap at a given x
+/// means. The point on this panel is that a value with a *position* can be
+/// judged at a glance, where "brightness: 40" has to be read and compared to
+/// a number you no longer remember.
+///
+/// The fill is a block of the accent, the track a flat grey, and the ticks
+/// black: nothing here is a hairline, and nothing depends on hue — on a mono
+/// panel the fill is still visibly a different length.
+#[allow(clippy::too_many_arguments)] // the caller's contract; see draw_stat_tiles
+pub fn draw_slider(
+    canvas: &mut RgbPage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    label: &str,
+    percent: u8,
+    text_px: f32,
+    t: &Theme,
+) {
+    let clip = Clip::new(canvas, x, y, w, h);
+    if clip.is_empty() || w == 0 || h == 0 {
+        return;
+    }
+    let mut layer = clip.text_layer();
+    let pad = scaled(text_px, 0.3, 3);
+    let label_px = text_px * 0.72;
+    let percent = percent.min(100);
+
+    let value = format!("{percent}%");
+    let value_w = measure_text(label_px, &value, true);
+    draw_text(
+        &mut layer,
+        x.saturating_sub(clip.x0),
+        y.saturating_sub(clip.y0),
+        label_px,
+        label,
+        w.saturating_sub(value_w + pad),
+        false,
+    );
+    draw_text(
+        &mut layer,
+        (x + w).saturating_sub(value_w + clip.x0),
+        y.saturating_sub(clip.y0),
+        label_px,
+        &value,
+        value_w,
+        true,
+    );
+
+    // The track is a slab, not a rule: the whole row is the grab zone, and a
+    // control you drag has to LOOK like something you can put a thumb on. A
+    // hairline reads as a progress bar you are meant to watch.
+    //
+    // It sits directly under its own label with the leftover space falling
+    // BELOW it, so a stack of sliders never leaves a track floating between
+    // two labels — closer to the next one's name than to its own.
+    let label_h = (label_px * 1.25) as u32;
+    let track_h = scaled(text_px, 0.85, 14).min(h.saturating_sub(label_h).max(1));
+    let track_y = y + label_h.min(h.saturating_sub(track_h));
+    fill_rect(canvas, &clip, x, track_y, w, track_h, [0xD8, 0xD8, 0xD8]);
+    let filled = (w as u64 * percent as u64 / 100) as u32;
+    fill_rect(canvas, &clip, x, track_y, filled, track_h, t.accent);
+
+    // Quarter ticks notched INTO the track — outside it they were a row of
+    // floating specks, and at 150ppi specks are the first thing to smear.
+    for q in 1..4u32 {
+        let tx = x + w * q / 4;
+        let tick_h = (track_h / 3).max(2);
+        let colour = if tx < x + filled {
+            [0xFF, 0xFF, 0xFF]
+        } else {
+            RULE
+        };
+        fill_rect(canvas, &clip, tx, track_y, 2, tick_h, colour);
+        fill_rect(
+            canvas,
+            &clip,
+            tx,
+            track_y + track_h - tick_h,
+            2,
+            tick_h,
+            colour,
+        );
+    }
+
+    // The leading edge, standing a little proud of the track top and bottom:
+    // where the value IS, without a knob you have to catch to move it.
+    if filled > 0 && filled < w {
+        let grip_w = scaled(text_px, 0.18, 4);
+        let over = (track_h / 4).max(2);
+        fill_rect(
+            canvas,
+            &clip,
+            (x + filled).saturating_sub(grip_w),
+            track_y.saturating_sub(over),
+            grip_w,
+            track_h + over * 2,
+            t.accent,
+        );
+    }
+    overlay_ink_at(canvas, &layer, clip.x0, clip.y0);
 }

@@ -70,8 +70,37 @@ pub struct Settings {
     /// defaults.
     pub source_lists: Vec<String>,
 
-    /// If set, only show sources/chapters for these languages.
+    /// Which languages the source catalogue is filtered to, as the source
+    /// lists spell them ("en", "ja", …). Empty means no filtering.
+    ///
+    /// Defaults to English rather than to "everything": the community list is
+    /// every language at once, so an unfiltered catalogue means a widened
+    /// search quietly installs Turkish and Indonesian sources and returns
+    /// their results, which is nobody's idea of a search. Someone who wants
+    /// the whole catalogue back sets this to `[]`.
+    ///
+    /// Only the *available* catalogue is filtered. Sources already installed
+    /// keep working and keep being searched, whatever language they are — a
+    /// filter that retroactively hid a source could strand a reader halfway
+    /// through a series.
     pub languages: Vec<String>,
+
+    /// OPDS catalogues the Books screen browses, in display order. Device-
+    /// global for the same reason `source_lists` is: a catalogue is a place
+    /// books come from, not a reader's taste.
+    ///
+    /// Defaults to Project Gutenberg alone. Standard Ebooks puts its feed
+    /// behind a Patrons Circle login and Feedbooks' public catalogue is gone,
+    /// so it is the one open catalogue that actually answers. A reader's own
+    /// library — a Calibre content server speaks OPDS at `/opds` — is added
+    /// here by hand in settings.json; typing a URL on an e-ink keyboard is
+    /// not a thing anyone should have to do.
+    ///
+    /// Parsed leniently: an entry missing its URL is dropped rather than
+    /// failing the whole file, and an explicit `[]` means "no catalogues"
+    /// (the screen then says how to add one) rather than the default.
+    #[serde(deserialize_with = "lenient_book_catalogs")]
+    pub book_catalogs: Vec<BookCatalog>,
 
     /// Profiles: each profile sees its own library subdirectory. The
     /// "default" profile uses the library root (existing books stay
@@ -144,6 +173,46 @@ pub struct Settings {
     #[serde(deserialize_with = "lenient_library_view")]
     pub library_view: String,
 
+    /// What Today draws above the Continue card: "heatmap" (the activity
+    /// grid, months at a glance) or "calendar" (this month, with a bar per
+    /// series continuing across the days it was read).
+    ///
+    /// Two views of the same reading history, answering different questions
+    /// — "how much, lately" against "what was I on, and for how many days
+    /// running" — so it is a taste, and taste is per profile. Parsed
+    /// leniently: an unknown value means the default.
+    #[serde(default = "default_stats_view")]
+    #[serde(deserialize_with = "lenient_stats_view")]
+    pub stats_view: String,
+
+    /// Text size for gideon's book reader, in pixels (28–80). Parsed
+    /// leniently — anything out of range or wrong-typed means the default.
+    #[serde(default = "default_book_text_px")]
+    #[serde(deserialize_with = "lenient_book_text_px")]
+    pub book_text_px: u32,
+
+    /// Line spacing in gideon's book reader: "tight", "normal" or "loose".
+    /// Parsed leniently — anything else means normal.
+    #[serde(default = "default_book_line_spacing")]
+    #[serde(deserialize_with = "lenient_book_line_spacing")]
+    pub book_line_spacing: String,
+
+    /// Side margins in gideon's book reader: "narrow", "normal" or "wide".
+    /// Parsed leniently — anything else means normal.
+    #[serde(default = "default_book_margins")]
+    #[serde(deserialize_with = "lenient_book_margins")]
+    pub book_margins: String,
+
+    /// The typeface of gideon's book reader, one of [`BOOK_FONTS`]. Parsed
+    /// leniently — anything else means sans.
+    #[serde(default = "default_book_font")]
+    #[serde(deserialize_with = "lenient_book_font")]
+    pub book_font: String,
+
+    /// Night mode in gideon's book reader: white text on black.
+    #[serde(default)]
+    pub book_night: bool,
+
     /// Page turns between full (flashing) e-ink refreshes. Higher flashes
     /// less often (smoother reading) but lets ghosting build up longer.
     /// Parsed leniently — out-of-range or wrong-typed values fall back to the
@@ -194,11 +263,85 @@ pub struct Settings {
     pub finished_cleanup_hours: u32,
 }
 
+/// One OPDS catalogue on the Books screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookCatalog {
+    /// What the row says. Falls back to the URL's host when empty.
+    #[serde(default)]
+    pub name: String,
+    /// The catalogue's root feed.
+    pub url: String,
+}
+
+impl BookCatalog {
+    /// The catalogue(s) a fresh install browses.
+    pub fn defaults() -> Vec<BookCatalog> {
+        vec![BookCatalog {
+            name: "Project Gutenberg".to_string(),
+            url: "https://www.gutenberg.org/ebooks.opds/".to_string(),
+        }]
+    }
+
+    /// The Internet Archive, built in beside the configured catalogues (the
+    /// device always offers it; see the gateway's `book_catalogs`). Its URL
+    /// is the root `gideon_sources::archive` answers for.
+    pub fn internet_archive() -> BookCatalog {
+        BookCatalog {
+            name: "Search all free books".to_string(),
+            url: "https://archive.org/".to_string(),
+        }
+    }
+
+    /// The row label: the name, or the host when the name was left blank.
+    pub fn label(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.trim().to_string();
+        }
+        url::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| self.url.clone())
+    }
+}
+
+/// `book_catalogs`: a list of `{name, url}`; entries that are not objects
+/// with a non-empty string `url` are dropped. A wrong-typed field falls back
+/// to the defaults. An explicit empty list is kept as empty.
+fn lenient_book_catalogs<'de, D>(d: D) -> std::result::Result<Vec<BookCatalog>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: serde_json::Value = Deserialize::deserialize(d)?;
+    let Some(items) = raw.as_array() else {
+        return Ok(BookCatalog::defaults());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let url = item.get("url")?.as_str()?.trim();
+            if url.is_empty() || url::Url::parse(url).is_err() {
+                return None;
+            }
+            let name = item
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some(BookCatalog {
+                name,
+                url: url.to_string(),
+            })
+        })
+        .collect())
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             source_lists: Vec::new(),
-            languages: Vec::new(),
+            languages: vec!["en".to_string()],
+            book_catalogs: BookCatalog::defaults(),
             profiles: vec!["default".to_string()],
             active_profile: "default".to_string(),
             storage_size_limit: StorageSize(DEFAULT_STORAGE_LIMIT_BYTES),
@@ -210,6 +353,12 @@ impl Default for Settings {
             color_post_process: "vivid".to_string(),
             color_profile: default_color_profile(),
             library_view: default_library_view(),
+            stats_view: default_stats_view(),
+            book_text_px: default_book_text_px(),
+            book_line_spacing: default_book_line_spacing(),
+            book_margins: default_book_margins(),
+            book_font: default_book_font(),
+            book_night: false,
             reader_full_refresh_interval: 8,
             auto_rotate_spreads: false,
             wifi_auto_connect: true,
@@ -359,19 +508,147 @@ fn default_color_profile() -> String {
 }
 
 /// The Library view a fresh install uses.
+///
+/// The dense list, not the cover shelf. The list is the view that answers
+/// the question you actually have in front of a library — what is on the
+/// device, how much of it is unread, what is next — and hiding it behind a
+/// title-bar tap meant nobody would ever find it. The shelf is still one tap
+/// away for browsing by art, and the choice is per profile and sticky.
 fn default_library_view() -> String {
-    "shelf".to_string()
+    "list".to_string()
 }
 
-/// Lenient `library_view` parsing: "list" passes through, anything else
-/// means the cover shelf.
+/// The smallest, default and largest book text sizes, in pixels: a 300 dpi
+/// panel wants ~44px for a comfortable novel page.
+pub const BOOK_TEXT_PX_MIN: u32 = 28;
+pub const BOOK_TEXT_PX_MAX: u32 = 80;
+
+fn default_book_text_px() -> u32 {
+    44
+}
+
+/// The text sizes the reader's size slider snaps to: twelve, from the
+/// smallest to the largest the reader allows, closer together at the small
+/// end where a step is a bigger share of the size.
+pub const BOOK_TEXT_PX_STEPS: [u32; 12] = [28, 32, 36, 40, 44, 48, 52, 56, 62, 68, 74, 80];
+/// Line spacing choices, and their line height as a multiple of the size.
+pub const BOOK_LINE_SPACINGS: [(&str, f32); 3] =
+    [("tight", 1.25), ("normal", 1.45), ("loose", 1.7)];
+/// Margin choices, and their width as a multiple of the layout pad.
+pub const BOOK_MARGINS: [(&str, u32); 3] = [("narrow", 1), ("normal", 3), ("wide", 5)];
+
+fn default_book_line_spacing() -> String {
+    "normal".to_string()
+}
+
+fn default_book_margins() -> String {
+    "normal".to_string()
+}
+
+/// The reader's typefaces, as stored.
+pub const BOOK_FONTS: [&str; 12] = [
+    "sans",
+    "serif",
+    "literata",
+    "bitter",
+    "baskerville",
+    "garamond",
+    "lora",
+    "merriweather",
+    "open-sans",
+    "jost",
+    "hyperlegible",
+    "opendyslexic",
+];
+
+fn default_book_font() -> String {
+    "sans".to_string()
+}
+
+fn lenient_book_font<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(
+        match value.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(s) if BOOK_FONTS.contains(&s.as_str()) => s,
+            _ => default_book_font(),
+        },
+    )
+}
+
+fn lenient_book_line_spacing<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(
+        match value.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(s) if BOOK_LINE_SPACINGS.iter().any(|(n, _)| *n == s) => s,
+            _ => default_book_line_spacing(),
+        },
+    )
+}
+
+fn lenient_book_margins<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(
+        match value.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(s) if BOOK_MARGINS.iter().any(|(n, _)| *n == s) => s,
+            _ => default_book_margins(),
+        },
+    )
+}
+
+fn lenient_book_text_px<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<u32, D::Error> {
+    let raw: serde_json::Value = Deserialize::deserialize(d)?;
+    Ok(raw
+        .as_u64()
+        .map(|v| v as u32)
+        .filter(|v| (BOOK_TEXT_PX_MIN..=BOOK_TEXT_PX_MAX).contains(v))
+        .unwrap_or_else(default_book_text_px))
+}
+
+fn default_stats_view() -> String {
+    "heatmap".to_string()
+}
+
+/// Lenient `stats_view` parsing: "heatmap" and "calendar" pass through,
+/// anything else falls back to the default. Both are named explicitly so
+/// neither depends on which one the default happens to be — the bug the
+/// library view shipped with.
+fn lenient_stats_view<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+        match value.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(s) if s == "heatmap" || s == "calendar" => s,
+            _ => default_stats_view(),
+        },
+    )
+}
+
+/// Lenient `library_view` parsing: "list" and "shelf" pass through, anything
+/// else falls back to the default.
+///
+/// This used to read "anything that isn't `list` means the shelf", which was
+/// right while the shelf WAS the default. Once the dense list became the
+/// default the same branch quietly inverted: `"library_view": "shelf"` fell
+/// through to the fallback and came back as `"list"`, so choosing the cover
+/// shelf survived until the next read of the file — which is every repaint.
+/// Both known values are named explicitly now, so neither depends on which
+/// one the default happens to be.
 fn lenient_library_view<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<String, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(
         match value.as_str().map(|s| s.trim().to_ascii_lowercase()) {
-            Some(s) if s == "list" => s,
+            Some(s) if s == "list" || s == "shelf" => s,
             _ => default_library_view(),
         },
     )
@@ -471,6 +748,9 @@ impl Settings {
         if let Some(v) = p.library_view.clone() {
             self.library_view = v;
         }
+        if let Some(v) = p.stats_view.clone() {
+            self.stats_view = v;
+        }
         if let Some(v) = p.predownload_unread_chapters {
             self.predownload_unread_chapters = v;
         }
@@ -566,6 +846,11 @@ pub struct ProfileSettings {
     #[serde(deserialize_with = "opt_library_view")]
     pub library_view: Option<String>,
 
+    /// See [`Settings::stats_view`]. `None` = use the device value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "opt_stats_view")]
+    pub stats_view: Option<String>,
+
     /// See [`Settings::predownload_unread_chapters`]. `None` = use the device
     /// value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -631,6 +916,7 @@ impl ProfileSettings {
             reader_full_refresh_interval: Some(s.reader_full_refresh_interval),
             color_profile: Some(s.color_profile.clone()),
             library_view: Some(s.library_view.clone()),
+            stats_view: Some(s.stats_view.clone()),
             predownload_unread_chapters: Some(s.predownload_unread_chapters),
             finished_cleanup_hours: Some(s.finished_cleanup_hours),
         }
@@ -722,6 +1008,20 @@ fn opt_library_view<'de, D: serde::Deserializer<'de>>(
     Ok(
         match value.as_str().map(|s| s.trim().to_ascii_lowercase()) {
             Some(s) if s == "shelf" || s == "list" => Some(s),
+            _ => None,
+        },
+    )
+}
+
+/// Lenient optional `stats_view`: "heatmap" or "calendar" count as stated,
+/// anything else as "not stated" so the device value shows through.
+fn opt_stats_view<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+        match value.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(s) if s == "heatmap" || s == "calendar" => Some(s),
             _ => None,
         },
     )
@@ -942,6 +1242,10 @@ mod tests {
         let s = Settings {
             source_lists: vec!["https://example.com/index.json".into()],
             languages: vec!["en".into(), "es".into()],
+            book_catalogs: vec![BookCatalog {
+                name: "Home".into(),
+                url: "http://calibre.local:8080/opds".into(),
+            }],
             profiles: vec!["default".into(), "alex".into()],
             active_profile: "alex".into(),
             storage_size_limit: StorageSize(500 * 1024 * 1024),
@@ -950,10 +1254,16 @@ mod tests {
             reader_fit: "fit-width".into(),
             color_profile: "indigo".into(),
             library_view: "list".into(),
+            stats_view: "calendar".into(),
             reader_rotation: 90,
             reader_rotation_locked: false,
             color_post_process: "standard".into(),
             reader_full_refresh_interval: 12,
+            book_text_px: 52,
+            book_line_spacing: "loose".into(),
+            book_margins: "wide".into(),
+            book_font: "literata".into(),
+            book_night: true,
             auto_rotate_spreads: true,
             wifi_auto_connect: false,
             idle_suspend_minutes: 5,
@@ -965,6 +1275,90 @@ mod tests {
 
         let loaded = Settings::load(dir.path()).unwrap();
         assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn a_fresh_install_browses_project_gutenberg() {
+        let s = Settings::default();
+        assert_eq!(s.book_catalogs.len(), 1);
+        assert_eq!(s.book_catalogs[0].label(), "Project Gutenberg");
+        assert_eq!(
+            s.book_catalogs[0].url,
+            "https://www.gutenberg.org/ebooks.opds/"
+        );
+    }
+
+    #[test]
+    fn book_catalogs_parse_leniently() {
+        let dir = tempfile::tempdir().unwrap();
+        // A hand-added Calibre server with no name, a junk entry, a bad URL
+        // and a missing url: only the usable ones survive, labelled by host.
+        std::fs::write(
+            Settings::path(dir.path()),
+            r#"{"book_catalogs": [
+                {"url": "http://calibre.local:8080/opds"},
+                {"name": "Named", "url": "https://books.example/opds"},
+                "junk", 7, {"name": "no url"}, {"url": "not a url"}, {"url": ""}
+            ]}"#,
+        )
+        .unwrap();
+        let s = Settings::load(dir.path()).unwrap();
+        let labels: Vec<String> = s.book_catalogs.iter().map(BookCatalog::label).collect();
+        assert_eq!(labels, vec!["calibre.local", "Named"]);
+
+        // An explicit empty list is "no catalogues", not the default.
+        std::fs::write(Settings::path(dir.path()), r#"{"book_catalogs": []}"#).unwrap();
+        assert!(Settings::load(dir.path()).unwrap().book_catalogs.is_empty());
+
+        // A wrong type falls back to the default rather than an empty screen.
+        std::fs::write(
+            Settings::path(dir.path()),
+            r#"{"book_catalogs": "gutenberg"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::load(dir.path()).unwrap().book_catalogs,
+            BookCatalog::defaults()
+        );
+
+        // Missing entirely: the default.
+        std::fs::write(Settings::path(dir.path()), r#"{}"#).unwrap();
+        assert_eq!(
+            Settings::load(dir.path()).unwrap().book_catalogs,
+            BookCatalog::defaults()
+        );
+    }
+
+    #[test]
+    fn book_catalogs_round_trip_through_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.book_catalogs.push(BookCatalog {
+            name: "Home".into(),
+            url: "http://calibre.local:8080/opds".into(),
+        });
+        s.save(dir.path()).unwrap();
+        assert_eq!(
+            Settings::load(dir.path()).unwrap().book_catalogs,
+            s.book_catalogs
+        );
+    }
+
+    /// A fresh install filters the source catalogue to English. Without a
+    /// default here the setting is inert, and a widened search installs
+    /// whatever the all-languages community list offers next.
+    #[test]
+    fn a_fresh_install_filters_sources_to_english() {
+        assert_eq!(Settings::default().languages, vec!["en".to_string()]);
+    }
+
+    /// Opting out has to stay possible, and an explicit empty list is how:
+    /// it must survive a load rather than being re-defaulted to English.
+    #[test]
+    fn an_explicit_empty_language_list_means_no_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(Settings::path(dir.path()), r#"{"languages": []}"#).unwrap();
+        assert!(Settings::load(dir.path()).unwrap().languages.is_empty());
     }
 
     #[test]
@@ -1105,6 +1499,10 @@ mod tests {
         Settings {
             source_lists: vec!["https://example.com/index.json".into()],
             languages: vec!["en".into()],
+            book_catalogs: vec![BookCatalog {
+                name: "Home".into(),
+                url: "http://calibre.local:8080/opds".into(),
+            }],
             profiles: vec!["default".into(), "alex".into()],
             active_profile: "alex".into(),
             storage_size_limit: StorageSize(500 * 1024 * 1024),
@@ -1116,7 +1514,13 @@ mod tests {
             color_post_process: "standard".into(),
             color_profile: "sumi".into(),
             library_view: "list".into(),
+            stats_view: "calendar".into(),
             reader_full_refresh_interval: 20,
+            book_text_px: 36,
+            book_line_spacing: "tight".into(),
+            book_margins: "narrow".into(),
+            book_font: "sans".into(),
+            book_night: false,
             auto_rotate_spreads: true,
             wifi_auto_connect: false,
             idle_suspend_minutes: 5,
@@ -1268,6 +1672,7 @@ mod tests {
 
         assert_eq!(merged.source_lists, device.source_lists);
         assert_eq!(merged.languages, device.languages);
+        assert_eq!(merged.book_catalogs, device.book_catalogs);
         assert_eq!(merged.profiles, device.profiles);
         assert_eq!(merged.active_profile, device.active_profile);
         assert_eq!(merged.storage_size_limit, device.storage_size_limit);
@@ -1365,5 +1770,27 @@ mod tests {
             err.to_string().contains("much wow"),
             "unhelpful error: {err}"
         );
+    }
+    #[test]
+    fn the_cover_shelf_survives_a_round_trip_through_settings_json() {
+        // The lenient parser said "anything that isn't list means the shelf",
+        // which inverted the moment the list became the default: "shelf"
+        // fell through to the fallback and read back as "list", so choosing
+        // the shelf lasted until the next read of the file.
+        let dir = tempfile::tempdir().unwrap();
+        Settings {
+            library_view: "shelf".into(),
+            ..Settings::default()
+        }
+        .save(dir.path())
+        .unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap().library_view, "shelf");
+
+        // And a value from neither vocabulary still lands on the default
+        // rather than erroring.
+        let path = Settings::path(dir.path());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, raw.replace("\"shelf\"", "\"grid\"")).unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap().library_view, "list");
     }
 }

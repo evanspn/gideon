@@ -3,6 +3,7 @@
 //! the Aidoku WASM runtime — the same flow bobo provides inside KOReader.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use futures::StreamExt as _;
@@ -10,9 +11,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use gideon_aidoku::source::Source;
-use gideon_core::{SeriesIndex, SeriesRef, Settings};
+use gideon_core::{SeriesIndex, SeriesMeta, SeriesRef, Settings};
 use gideon_sources::storage::sanitize;
-use gideon_sources::{pages_to_cbz, Fetcher, SourceLists, UreqFetcher};
+use gideon_sources::{pages_to_cbz, FetchPolicy, Fetcher, SourceLists, UreqFetcher};
 
 fn sources_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("sources")
@@ -386,6 +387,24 @@ pub fn cmd_manga_download(
     Ok(())
 }
 
+/// How long cached MyAnimeList metadata is trusted before it is worth
+/// re-checking.
+///
+/// Metadata is not news. A score and a genre list are effectively fixed; the
+/// two fields that move are the chapter count, when new chapters are
+/// released, and the score, when a series ends badly enough to drag it. A
+/// fortnight catches both long before anyone would notice, and keeps a
+/// library open from being a burst of requests every single time.
+const METADATA_MAX_AGE: u64 = 14 * 24 * 60 * 60;
+
+/// Seconds since the unix epoch, or 0 if the clock is before it.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Series titles whose MyAnimeList lookup has already been attempted in this
 /// run of gideon, matched or not.
 ///
@@ -404,6 +423,13 @@ fn claim_metadata_lookup(title: &str) -> bool {
     tried.insert(title.to_string())
 }
 
+/// The fetcher MyAnimeList lookups go through: bounded to a few seconds
+/// against a dead or blackholed host ([`FetchPolicy::BEST_EFFORT`]), because
+/// nobody is waiting on the answer.
+pub fn metadata_fetcher() -> UreqFetcher {
+    UreqFetcher::with_policy(FetchPolicy::BEST_EFFORT)
+}
+
 /// Fill in `series_dir`'s cached MyAnimeList metadata, if it hasn't got any.
 ///
 /// Metadata is a nicety on top of a download that has already succeeded, so
@@ -411,7 +437,10 @@ fn claim_metadata_lookup(title: &str) -> bool {
 /// never propagates an error, and every failure mode — offline, MyAnimeList
 /// down (its API answers 504 for every request while it is), an unknown
 /// title, an unwritable index — leaves the library exactly as it was. Call it
-/// **after** the work the user asked for is finished, never in front of it.
+/// **after** the work the user asked for is finished, never in front of it;
+/// the device UI runs it on its own background thread
+/// (`ui::metadata::MetadataQueue`) so it never sits between two chapters of a
+/// batch.
 ///
 /// The lookup is skipped entirely unless the series is in the index and has
 /// no metadata yet, so re-recording a series on every chapter download costs
@@ -422,25 +451,44 @@ pub fn cache_series_metadata(library: &Path, series_dir: &str) {
     if !gideon_device::network::is_online() {
         return;
     }
-    cache_series_metadata_with(library, series_dir, &UreqFetcher::new());
+    cache_series_metadata_with(library, series_dir, &metadata_fetcher());
 }
 
 /// [`cache_series_metadata`] with the fetcher injected, so the gating and the
 /// failure handling are testable without a network.
 fn cache_series_metadata_with(library: &Path, series_dir: &str, fetcher: &dyn Fetcher) {
-    let mut index = SeriesIndex::load(library);
-    let Some(series) = index.get(series_dir) else {
+    cache_series_metadata_locked(library, series_dir, fetcher, &Mutex::new(()));
+}
+
+/// [`cache_series_metadata_with`], serializing its index write with `guard`
+/// — the lock every chapter download takes to record itself.
+///
+/// The request runs **without** the guard (holding it would stall every
+/// download's bookkeeping behind MyAnimeList). The index is then reloaded
+/// under the guard and only the metadata is written into it, so a chapter
+/// recorded while the request was in flight is never overwritten by the
+/// stale copy loaded before it.
+pub(crate) fn cache_series_metadata_locked(
+    library: &Path,
+    series_dir: &str,
+    fetcher: &dyn Fetcher,
+    guard: &Mutex<()>,
+) {
+    let Some(series) = SeriesIndex::load(library).get(series_dir).cloned() else {
         return; // sideloaded, or not recorded (yet) — nothing to attach to
     };
-    if series.meta.as_ref().is_some_and(|meta| !meta.is_empty()) {
-        return; // already cached: never pay for it twice
+    if series
+        .meta
+        .as_ref()
+        .is_some_and(|meta| !meta.is_empty() && !meta.is_stale(now_unix(), METADATA_MAX_AGE))
+    {
+        return; // cached and still fresh: never pay for it twice
     }
-    let origin = series.clone();
-    if !claim_metadata_lookup(&origin.manga_title) {
+    if !claim_metadata_lookup(&series.manga_title) {
         return;
     }
 
-    let meta = match crate::mal::metadata_for_title(fetcher, &origin.manga_title) {
+    let meta = match crate::mal::metadata_for_title(fetcher, &series.manga_title) {
         Ok(Some(meta)) => meta,
         // No confident match is the expected answer for plenty of series and
         // is not worth a line of log; a failed lookup is MyAnimeList or the
@@ -449,22 +497,115 @@ fn cache_series_metadata_with(library: &Path, series_dir: &str, fetcher: &dyn Fe
         Err(e) => {
             eprintln!(
                 "gideon: no MyAnimeList metadata for {}: {e:#}",
-                origin.manga_title
+                series.manga_title
             );
             return;
         }
     };
 
+    let _g = guard.lock().unwrap_or_else(|e| e.into_inner());
+    let mut index = SeriesIndex::load(library);
+    let Some(current) = index.get(series_dir).cloned() else {
+        return; // removed while the request ran
+    };
     index.record(
         series_dir,
         SeriesRef {
-            meta: Some(meta),
-            ..origin
+            meta: Some(SeriesMeta {
+                fetched_at: Some(now_unix()),
+                ..meta
+            }),
+            ..current
         },
     );
     if let Err(e) = index.save(library) {
         eprintln!("gideon: couldn't save the series index: {e}");
     }
+}
+
+/// Fill in cached MyAnimeList metadata for series the library already holds.
+///
+/// [`cache_series_metadata`] only ever runs on the tail of a *download*, and
+/// only for a series the index already knows, so two whole categories of book
+/// never got metadata at all: anything downloaded before that code existed,
+/// and anything sideloaded over USB — which between them is most of a real
+/// library. The rows were designed around a score, a status and a genre list
+/// that, on those series, were never going to arrive.
+///
+/// `series` is `(directory, display title)` pairs. A directory with no index
+/// entry gets a minimal one so the metadata has somewhere to live; the source
+/// fields stay empty, which is exactly what a sideloaded book is.
+///
+/// Bounded to `limit` lookups per call and, via [`claim_metadata_lookup`], one
+/// attempt per title per run — a library of 200 sideloads must not turn into
+/// 200 requests the moment it is opened. Returns how many series gained
+/// metadata, so a caller can decide whether the screen is worth repainting.
+///
+/// Each result is written under `guard` the way
+/// [`cache_series_metadata_locked`] does: request unlocked, then reload and
+/// merge, so a download recorded meanwhile is kept. The device UI runs this
+/// on its metadata thread (`ui::metadata::MetadataQueue`) with an injected
+/// fetcher, so tests never reach MyAnimeList.
+pub(crate) fn backfill_series_metadata_locked(
+    library: &Path,
+    series: &[(String, String)],
+    limit: usize,
+    fetcher: &dyn Fetcher,
+    guard: &Mutex<()>,
+) -> usize {
+    let mut filled = 0;
+    for (dir, title) in series {
+        if filled >= limit {
+            break;
+        }
+        let existing = SeriesIndex::load(library).get(dir).cloned();
+        if existing.as_ref().is_some_and(|s| {
+            s.meta
+                .as_ref()
+                .is_some_and(|m| !m.is_empty() && !m.is_stale(now_unix(), METADATA_MAX_AGE))
+        }) {
+            continue; // cached and still fresh: never pay for it twice
+        }
+        let base = existing.unwrap_or_else(|| SeriesRef {
+            manga_title: title.clone(),
+            ..SeriesRef::default()
+        });
+        let lookup_title = if base.manga_title.is_empty() {
+            title.clone()
+        } else {
+            base.manga_title.clone()
+        };
+        if !claim_metadata_lookup(&lookup_title) {
+            continue;
+        }
+        let meta = match crate::mal::metadata_for_title(fetcher, &lookup_title) {
+            Ok(Some(meta)) => meta,
+            // No confident match is the expected answer for plenty of series;
+            // a hard failure is MyAnimeList or the link, and either way the
+            // library is left exactly as it was.
+            Ok(None) | Err(_) => continue,
+        };
+        let _g = guard.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = SeriesIndex::load(library);
+        // Recorded (or re-recorded with new chapters) while the request ran:
+        // build on that, not on the copy loaded before it.
+        let base = index.get(dir).cloned().unwrap_or(base);
+        index.record(
+            dir,
+            SeriesRef {
+                meta: Some(SeriesMeta {
+                    fetched_at: Some(now_unix()),
+                    ..meta
+                }),
+                manga_title: lookup_title,
+                ..base
+            },
+        );
+        if index.save(library).is_ok() {
+            filled += 1;
+        }
+    }
+    filled
 }
 
 /// Record a CLI-downloaded chapter's series in the index the way the device
@@ -939,6 +1080,12 @@ fn xml_escape(raw: &str) -> String {
 const EMBEDDED_LAUNCH_SH: &str = include_str!("../../../installer/gideon-launch.sh");
 const EMBEDDED_NICKELMENU: &str = include_str!("../../../installer/nickelmenu-gideon");
 
+/// Left next to the binary when [`ensure_device_files`] replaces the
+/// launcher script; `gideon-launch.sh` deletes it at every launch. Present
+/// at exit = this session was started by an older launcher, whose exit path
+/// is still the one that will run (see `main.rs`, `stale_launcher_exit`).
+pub const LAUNCHER_STALE_MARKER: &str = ".launcher-stale";
+
 /// Ensure the launcher script and NickelMenu entries next to `bin_dir`
 /// match the versions this binary shipped with. Quietly does nothing when
 /// the layout doesn't look like a device install (e.g. desktop builds).
@@ -953,6 +1100,11 @@ pub fn ensure_device_files(bin_dir: &Path) -> Result<Vec<&'static str>> {
 
     let launch = bin_dir.join("gideon-launch.sh");
     if std::fs::read_to_string(&launch).ok().as_deref() != Some(EMBEDDED_LAUNCH_SH) {
+        // Marker first: if the script is replaced, the shell that launched
+        // this session is still running the OLD one (it reads its open
+        // file, not the new one) and will run the old exit path when we
+        // close. The new script deletes the marker on every launch.
+        std::fs::write(bin_dir.join(LAUNCHER_STALE_MARKER), b"")?;
         write_executable(&launch, EMBEDDED_LAUNCH_SH)?;
         updated.push("gideon-launch.sh");
     }
@@ -1106,6 +1258,15 @@ mod download_tests {
 #[cfg(test)]
 mod series_metadata_tests {
     use super::*;
+
+    fn backfill_series_metadata_with(
+        library: &Path,
+        series: &[(String, String)],
+        limit: usize,
+        fetcher: &dyn Fetcher,
+    ) -> usize {
+        backfill_series_metadata_locked(library, series, limit, fetcher, &Mutex::new(()))
+    }
     use gideon_sources::fetch::FakeFetcher;
     use std::cell::Cell;
 
@@ -1133,7 +1294,13 @@ mod series_metadata_tests {
     }
 
     fn jikan(title: &str) -> String {
-        format!("https://api.jikan.moe/v4/manga?q={title}&limit=5")
+        // `search_manga` builds the query with `query_pairs_mut`, which encodes
+        // a space as `+` — a title of more than one word does not reach the
+        // fetcher as it was typed.
+        format!(
+            "https://api.jikan.moe/v4/manga?q={}&limit=5",
+            title.replace(' ', "+")
+        )
     }
 
     /// Titles are unique per test: the "already tried" set is process-wide
@@ -1182,6 +1349,97 @@ mod series_metadata_tests {
     }
 
     #[test]
+    fn the_backfill_reaches_sideloads_and_old_downloads() {
+        // The library rows were built around a score, a status and a genre
+        // list that only ever arrived on the tail of a download — so a
+        // sideloaded book (no index entry at all) and a series downloaded
+        // before that code existed both showed a bare title forever.
+        let dir = tempfile::tempdir().unwrap();
+        // One old download with an index entry but no metadata…
+        library_with(dir.path(), "Pluto", None);
+        // …and one sideload, which the index has never heard of.
+        let fetcher = CountingFetcher::new(
+            FakeFetcher::new()
+                .with(
+                    &jikan("Pluto"),
+                    r#"{"data":[{"title":"Pluto","type":"manga","score":8.9,
+                                "status":"Finished","genres":[{"name":"Mystery"}]}]}"#,
+                )
+                .with(
+                    &jikan("Solo Leveling"),
+                    r#"{"data":[{"title":"Solo Leveling","type":"manga","score":8.2,
+                                "status":"Finished","genres":[{"name":"Action"}]}]}"#,
+                ),
+        );
+
+        let series = [
+            ("Pluto".to_string(), "Pluto".to_string()),
+            ("Solo Leveling".to_string(), "Solo Leveling".to_string()),
+        ];
+        let filled = backfill_series_metadata_with(dir.path(), &series, 8, &fetcher);
+        assert_eq!(filled, 2);
+
+        let index = SeriesIndex::load(dir.path());
+        let old = index.get("Pluto").unwrap();
+        assert_eq!(old.meta.as_ref().unwrap().score, Some(8.9));
+        assert_eq!(
+            old.source_name, "MangaDex",
+            "backfilling metadata must not disturb where the series came from"
+        );
+        assert_eq!(
+            old.downloaded.get("c1"),
+            Some(&"Chapter 1.cbz".into()),
+            "nor its download history"
+        );
+
+        let sideload = index.get("Solo Leveling").expect("sideloads get an entry");
+        assert_eq!(sideload.meta.as_ref().unwrap().score, Some(8.2));
+        assert_eq!(sideload.manga_title, "Solo Leveling");
+        assert!(
+            sideload.source_id.is_empty(),
+            "a sideload has no source, and inventing one would make it look downloaded"
+        );
+
+        // Second pass: everything is cached, so it costs nothing.
+        let before = fetcher.calls.get();
+        assert_eq!(
+            backfill_series_metadata_with(dir.path(), &series, 8, &fetcher),
+            0
+        );
+        assert_eq!(
+            fetcher.calls.get(),
+            before,
+            "cached metadata is never re-fetched"
+        );
+    }
+
+    #[test]
+    fn the_backfill_is_bounded_so_a_big_library_is_not_a_burst() {
+        // Opening a library of two hundred sideloads must not become two
+        // hundred requests.
+        let dir = tempfile::tempdir().unwrap();
+        let series: Vec<(String, String)> = (0..20)
+            .map(|i| (format!("Bounded {i:02}"), format!("Bounded {i:02}")))
+            .collect();
+        let mut fetcher = FakeFetcher::new();
+        for (dir_name, _) in &series {
+            fetcher = fetcher.with(
+                &jikan(dir_name),
+                format!(r#"{{"data":[{{"title":"{dir_name}","type":"manga","score":7.0}}]}}"#),
+            );
+        }
+        let fetcher = CountingFetcher::new(fetcher);
+
+        let filled = backfill_series_metadata_with(dir.path(), &series, 3, &fetcher);
+        assert_eq!(filled, 3, "only the batch limit is looked up");
+        assert_eq!(
+            fetcher.calls.get(),
+            3,
+            "and only that many requests are made"
+        );
+    }
+
+    #[test]
     fn an_ambiguous_match_leaves_the_series_without_metadata() {
         let dir = tempfile::tempdir().unwrap();
         library_with(dir.path(), "Kagerou", None);
@@ -1218,10 +1476,14 @@ mod series_metadata_tests {
     }
 
     #[test]
-    fn a_series_that_has_metadata_is_never_looked_up_again() {
+    fn fresh_metadata_is_never_looked_up_again_but_stale_metadata_refreshes() {
+        // Metadata is stored beside the manga and trusted for a fortnight:
+        // a score and a genre list do not move, and re-fetching them every
+        // time the library opens is a burst of requests for nothing.
         let dir = tempfile::tempdir().unwrap();
         let cached = gideon_core::SeriesMeta {
             score: Some(8.5),
+            fetched_at: Some(now_unix()),
             ..gideon_core::SeriesMeta::default()
         };
         library_with(dir.path(), "Vagabond", Some(cached.clone()));
@@ -1232,10 +1494,38 @@ mod series_metadata_tests {
 
         cache_series_metadata_with(dir.path(), "Vagabond", &fetcher);
 
-        assert_eq!(fetcher.calls.get(), 0, "cached metadata must not hit MAL");
+        assert_eq!(fetcher.calls.get(), 0, "fresh metadata must not hit MAL");
         assert_eq!(
             SeriesIndex::load(dir.path()).get("Vagabond").unwrap().meta,
             Some(cached)
+        );
+
+        // Past the cadence, it is re-checked once — which is how a new
+        // chapter count or a score that slid after a bad ending arrives.
+        let stale = gideon_core::SeriesMeta {
+            score: Some(8.5),
+            fetched_at: Some(now_unix().saturating_sub(METADATA_MAX_AGE + 1)),
+            ..gideon_core::SeriesMeta::default()
+        };
+        library_with(dir.path(), "Vagabond Stale", Some(stale));
+        let fetcher = CountingFetcher::new(FakeFetcher::new().with(
+            &jikan("Vagabond Stale"),
+            r#"{"data":[{"title":"Vagabond Stale","type":"manga","score":9.2}]}"#,
+        ));
+
+        cache_series_metadata_with(dir.path(), "Vagabond Stale", &fetcher);
+
+        assert_eq!(fetcher.calls.get(), 1, "stale metadata is re-checked");
+        let refreshed = SeriesIndex::load(dir.path())
+            .get("Vagabond Stale")
+            .unwrap()
+            .meta
+            .clone()
+            .unwrap();
+        assert_eq!(refreshed.score, Some(9.2), "the newer score is kept");
+        assert!(
+            !refreshed.is_stale(now_unix(), METADATA_MAX_AGE),
+            "and the refresh restamps it, so the next open costs nothing"
         );
     }
 
@@ -1252,6 +1542,78 @@ mod series_metadata_tests {
         // A second chapter download must not pay for the same miss again.
         cache_series_metadata_with(dir.path(), "Doujin Only", &fetcher);
         assert_eq!(fetcher.calls.get(), 1);
+    }
+
+    /// Stands in for the download worker recording another chapter of the
+    /// same series while the metadata request is in flight.
+    struct ConcurrentDownloadFetcher<'a> {
+        inner: FakeFetcher,
+        library: &'a Path,
+        series_dir: &'a str,
+        guard: &'a std::sync::Mutex<()>,
+        guard_was_free: Cell<bool>,
+    }
+
+    impl Fetcher for ConcurrentDownloadFetcher<'_> {
+        fn get(&self, url: &Url) -> gideon_sources::Result<Vec<u8>> {
+            // The index guard serializes every download's bookkeeping, so the
+            // lookup must never hold it across a request.
+            if let Ok(_g) = self.guard.try_lock() {
+                self.guard_was_free.set(true);
+                let mut index = SeriesIndex::load(self.library);
+                index.record_download(self.series_dir, "c2", "Chapter 2.cbz");
+                index.save(self.library).unwrap();
+            }
+            self.inner.get(url)
+        }
+    }
+
+    #[test]
+    fn a_lookup_never_clobbers_a_chapter_recorded_while_it_ran() {
+        // Metadata now runs beside the download worker rather than in front
+        // of it, so a chapter can land between the lookup loading the index
+        // and saving it. Saving the stale copy would forget that chapter.
+        let dir = tempfile::tempdir().unwrap();
+        library_with(dir.path(), "Monster Concurrent", None);
+        let guard = std::sync::Mutex::new(());
+        let fetcher = ConcurrentDownloadFetcher {
+            inner: FakeFetcher::new().with(
+                &jikan("Monster Concurrent"),
+                r#"{"data":[{"title":"Monster Concurrent","type":"manga","score":9.1}]}"#,
+            ),
+            library: dir.path(),
+            series_dir: "Monster Concurrent",
+            guard: &guard,
+            guard_was_free: Cell::new(false),
+        };
+
+        cache_series_metadata_locked(dir.path(), "Monster Concurrent", &fetcher, &guard);
+
+        assert!(
+            fetcher.guard_was_free.get(),
+            "the index guard is free while the request is in flight"
+        );
+        let series = SeriesIndex::load(dir.path())
+            .get("Monster Concurrent")
+            .unwrap()
+            .clone();
+        assert_eq!(series.meta.and_then(|m| m.score), Some(9.1));
+        assert_eq!(series.downloaded.get("c1"), Some(&"Chapter 1.cbz".into()));
+        assert_eq!(
+            series.downloaded.get("c2"),
+            Some(&"Chapter 2.cbz".into()),
+            "the chapter recorded during the lookup survives it"
+        );
+    }
+
+    #[test]
+    fn the_metadata_fetcher_is_best_effort() {
+        // MyAnimeList being down or blackholed must cost seconds, not the
+        // minute and a half a default ureq agent can spend on it.
+        assert_eq!(
+            metadata_fetcher().policy(),
+            gideon_sources::FetchPolicy::BEST_EFFORT
+        );
     }
 
     #[test]
@@ -1346,8 +1708,13 @@ mod device_files_tests {
             EMBEDDED_NICKELMENU
         );
 
-        // Up to date: second run is a no-op.
+        // Replacing the script marks the running launcher as stale.
+        assert!(bin.join(LAUNCHER_STALE_MARKER).exists());
+
+        // Up to date: second run is a no-op and leaves no new marker.
+        std::fs::remove_file(bin.join(LAUNCHER_STALE_MARKER)).unwrap();
         assert!(ensure_device_files(&bin).unwrap().is_empty());
+        assert!(!bin.join(LAUNCHER_STALE_MARKER).exists());
 
         // Stale menu gets healed.
         std::fs::write(dir.path().join(".adds/nm/gideon"), "old entry").unwrap();
@@ -1369,5 +1736,18 @@ mod device_files_tests {
     fn embedded_menu_launches_browse_ui() {
         assert!(EMBEDDED_NICKELMENU.contains("gideon-launch.sh"));
         assert!(EMBEDDED_LAUNCH_SH.contains("browse"));
+    }
+
+    #[test]
+    fn launcher_clears_the_stale_marker_before_starting_gideon() {
+        let clear = EMBEDDED_LAUNCH_SH
+            .find(&format!(
+                "rm -f /mnt/onboard/.adds/gideon/bin/{LAUNCHER_STALE_MARKER}"
+            ))
+            .expect("the launcher must delete the stale-launcher marker");
+        let run = EMBEDDED_LAUNCH_SH
+            .find("/mnt/onboard/.adds/gideon/bin/gideon browse")
+            .unwrap();
+        assert!(clear < run, "marker must be cleared before gideon runs");
     }
 }

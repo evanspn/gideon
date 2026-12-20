@@ -1,0 +1,97 @@
+# fixture: --long --sends
+# The last of the Kobo chrome gone from the desktop layout at 1440x900:
+# long lists scroll instead of paging, a chapter list's Sort is in the
+# toolbar, the web's queue is a bell with a badge, the profile picker is a
+# menu, Account and Storage are Preferences panes, and a book's Aa opens a
+# popover. Ink & Rust accent #a85f38, wash #f2e7e2.
+
+# Today's shelves under the heatmap: Recently finished, Recently added
+# (their headers' wash).
+shot today.png
+expect-pixel 700 371 #f2e7e2 8
+expect-pixel 700 501 #f2e7e2 8
+
+# Long Road's 60 chapters: one list, no "‹ 1/3 ›" pager in the strip.
+dkey cmd+2
+wait-frame
+dkey cmd+f
+wait-frame
+type "Long"
+wait-frame
+tap 600 80
+wait-frame
+tap 1326 258
+wait-frame
+shot chapters.png
+# Where the Kobo layout's "1/3" sat, and the Sort button's left edge in
+# the toolbar.
+expect-pixel 1250 58 #ffffff 8
+expect-pixel 1236 21 #000000 8
+
+# The wheel scrolls it by the pixel, repainting partially.
+scroll 800 400 500
+wait-frame
+expect-flush partial
+expect-changed
+shot chapters-scrolled.png
+dkey end
+wait-frame
+shot chapters-end.png
+dkey home
+wait-frame
+
+# Sort, in the toolbar, reorders it.
+tap 1355 21
+wait-frame
+expect-changed
+shot chapters-sorted.png
+
+# The bell lists what the web sent.
+tap 1411 21
+wait-frame
+expect-flush partial
+shot sends.png
+expect-pixel 1204 53 #a85f38 8
+dkey esc
+wait-frame
+
+# The profile row opens the profile menu.
+tap 100 877
+wait-frame
+shot profiles.png
+expect-pixel 13 745 #a85f38 8
+dkey esc
+wait-frame
+
+# Preferences: Library has Storage, Account has the sync account and the
+# profiles.
+dkey cmd+,
+wait-frame
+tap 592 92
+wait-frame
+shot prefs-library.png
+tap 842 92
+wait-frame
+shot prefs-account.png
+dkey esc
+wait-frame
+
+# A book's Aa: a popover under the button; a click elsewhere closes it.
+dkey cmd+3
+wait-frame
+dkey enter
+wait-frame
+shot book.png
+tap 1410 21
+wait-frame
+expect-flush partial
+shot book-text.png
+expect-pixel 1088 150 #000000 8
+expect-pixel 1100 60 #a85f38 8
+tap 400 600
+wait-frame
+expect-flush partial
+shot book-closed.png
+expect-pixel 1088 150 #ffffff 8
+expect-pixel 1100 60 #ffffff 8
+quit
