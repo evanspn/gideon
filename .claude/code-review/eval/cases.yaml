@@ -1,0 +1,46 @@
+cases:
+  - name: pr-19
+    base: 9b89f642355182452027792d685d62f217b947dd
+    head: d69aa8d6420b9b9f23859b2c5cd3006fc12283cc
+    expected_findings:
+      - file: crates/gideon-device/src/kobo_input.rs
+        line: 194
+        severity: important
+        summary: "ButtonTracker::push now returns Some(PageForward) and Some(PageBack) as well as Some(Sleep), but KoboTouch::discard_taps still decides a sleep happened with `buttons.push(ev).is_some()`, so any page button press drained by the flush is treated as a power or cover press and a Sleep is queued."
+        failure_scenario: "A chapter download takes eight seconds and the page-forward button is pressed twice meanwhile; discard_taps drains them, slept becomes true, UiEvent::Sleep is queued and the device suspends instead of opening the reader."
+    source: fixed in pr-35
+  - name: pr-56
+    base: 04bfab0027b434543943d4b6728f8e96fcc341e5
+    head: 5c877cd912bcfce8e7b09893b50e50879b3df050
+    expected_findings:
+      - file: crates/gideon-app/src/ui/mod.rs
+        line: 1621
+        severity: important
+        summary: "predownload_ahead skips chapters already stored until it has downloaded count new ones, and it runs on every reader Back, so re-entering and leaving the same chapter pushes the window one batch further each time instead of keeping the next N chapters ready, filling storage and blocking the UI on each exit."
+        failure_scenario: "With pre-download set to 2 on ch1, the first Back downloads ch2 and ch3, the second skips them and downloads ch4 and ch5, the third ch6 and ch7."
+    source: fixed in pr-63
+  - name: pr-99
+    base: 7f83e37b7cc0d63170863a960e862f3403758181
+    head: 7de8dcccf40b98eb487f18f1e215cf6e196965c8
+    expected_findings:
+      - file: crates/gideon-device/src/kobo_input.rs
+        line: 97
+        severity: important
+        summary: "remote_key_to_page maps Bluetooth remote keys to the same PageForward/PageBack events as the bezel buttons, and the reader runs those through page_button_advances, which inverts them at 180 degrees because the bezel buttons physically swap places; a handheld remote does not rotate with the device, so its next and previous are reversed."
+        failure_scenario: "At rotation 180 the remote's volume-up (code 115) becomes PageForward, page_button_advances(true, 180) returns false, and the reader goes to the previous page."
+    source: fixed in pr-101
+  - name: pr-106
+    base: fce8168dbc06bb61166c779ae9f94df344b15690
+    head: c27bfaf85cbeef6e0edfdb822b597d7c53702520
+    expected_findings: []
+    source: healthy PR for pr-19
+  - name: pr-52
+    base: 16da1d31687ce331255ed0536942195d111df941
+    head: 0751868dbc022d05bedcba38832254495e79a9ae
+    expected_findings: []
+    source: healthy PR for pr-56
+  - name: pr-123
+    base: 746db739fb055ea1d2451f1757bdf0bfeb8899c0
+    head: 326d7b89c06370cd362a0c88e4feeb7a0c1a6925
+    expected_findings: []
+    source: healthy PR for pr-99

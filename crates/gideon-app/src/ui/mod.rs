@@ -8713,11 +8713,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         if at == 0 {
             return String::new();
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(at);
-        let secs = now.saturating_sub(at);
+        // The app's clock, not the wall clock: tests pin it, and a pinned
+        // frame must not change as real months pass.
+        let secs = (self.clock)().saturating_sub(at);
         match secs {
             s if s < 3600 => "just now".to_string(),
             s if s < 86_400 => format!("{}h ago", s / 3600),

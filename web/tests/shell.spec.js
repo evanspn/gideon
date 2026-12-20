@@ -25,6 +25,7 @@ async function mockAll(page) {
   await page.route("**/rest/v1/send_queue**", (r) => r.fulfill(json([])));
   await page.route("**/rest/v1/book_catalogs**", (r) => r.fulfill(json([])));
   await page.route("**/rest/v1/book_places**", (r) => r.fulfill(json([])));
+  await page.route("**/rest/v1/mal_connections**", (r) => r.fulfill(json([])));
   await page.route("**/rest/v1/chapter_pages**", (r) => r.fulfill(json([{ page_urls: PAGES }])));
   await page.route("**/storage/v1/object/**", (r) => r.fulfill({ status: 404, body: "" }));
 }

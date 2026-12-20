@@ -142,7 +142,43 @@ async function signInAnd(page, tab) {
   if (tab) await page.getByTestId(tab).click();
 }
 
+// An in-memory `mal_connections` table (one row: this account's), recording
+// every write so tests can assert what crossed the wire.
+function mockMalAccount(page, initial = null) {
+  const db = { row: initial, writes: [] };
+  page.route("**/rest/v1/mal_connections**", (route) => {
+    const req = route.request();
+    const json = (b, status = 200) =>
+      route.fulfill({ status, contentType: "application/json", body: JSON.stringify(b) });
+    if (req.method() === "GET") return json(db.row ? [db.row] : []);
+    const body = JSON.parse(req.postData() || "{}");
+    const url = req.url();
+    const prefer = req.headers()["prefer"] || "";
+    db.writes.push({ method: req.method(), url, prefer, body });
+    if (req.method() === "PATCH") {
+      if (db.row && (!url.includes("disconnected_at=is.null") || !db.row.disconnected_at)) {
+        db.row = { ...db.row, ...body };
+      }
+    } else if (req.method() === "POST") {
+      if (!db.row) db.row = { disconnected_at: null, ...body };
+      else if (!prefer.includes("ignore-duplicates")) db.row = { ...db.row, ...body };
+    }
+    return route.fulfill({ status: 204, body: "" });
+  });
+  return db;
+}
+
+const LOCAL_MAL = {
+  access_token: "mal-at",
+  refresh_token: "mal-rt",
+  username: "evan_mal",
+};
+
 test.beforeEach(async ({ page }) => {
+  // No account MAL connection by default (tests re-route with mockMalAccount).
+  await page.route("**/rest/v1/mal_connections**", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
+  );
   // No localStorage.clear() here: each test already gets an isolated browser
   // context, and an init-script clear re-runs on every navigation — which
   // wipes the session mid-OAuth-redirect.
@@ -556,6 +592,19 @@ function mockMalApi(page, { patches = [], personal = [], patchStatus = 200 } = {
         return json({ data: [{ node: { id: 2, title: "Berserk", media_type: "manga", num_chapters: 0 } }] });
       if (term.includes("one piece"))
         return json({ data: [{ node: { id: 13, title: "One Piece", media_type: "manga", num_chapters: 0, mean: 9.0 } }] });
+      // Real MAL shapes: a romaji main title with the English one aside, and
+      // two different manga both called "Judge".
+      if (term.includes("punpun"))
+        return json({ data: [{ node: { id: 4632, title: "Oyasumi Punpun", media_type: "manga", num_chapters: 147, alternative_titles: { en: "Goodnight Punpun", synonyms: [] } } }] });
+      if (term === "judge")
+        return json({
+          data: [
+            { node: { id: 48247, title: "Judge", media_type: "manga", authors: [{ node: { first_name: "Fujihiko", last_name: "Hosono" } }] } },
+            { node: { id: 17915, title: "Judge", media_type: "manga", authors: [{ node: { first_name: "Yoshiki", last_name: "Tonogai" } }] } },
+          ],
+        });
+      if (term.includes("hajime no ippo"))
+        return json({ data: [{ node: { id: 7, title: "Hajime no Ippo", media_type: "manga" } }] });
       if (term.includes("sousou") || term.includes("frieren"))
         return json({ data: [{ node: { id: 101, title: "Sousou no Frieren", media_type: "manga", num_chapters: 0, main_picture: { large: "https://img.test/frieren.jpg" } } }] });
       return json({ data: [{ node: { id: 999, title: "Something Else", media_type: "manga" } }] });
@@ -599,7 +648,7 @@ test("Sync Kobo→MAL runs itself on load: exact matches written furthest-wins, 
     { chapter_key: "Berserk/ch1.cbz", current_page: 19, total_pages: 20, updated_at: new Date().toISOString() },
     // Finished 1 chapter of One Piece — MAL already at 5 → kept, never rewound.
     { chapter_key: "One Piece/vol1.cbz", current_page: 19, total_pages: 20, updated_at: new Date().toISOString() },
-    // No confident MAL match → skipped, never written.
+    // Not on MAL → skipped, never written.
     { chapter_key: "Weird Unknown Manga/c1.cbz", current_page: 9, total_pages: 10, updated_at: new Date().toISOString() },
   ]);
 
@@ -614,8 +663,47 @@ test("Sync Kobo→MAL runs itself on load: exact matches written furthest-wins, 
 
   const rows = page.getByTestId("mal-sync-row");
   await expect(rows.filter({ hasText: "kept" })).toContainText("already at 5");
-  await expect(rows.filter({ hasText: "skipped" })).toContainText("no confident match");
+  await expect(rows.filter({ hasText: "skipped" })).toContainText("not found on MyAnimeList");
   await expect(rows.filter({ hasText: "updated" })).toContainText("Berserk");
+});
+
+test("sync matches English names, author notes and messy folder names", async ({ page }) => {
+  await mockSends(page);
+  const { patches } = mockMalApi(page);
+  await page.addInitScript(CONNECTED);
+  const done = (key) => ({ chapter_key: key, current_page: 19, total_pages: 20, updated_at: new Date().toISOString() });
+  await signInWithRows(page, [
+    done("Goodnight Punpun/ch1.cbz"), // MAL's main title is "Oyasumi Punpun"
+    done("Judge (TONOGAI Yoshiki)/ch1.cbz"), // the second "Judge" in MAL's results
+    done("_manga_hajime-no-ippo_/ch1.cbz"), // a scraper's folder name
+  ]);
+
+  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
+  expect(patches.map((p) => p.path).sort()).toEqual([
+    "manga/17915/my_list_status",
+    "manga/4632/my_list_status",
+    "manga/7/my_list_status",
+  ]);
+});
+
+test("series an older matcher skipped get one fresh run", async ({ page }) => {
+  await mockSends(page);
+  const { patches } = mockMalApi(page);
+  const rows = [
+    { chapter_key: "Goodnight Punpun/ch1.cbz", current_page: 19, total_pages: 20, updated_at: new Date().toISOString() },
+  ];
+  // A good run under the old rules, with the same finished chapters.
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "gideon.malsync.reader@example.com",
+      JSON.stringify({ sig: "goodnight punpun:1", ok: true, at: Date.now(), fails: 0 })
+    );
+  });
+  await page.addInitScript(CONNECTED);
+  await signInWithRows(page, rows);
+
+  await expect(page.getByTestId("mal-sync-done")).toBeVisible({ timeout: 20000 });
+  expect(patches.map((p) => p.path)).toEqual(["manga/4632/my_list_status"]);
 });
 
 test("auto-sync doesn't repeat itself when nothing new was finished", async ({ page }) => {
@@ -1047,4 +1135,63 @@ test("library cards and the stats sheet show the community rating", async ({ pag
   await page.getByTestId("item").first().locator("summary").click({ button: "right" });
   await page.getByTestId("sheet-stats").click();
   await expect(page.getByTestId("sheet-fact").filter({ hasText: "Community score" })).toContainText("★ 9.0 / 10");
+});
+
+// --- the account copy of the MAL connection (Mac app sync) -------------------
+
+test("a browser's existing MAL connection is copied to the account with no reconnect", async ({ page }) => {
+  await mockSends(page);
+  mockMalApi(page);
+  const db = mockMalAccount(page);
+  await page.addInitScript((c) => {
+    localStorage.setItem(
+      "gideon.mal.reader@example.com",
+      JSON.stringify({ ...c, expires_at: Math.floor(Date.now() / 1000) + 3600 })
+    );
+  }, LOCAL_MAL);
+  await signInAnd(page, "tab-discover");
+
+  await expect(page.getByTestId("mal-connected")).toContainText("evan_mal");
+  await expect.poll(() => db.row?.refresh_token).toBe("mal-rt");
+  // Inserted only if absent: it never overwrites a newer account copy.
+  expect(db.writes[0].prefer).toContain("ignore-duplicates");
+});
+
+test("a browser with no MAL connection adopts the account's", async ({ page }) => {
+  await mockSends(page);
+  mockMalApi(page);
+  mockMalAccount(page, {
+    ...LOCAL_MAL,
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    disconnected_at: null,
+  });
+  await signInAnd(page, "tab-discover");
+
+  await expect(page.getByTestId("mal-connected")).toContainText("evan_mal");
+  const stored = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem("gideon.mal.reader@example.com") || "null")
+  );
+  expect(stored.refresh_token).toBe("mal-rt");
+});
+
+test("a disconnect elsewhere signs this browser out of MAL too", async ({ page }) => {
+  await mockSends(page);
+  mockMalApi(page);
+  const db = mockMalAccount(page, {
+    access_token: null,
+    refresh_token: null,
+    expires_at: null,
+    username: "evan_mal",
+    disconnected_at: new Date().toISOString(),
+  });
+  await page.addInitScript((c) => {
+    localStorage.setItem(
+      "gideon.mal.reader@example.com",
+      JSON.stringify({ ...c, expires_at: Math.floor(Date.now() / 1000) + 3600, connected_at: Date.now() - 86400e3 })
+    );
+  }, LOCAL_MAL);
+  await signInAnd(page, "tab-discover");
+
+  await expect(page.getByTestId("mal-connect")).toBeVisible();
+  expect(db.row.access_token).toBeNull(); // the old copy did not come back
 });

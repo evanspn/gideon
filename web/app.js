@@ -495,9 +495,11 @@ async function malGet(path) {
 //
 // One tap connects the reader's own MAL account: the browser runs the PKCE
 // dance against MAL's authorize page, and /api/mal-oauth (which holds the
-// client secret) exchanges the code. Tokens live only in this browser,
+// client secret) exchanges the code. Tokens are cached in this browser,
 // scoped to the signed-in gideon account so a shared browser never leaks a
-// connection between users.
+// connection between users, AND kept with the account (`mal_connections`,
+// owner-only RLS — migration 0008) so the Mac app can keep the MAL list
+// current too without connecting again. See "account copy" below.
 
 const MAL_PKCE_KEY = "gideon.mal.pkce";
 
@@ -514,9 +516,122 @@ function malConn() {
 }
 function saveMalConn(c) {
   localStorage.setItem(malKey(), JSON.stringify(c));
+  // MAL may retire the old refresh token, and the Mac app reads the account
+  // copy: every rotated pair goes there too.
+  malServerRefreshPut(c).catch(() => {});
 }
 function clearMalConn() {
   localStorage.removeItem(malKey());
+}
+
+// --- account copy of the connection (mal_connections, migration 0008) -------
+//
+// One row per account, readable and writable only by its owner. Both this
+// browser and the Mac app refresh tokens, and MAL rotates the refresh token
+// on every refresh, so whichever client refreshes writes the new pair here
+// and the other adopts it: a later `expires_at` is always the newer pair.
+//
+// Rules that keep anyone from having to reconnect, and Disconnect meaning it:
+// * Nothing deletes the row on a failed refresh — it may hold the only pair
+//   that still works.
+// * Disconnect is a tombstone (`disconnected_at`, tokens cleared). A refresh
+//   or an old browser copy never clears it; only a Connect made after it.
+// Everything here is best-effort — the browser copy keeps working without it.
+
+const MAL_ROW = "mal_connections?select=access_token,refresh_token,expires_at,username,disconnected_at";
+
+async function malServerGet() {
+  if (!state.session) return undefined;
+  const res = await authedFetch(MAL_ROW);
+  if (!res.ok) return undefined; // unknown — change nothing
+  const rows = await res.json().catch(() => null);
+  return Array.isArray(rows) ? rows[0] || null : undefined;
+}
+
+const malRowBody = (c) => ({
+  access_token: c.access_token,
+  refresh_token: c.refresh_token,
+  expires_at: c.expires_at,
+  username: c.username || null,
+});
+
+// A new Connect: the one write that clears a tombstone.
+async function malServerConnectPut(c) {
+  if (!state.session || !c?.access_token) return;
+  await authedFetch("mal_connections?on_conflict=user_id", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify({ ...malRowBody(c), disconnected_at: null }),
+  });
+}
+
+// A rotated pair: updates a live row only (never a tombstone).
+async function malServerRefreshPut(c) {
+  if (!state.session || !c?.access_token) return;
+  await authedFetch("mal_connections?disconnected_at=is.null", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Prefer: "return=minimal" },
+    body: JSON.stringify(malRowBody(c)),
+  });
+}
+
+// A browser copy from before the account copy existed: stored only if the
+// account has no row at all (a tombstone or a newer pair wins).
+async function malServerInsertIfAbsent(c) {
+  if (!state.session || !c?.access_token) return;
+  await authedFetch("mal_connections?on_conflict=user_id", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Prefer: "resolution=ignore-duplicates,return=minimal" },
+    body: JSON.stringify(malRowBody(c)),
+  });
+}
+
+async function malServerDisconnect() {
+  if (!state.session) return;
+  await authedFetch("mal_connections?on_conflict=user_id", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify({
+      access_token: null,
+      refresh_token: null,
+      expires_at: null,
+      disconnected_at: new Date().toISOString(),
+    }),
+  });
+}
+
+// Bring the two copies together on every dashboard load. This is also how
+// everyone who connected before the account copy existed gets one without
+// reconnecting: their browser holds the tokens, so it uploads them here.
+// Returns true when this browser's connection changed (re-render).
+async function reconcileMalConn() {
+  const local = malConn();
+  const server = await malServerGet().catch(() => undefined);
+  if (server === undefined) return false; // couldn't read: change nothing
+  if (server?.disconnected_at) {
+    if (!local?.access_token) return false;
+    // Connected here after the disconnect: that is the newer decision.
+    if ((local.connected_at || 0) > Date.parse(server.disconnected_at)) {
+      await malServerConnectPut(local).catch(() => {});
+      return false;
+    }
+    clearMalConn(); // disconnected elsewhere
+    return true;
+  }
+  if (server?.access_token && (!local?.access_token || server.expires_at > (local.expires_at || 0))) {
+    localStorage.setItem(
+      malKey(),
+      JSON.stringify({ ...local, ...server, username: server.username || local?.username || null })
+    );
+    return true;
+  }
+  if (!local?.access_token) return false;
+  if (!server) {
+    await malServerInsertIfAbsent(local).catch(() => {});
+  } else if (server.refresh_token !== local.refresh_token && local.expires_at > (server.expires_at || 0)) {
+    await malServerRefreshPut(local).catch(() => {});
+  }
+  return false;
 }
 
 function randToken(bytes) {
@@ -622,6 +737,8 @@ async function finishMalConnect() {
       refresh_token: tok.refresh_token,
       expires_at: Math.floor(Date.now() / 1000) + (tok.expires_in || 3600),
       username: null,
+      // Lets this Connect win over an earlier Disconnect's tombstone.
+      connected_at: Date.now(),
     };
     // Learn who this is, for the UI and for recommendations (best-effort).
     const me = await fetch(`api/mal?path=${encodeURIComponent("users/@me")}`, {
@@ -675,10 +792,18 @@ async function malUserToken() {
           return tok.access_token;
         }
         if (res.status === 400 || res.status === 401) {
-          // Definitive rejection. Another tab may have rotated the pair
-          // under us — re-read before declaring the connection dead.
+          // Definitive rejection. Another tab — or the Mac app, through the
+          // account copy — may have rotated the pair under us: re-read both
+          // before declaring the connection dead.
           const latest = malConn();
           if (latest && latest.refresh_token !== conn.refresh_token) return latest.access_token;
+          const server = await malServerGet().catch(() => undefined);
+          if (server?.access_token && server.refresh_token !== conn.refresh_token) {
+            localStorage.setItem(malKey(), JSON.stringify({ ...conn, ...server }));
+            return server.access_token;
+          }
+          // Only this browser's copy goes: the account copy may still hold a
+          // pair another client can use, so it is never deleted here.
           clearMalConn();
           return null;
         }
@@ -1224,15 +1349,73 @@ async function malUserPatch(path, fields) {
 
 // --- Sync the Kobo's reading history onto the connected MAL list ------------
 //
-// Safety rules from review: only write entries whose normalized title matches
-// the MAL search result EXACTLY (a fuzzy write could scribble on a stranger
-// series in the user's real list — the one failure recovery can't undo);
-// never move MAL progress backwards (furthest-wins, gideon's cardinal rule,
-// applied to the MAL side too); duplicates of one MAL entry across library
-// folders merge to the furthest chapter. Idempotent, so re-running resumes.
+// Safety rules from review: only write entries whose title matches one of the
+// MAL entry's titles EXACTLY — main, English or a synonym, ignoring case,
+// punctuation, spacing and a leading "The" (a fuzzy write could scribble on a
+// stranger series in the user's real list — the one failure recovery can't
+// undo); never move MAL progress backwards (furthest-wins, gideon's cardinal
+// rule, applied to the MAL side too); duplicates of one MAL entry across
+// library folders merge to the furthest chapter. Idempotent, so re-running
+// resumes. crates/gideon-sync/src/mal.rs follows the same rules for the Mac.
 
-const seriesQuery = (title) =>
-  title.replace(/\s*\([^)]*\)/g, "").replace(/^manga[\s-]+/i, "").trim() || title;
+// A library folder name as a MAL query, plus any "(Author)" note as a hint:
+// "_manga_hajime-no-ippo_" -> "hajime no ippo", "Ranma 1_2" -> "Ranma 1 2",
+// "Corpse Party - Blood Covered" -> "Corpse Party: Blood Covered",
+// "Judge (TONOGAI Yoshiki)" -> "Judge" + hint "TONOGAI Yoshiki".
+function cleanSeries(raw) {
+  let s = String(raw).replace(/_/g, " ");
+  let hint = "";
+  s = s.replace(/\(([^)]*)\)/g, (_, h) => {
+    hint += ` ${h}`;
+    return " ";
+  });
+  s = s.replace(/^\s*manga\b\s*[-:]?\s*/i, "");
+  if (!/\s/.test(s.trim()) && s.includes("-")) s = s.replace(/-/g, " "); // a slug
+  s = s.replace(/\s+-\s+/g, ": ").replace(/\s+/g, " ").trim();
+  return { query: s || displayTitle(raw), hint: hint.trim() };
+}
+
+// The comparable core of a title: case, accents, punctuation, spacing and a
+// leading "The" don't count ("Corpse Party: BloodCovered" = "Corpse Party -
+// Blood Covered", "Ranma ½" = "Ranma 1_2").
+function titleKey(s) {
+  return String(s || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/½/g, " 1 2 ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/^the /, "")
+    .replace(/ /g, "");
+}
+
+const MAL_SERIAL = new Set(["manga", "manhwa", "manhua", "oel", "doujinshi"]);
+const MAL_MATCH_FIELDS = "num_chapters,media_type,alternative_titles,authors{first_name,last_name}";
+
+// The MAL entry a cleaned series is, or null. Exact on any of MAL's titles;
+// among several (two manga called "Judge"), the author hint decides, then a
+// serialized work over a one-shot, then MAL's own relevance order.
+function pickMalManga(nodes, { query, hint }) {
+  const want = titleKey(query);
+  if (want.length < 2) return null;
+  const hits = (nodes || []).filter(
+    (n) =>
+      !["light_novel", "novel"].includes(n.media_type) &&
+      [n.title, n.alternative_titles?.en, ...(n.alternative_titles?.synonyms || [])].some(
+        (t) => t && titleKey(t) === want
+      )
+  );
+  if (!hits.length) return null;
+  const hintWords = normTitle(hint).split(" ").filter((w) => w.length > 2);
+  const score = (n) => {
+    const authors = normTitle(
+      (n.authors || []).map((a) => `${a.node?.first_name || ""} ${a.node?.last_name || ""}`).join(" ")
+    ).split(" ");
+    return hintWords.filter((w) => authors.includes(w)).length * 10 + (MAL_SERIAL.has(n.media_type) ? 1 : 0);
+  };
+  return hits.reduce((best, n) => (score(n) > score(best) ? n : best));
+}
 
 // How many chapters of a series are finished — the only number this sync ever
 // writes to MAL. Shared with the auto-sync signature below so "has anything
@@ -1295,8 +1478,12 @@ function malSyncBackoffMs(fails) {
 // title and finished-chapter count. Page-level progress inside an unfinished
 // chapter deliberately does NOT move this — it would change nothing on MAL, so
 // it must not cost a sync run.
+// Bump when the matching rules change, so series an older matcher skipped
+// get one fresh try without waiting for another finished chapter.
+const MAL_MATCHER_VERSION = 2;
+
 function malSyncSignature(groups) {
-  return groups
+  return `m${MAL_MATCHER_VERSION}|` + groups
     .map((g) => `${normTitle(displayTitle(g.series))}:${finishedChapters(g)}`)
     .sort()
     .join("|");
@@ -1342,8 +1529,17 @@ async function runKoboToMalSync(email, rows) {
 
   let existing;
   try {
-    const d = await malUserGet("users/@me/mangalist?limit=1000&fields=list_status&nsfw=true");
-    existing = new Map((d.data || []).filter((e) => e.node?.id).map((e) => [e.node.id, e.list_status || {}]));
+    // Every page: an entry missing from a truncated read would look new and
+    // be written from zero, moving a long list backwards.
+    existing = new Map();
+    for (let offset = 0; offset < 20_000; offset += 1000) {
+      const d = await malUserGet(
+        `users/@me/mangalist?limit=1000&offset=${offset}&fields=list_status&nsfw=true`
+      );
+      const page = (d.data || []).filter((e) => e.node?.id);
+      for (const e of page) existing.set(e.node.id, e.list_status || {});
+      if (!d.paging?.next || page.length === 0) break;
+    }
   } catch (e) {
     state.malSync = {
       phase: "error",
@@ -1360,7 +1556,7 @@ async function runKoboToMalSync(email, rows) {
   state.malSync.report = report;
   let i = 0;
   // Set when a series was skipped for a reason a later run could do better on
-  // (MAL search unreachable), as opposed to a settled "no confident match".
+  // (MAL search unreachable), as opposed to a settled "not found on MyAnimeList".
   let retryable = false;
   for (const g of groups) {
     i++;
@@ -1368,24 +1564,21 @@ async function runKoboToMalSync(email, rows) {
     patchMalSync();
     const title = displayTitle(g.series);
     const finished = finishedChapters(g);
-    const q = seriesQuery(title);
+    const wanted = cleanSeries(g.series);
     let match = null;
     try {
       await sleep(250);
       const d = await malGet(
-        `manga?q=${encodeURIComponent(q.slice(0, 64))}&limit=3&fields=num_chapters,media_type`
+        `manga?q=${encodeURIComponent(wanted.query.slice(0, 64))}&limit=10&fields=${MAL_MATCH_FIELDS}`
       );
-      match = (d.data || [])
-        .map((x) => x.node)
-        .filter((n) => !["light_novel", "novel"].includes(n.media_type))
-        .find((n) => normTitle(n.title) === normTitle(q));
+      match = pickMalManga((d.data || []).map((x) => x.node), wanted);
     } catch {
       retryable = true;
       report.push({ title, outcome: "skipped", note: "search unavailable — run sync again later" });
       continue;
     }
     if (!match) {
-      report.push({ title, outcome: "skipped", note: "no confident match — add it on MAL by hand" });
+      report.push({ title, outcome: "skipped", note: "not found on MyAnimeList" });
       continue;
     }
     const t = targets.get(match.id) || {
@@ -3333,6 +3526,9 @@ function renderDashboard(email, rows) {
   }
   document.getElementById("mal-disconnect")?.addEventListener("click", () => {
     clearMalConn();
+    // Disconnect means everywhere: the Mac app stops updating the list too,
+    // and no other browser's copy can bring it back.
+    malServerDisconnect().catch(() => {});
     try {
       localStorage.removeItem(malSyncKey());
     } catch {}
@@ -3710,6 +3906,8 @@ function renderReader(chapterKey, title, pages) {
 async function showDashboard(session) {
   state.session = session;
   const email = session.email ?? "signed in";
+  // Runs alongside the loads below; awaited before anything uses MAL.
+  const malReconciled = reconcileMalConn().catch(() => false);
   try {
     const rows = (await fetchProgress(session)) ?? [];
     // Remember where each chapter was left off, so the reader resumes there.
@@ -3721,10 +3919,6 @@ async function showDashboard(session) {
     // Covers for the library shelf (best-effort decor).
     state.covers = coverBySeries(await fetchAllChapterPages().catch(() => []));
     renderDashboard(email, rows);
-    // Push what they've read onto their MAL list without waiting to be asked.
-    // Fire-and-forget: it patches its own panel as it goes and must never hold
-    // up the dashboard.
-    maybeAutoSyncMal(email, rows);
     // Community ratings for the shelf (decor): resolved in the background,
     // then the library re-renders if it's on screen. Never blocks sign-in.
     const seriesTitles = [...new Set(rows.map((r) => displayTitle(parseKey(r.chapter_key).series)))];
@@ -3736,6 +3930,15 @@ async function showDashboard(session) {
         })
         .catch(() => {});
     }
+    // A browser that adopted the account's MAL connection shows it now —
+    // unless the reader opened meanwhile (a re-render would close it).
+    if ((await malReconciled) && state.session && !document.querySelector('[data-testid="reader"]')) {
+      renderDashboard(email, state.rows || rows);
+    }
+    // Push what they've read onto their MAL list without waiting to be asked.
+    // Fire-and-forget: it patches its own panel as it goes and must never hold
+    // up the dashboard.
+    maybeAutoSyncMal(email, rows);
   } catch (e) {
     if (String(e.message).includes("401")) {
       clearSession();

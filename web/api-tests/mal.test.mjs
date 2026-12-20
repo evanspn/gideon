@@ -93,6 +93,18 @@ test("PATCH is only my_list_status, only with a user token, only safe fields", a
   assert.equal(sent, "status=reading&num_chapters_read=7"); // score/evil dropped
 });
 
+test("PATCH carries volumes read for light novels", async () => {
+  const before = upstreamCalls.length;
+  const ok = await run({
+    method: "PATCH",
+    query: { path: "manga/9/my_list_status" },
+    headers: { "x-mal-user-token": "USERTOK" },
+    body: { status: "reading", num_volumes_read: 8, score: 10 },
+  });
+  assert.equal(ok.statusCode, 200);
+  assert.equal(upstreamCalls[before].init.body.toString(), "status=reading&num_volumes_read=8");
+});
+
 test("PATCH with nothing writable is refused before any upstream call", async () => {
   const res = await run({
     method: "PATCH",

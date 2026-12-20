@@ -115,6 +115,10 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/rest/v1/book_places**", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
   );
+  // Default: no account MAL connection — same reason.
+  await page.route("**/rest/v1/mal_connections**", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
+  );
   // Default: no published chapter pages (library covers) — same reason. Reader
   // tests override this with their own routes (later registrations win).
   await page.route("**/rest/v1/chapter_pages**", (route) =>
