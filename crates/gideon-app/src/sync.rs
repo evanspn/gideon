@@ -326,7 +326,38 @@ pub fn spawn_sync(library_dir: &Path, gateway: Option<Box<dyn SourceGateway + Se
         if let Some(gateway) = gateway {
             publish_pages_sweep(&library_dir, gateway.as_ref(), &account, now());
         }
+        // Last, because it is the slow part (one paced MyAnimeList request
+        // per series): keep the account's MAL list current with everything
+        // it has read, on every device. The web dashboard does the same for
+        // manga, but only while it is open. Mac app only for now.
+        #[cfg(feature = "desktop")]
+        sync_mal(&account, &library_dir);
     });
+}
+
+/// The gideon web origin, whose proxy talks to MyAnimeList for us.
+#[cfg(feature = "desktop")]
+const DEFAULT_WEB_URL: &str = "https://gideon-sync.vercel.app";
+
+#[cfg(feature = "desktop")]
+fn sync_mal(account: &Account, library_dir: &Path) {
+    let web = env_or("GIDEON_WEB_URL", DEFAULT_WEB_URL);
+    match account.sync_mal(now(), &web, &crate::ui::books_dir_for(library_dir)) {
+        Ok(Some(outcome)) => match &outcome.error {
+            Some(e) => eprintln!("sync: MyAnimeList — {e}"),
+            None => eprintln!(
+                "sync: MyAnimeList — updated {}{}",
+                outcome.updated(),
+                if outcome.is_done() {
+                    ""
+                } else {
+                    " (paused; will retry)"
+                }
+            ),
+        },
+        Ok(None) => {} // not connected, or nothing new to send
+        Err(e) => eprintln!("sync: MyAnimeList skipped ({e})"),
+    }
 }
 
 /// Download, validate and place every `kind = file` send, returning the sends

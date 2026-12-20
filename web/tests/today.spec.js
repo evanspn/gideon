@@ -39,6 +39,9 @@ async function signIn(page, { rows = ROWS } = {}) {
   await page.route("**/rest/v1/send_queue**", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
   );
+  await page.route("**/rest/v1/mal_connections**", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
+  );
   await page.route("**/rest/v1/chapter_pages**", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
   );

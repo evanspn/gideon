@@ -29,8 +29,9 @@ const USER_TOKEN_RULES = [
   { method: "GET", re: /^users\/@me\/mangalist$/ },
   { method: "PATCH", re: /^manga\/\d+\/my_list_status$/ },
 ];
-// The only fields the write may carry — everything else is dropped.
-const WRITE_FIELDS = new Set(["status", "num_chapters_read"]);
+// The only fields the write may carry — everything else is dropped. Chapters
+// for manga; volumes for light novels (the Mac app's sync writes those).
+const WRITE_FIELDS = new Set(["status", "num_chapters_read", "num_volumes_read"]);
 const ALLOWED_PARAMS = new Set([
   "q", "limit", "offset", "fields", "status", "ranking_type", "nsfw", "sort",
 ]);
@@ -69,7 +70,7 @@ export default async function handler(req, res) {
   }
 
   // The one write: list-status updates, with a field allowlist so nothing
-  // beyond status/num_chapters_read can ever be smuggled through.
+  // beyond status and the read counts can ever be smuggled through.
   const init = {
     method: req.method,
     headers: userToken
