@@ -142,7 +142,43 @@ async function signInAnd(page, tab) {
   if (tab) await page.getByTestId(tab).click();
 }
 
+// An in-memory `mal_connections` table (one row: this account's), recording
+// every write so tests can assert what crossed the wire.
+function mockMalAccount(page, initial = null) {
+  const db = { row: initial, writes: [] };
+  page.route("**/rest/v1/mal_connections**", (route) => {
+    const req = route.request();
+    const json = (b, status = 200) =>
+      route.fulfill({ status, contentType: "application/json", body: JSON.stringify(b) });
+    if (req.method() === "GET") return json(db.row ? [db.row] : []);
+    const body = JSON.parse(req.postData() || "{}");
+    const url = req.url();
+    const prefer = req.headers()["prefer"] || "";
+    db.writes.push({ method: req.method(), url, prefer, body });
+    if (req.method() === "PATCH") {
+      if (db.row && (!url.includes("disconnected_at=is.null") || !db.row.disconnected_at)) {
+        db.row = { ...db.row, ...body };
+      }
+    } else if (req.method() === "POST") {
+      if (!db.row) db.row = { disconnected_at: null, ...body };
+      else if (!prefer.includes("ignore-duplicates")) db.row = { ...db.row, ...body };
+    }
+    return route.fulfill({ status: 204, body: "" });
+  });
+  return db;
+}
+
+const LOCAL_MAL = {
+  access_token: "mal-at",
+  refresh_token: "mal-rt",
+  username: "evan_mal",
+};
+
 test.beforeEach(async ({ page }) => {
+  // No account MAL connection by default (tests re-route with mockMalAccount).
+  await page.route("**/rest/v1/mal_connections**", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
+  );
   // No localStorage.clear() here: each test already gets an isolated browser
   // context, and an init-script clear re-runs on every navigation — which
   // wipes the session mid-OAuth-redirect.
@@ -1047,4 +1083,63 @@ test("library cards and the stats sheet show the community rating", async ({ pag
   await page.getByTestId("item").first().locator("summary").click({ button: "right" });
   await page.getByTestId("sheet-stats").click();
   await expect(page.getByTestId("sheet-fact").filter({ hasText: "Community score" })).toContainText("★ 9.0 / 10");
+});
+
+// --- the account copy of the MAL connection (Mac app sync) -------------------
+
+test("a browser's existing MAL connection is copied to the account with no reconnect", async ({ page }) => {
+  await mockSends(page);
+  mockMalApi(page);
+  const db = mockMalAccount(page);
+  await page.addInitScript((c) => {
+    localStorage.setItem(
+      "gideon.mal.reader@example.com",
+      JSON.stringify({ ...c, expires_at: Math.floor(Date.now() / 1000) + 3600 })
+    );
+  }, LOCAL_MAL);
+  await signInAnd(page, "tab-discover");
+
+  await expect(page.getByTestId("mal-connected")).toContainText("evan_mal");
+  await expect.poll(() => db.row?.refresh_token).toBe("mal-rt");
+  // Inserted only if absent: it never overwrites a newer account copy.
+  expect(db.writes[0].prefer).toContain("ignore-duplicates");
+});
+
+test("a browser with no MAL connection adopts the account's", async ({ page }) => {
+  await mockSends(page);
+  mockMalApi(page);
+  mockMalAccount(page, {
+    ...LOCAL_MAL,
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    disconnected_at: null,
+  });
+  await signInAnd(page, "tab-discover");
+
+  await expect(page.getByTestId("mal-connected")).toContainText("evan_mal");
+  const stored = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem("gideon.mal.reader@example.com") || "null")
+  );
+  expect(stored.refresh_token).toBe("mal-rt");
+});
+
+test("a disconnect elsewhere signs this browser out of MAL too", async ({ page }) => {
+  await mockSends(page);
+  mockMalApi(page);
+  const db = mockMalAccount(page, {
+    access_token: null,
+    refresh_token: null,
+    expires_at: null,
+    username: "evan_mal",
+    disconnected_at: new Date().toISOString(),
+  });
+  await page.addInitScript((c) => {
+    localStorage.setItem(
+      "gideon.mal.reader@example.com",
+      JSON.stringify({ ...c, expires_at: Math.floor(Date.now() / 1000) + 3600, connected_at: Date.now() - 86400e3 })
+    );
+  }, LOCAL_MAL);
+  await signInAnd(page, "tab-discover");
+
+  await expect(page.getByTestId("mal-connect")).toBeVisible();
+  expect(db.row.access_token).toBeNull(); // the old copy did not come back
 });

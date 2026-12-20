@@ -116,6 +116,9 @@ async function signInAnd(page, tab) {
   await page.route("**/rest/v1/reading_progress**", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(ROWS) })
   );
+  await page.route("**/rest/v1/mal_connections**", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
+  );
   await page.route("**/rest/v1/chapter_pages**", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: "[]" })
   );

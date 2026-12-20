@@ -546,6 +546,54 @@ impl SupabaseTransport {
     }
 }
 
+/// `mal_connections` (migration 0008): the account copy of the MAL
+/// connection. Owner-only by RLS; one row per user. A row with
+/// `disconnected_at` set is a tombstone: the user pressed Disconnect, and only
+/// a fresh Connect on the web clears it. This client never deletes the row
+/// and never writes over a tombstone.
+impl SupabaseTransport {
+    /// The account's MAL connection state.
+    pub fn fetch_mal_connection(&self) -> Result<crate::mal::MalRow> {
+        let resp = self
+            .agent
+            .get(&self.config.rest_url(
+                "mal_connections?select=access_token,refresh_token,expires_at,username,disconnected_at",
+            ))
+            .set("apikey", &self.config.anon_key)
+            .set("Authorization", &self.auth_header())
+            .call();
+        let body = read_body(check_ok(resp)?)?;
+        crate::mal::parse_mal_rows(&body).map_err(transport_err)
+    }
+
+    /// Store a refreshed pair over the account copy — only while the row is
+    /// still connected, so a refresh never resurrects a disconnect. Returns
+    /// whether a row was written (false: no row, or a tombstone).
+    pub fn save_mal_connection(&self, conn: &crate::mal::MalConnection) -> Result<bool> {
+        let resp = self
+            .agent
+            .request(
+                "PATCH",
+                &self
+                    .config
+                    .rest_url("mal_connections?disconnected_at=is.null&select=user_id"),
+            )
+            .set("apikey", &self.config.anon_key)
+            .set("Authorization", &self.auth_header())
+            .set("Content-Type", "application/json")
+            .set("Prefer", "return=representation")
+            .send_json(json!({
+                "access_token": conn.access_token,
+                "refresh_token": conn.refresh_token,
+                "expires_at": conn.expires_at,
+                "username": conn.username,
+            }));
+        let body = read_body(check_ok(resp)?)?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).map_err(transport_err)?;
+        Ok(!rows.is_empty())
+    }
+}
+
 impl ProgressTransport for SupabaseTransport {
     fn pull(&self, cursor: Option<&str>) -> Result<Vec<RemoteProgress>> {
         let resp = self

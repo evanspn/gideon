@@ -118,13 +118,15 @@ fn frame_without_title(app: &UiApp<CaptureDisplay, FakeInput, FakeGateway>) -> u
 
 /// Hashes recorded on the commit before the desktop layout (e7eaed0);
 /// TODAY and DISCOVER without their title bars (see `frame_without_title`),
-/// recorded when the full frames still matched e7eaed0's.
+/// recorded when the full frames still matched e7eaed0's. SHELF and
+/// BOOK_SHEET re-recorded once the shelf's "read N ago" took the app clock
+/// (pinned to `NOW`) instead of the wall clock, which drifted them monthly.
 const TODAY: u64 = 0x6410b6dceeab1770;
-const SHELF: u64 = 0xf8a2de1e887abf0d;
+const SHELF: u64 = 0xa34fbfb69165e8c7;
 const LIST: u64 = 0xd3048da848b3a301;
 const DISCOVER: u64 = 0xb28eb94438c02fa0;
 const SETTINGS: u64 = 0x2228a1bb5dc0b02f;
-const BOOK_SHEET: u64 = 0x14df0c8b853a4098;
+const BOOK_SHEET: u64 = 0x173405615f6991de;
 
 #[test]
 fn kobo_frames_are_unchanged_by_the_desktop_layout() {
