@@ -1349,15 +1349,73 @@ async function malUserPatch(path, fields) {
 
 // --- Sync the Kobo's reading history onto the connected MAL list ------------
 //
-// Safety rules from review: only write entries whose normalized title matches
-// the MAL search result EXACTLY (a fuzzy write could scribble on a stranger
-// series in the user's real list — the one failure recovery can't undo);
-// never move MAL progress backwards (furthest-wins, gideon's cardinal rule,
-// applied to the MAL side too); duplicates of one MAL entry across library
-// folders merge to the furthest chapter. Idempotent, so re-running resumes.
+// Safety rules from review: only write entries whose title matches one of the
+// MAL entry's titles EXACTLY — main, English or a synonym, ignoring case,
+// punctuation, spacing and a leading "The" (a fuzzy write could scribble on a
+// stranger series in the user's real list — the one failure recovery can't
+// undo); never move MAL progress backwards (furthest-wins, gideon's cardinal
+// rule, applied to the MAL side too); duplicates of one MAL entry across
+// library folders merge to the furthest chapter. Idempotent, so re-running
+// resumes. crates/gideon-sync/src/mal.rs follows the same rules for the Mac.
 
-const seriesQuery = (title) =>
-  title.replace(/\s*\([^)]*\)/g, "").replace(/^manga[\s-]+/i, "").trim() || title;
+// A library folder name as a MAL query, plus any "(Author)" note as a hint:
+// "_manga_hajime-no-ippo_" -> "hajime no ippo", "Ranma 1_2" -> "Ranma 1 2",
+// "Corpse Party - Blood Covered" -> "Corpse Party: Blood Covered",
+// "Judge (TONOGAI Yoshiki)" -> "Judge" + hint "TONOGAI Yoshiki".
+function cleanSeries(raw) {
+  let s = String(raw).replace(/_/g, " ");
+  let hint = "";
+  s = s.replace(/\(([^)]*)\)/g, (_, h) => {
+    hint += ` ${h}`;
+    return " ";
+  });
+  s = s.replace(/^\s*manga\b\s*[-:]?\s*/i, "");
+  if (!/\s/.test(s.trim()) && s.includes("-")) s = s.replace(/-/g, " "); // a slug
+  s = s.replace(/\s+-\s+/g, ": ").replace(/\s+/g, " ").trim();
+  return { query: s || displayTitle(raw), hint: hint.trim() };
+}
+
+// The comparable core of a title: case, accents, punctuation, spacing and a
+// leading "The" don't count ("Corpse Party: BloodCovered" = "Corpse Party -
+// Blood Covered", "Ranma ½" = "Ranma 1_2").
+function titleKey(s) {
+  return String(s || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/½/g, " 1 2 ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/^the /, "")
+    .replace(/ /g, "");
+}
+
+const MAL_SERIAL = new Set(["manga", "manhwa", "manhua", "oel", "doujinshi"]);
+const MAL_MATCH_FIELDS = "num_chapters,media_type,alternative_titles,authors{first_name,last_name}";
+
+// The MAL entry a cleaned series is, or null. Exact on any of MAL's titles;
+// among several (two manga called "Judge"), the author hint decides, then a
+// serialized work over a one-shot, then MAL's own relevance order.
+function pickMalManga(nodes, { query, hint }) {
+  const want = titleKey(query);
+  if (want.length < 2) return null;
+  const hits = (nodes || []).filter(
+    (n) =>
+      !["light_novel", "novel"].includes(n.media_type) &&
+      [n.title, n.alternative_titles?.en, ...(n.alternative_titles?.synonyms || [])].some(
+        (t) => t && titleKey(t) === want
+      )
+  );
+  if (!hits.length) return null;
+  const hintWords = normTitle(hint).split(" ").filter((w) => w.length > 2);
+  const score = (n) => {
+    const authors = normTitle(
+      (n.authors || []).map((a) => `${a.node?.first_name || ""} ${a.node?.last_name || ""}`).join(" ")
+    ).split(" ");
+    return hintWords.filter((w) => authors.includes(w)).length * 10 + (MAL_SERIAL.has(n.media_type) ? 1 : 0);
+  };
+  return hits.reduce((best, n) => (score(n) > score(best) ? n : best));
+}
 
 // How many chapters of a series are finished — the only number this sync ever
 // writes to MAL. Shared with the auto-sync signature below so "has anything
@@ -1420,8 +1478,12 @@ function malSyncBackoffMs(fails) {
 // title and finished-chapter count. Page-level progress inside an unfinished
 // chapter deliberately does NOT move this — it would change nothing on MAL, so
 // it must not cost a sync run.
+// Bump when the matching rules change, so series an older matcher skipped
+// get one fresh try without waiting for another finished chapter.
+const MAL_MATCHER_VERSION = 2;
+
 function malSyncSignature(groups) {
-  return groups
+  return `m${MAL_MATCHER_VERSION}|` + groups
     .map((g) => `${normTitle(displayTitle(g.series))}:${finishedChapters(g)}`)
     .sort()
     .join("|");
@@ -1494,7 +1556,7 @@ async function runKoboToMalSync(email, rows) {
   state.malSync.report = report;
   let i = 0;
   // Set when a series was skipped for a reason a later run could do better on
-  // (MAL search unreachable), as opposed to a settled "no confident match".
+  // (MAL search unreachable), as opposed to a settled "not found on MyAnimeList".
   let retryable = false;
   for (const g of groups) {
     i++;
@@ -1502,24 +1564,21 @@ async function runKoboToMalSync(email, rows) {
     patchMalSync();
     const title = displayTitle(g.series);
     const finished = finishedChapters(g);
-    const q = seriesQuery(title);
+    const wanted = cleanSeries(g.series);
     let match = null;
     try {
       await sleep(250);
       const d = await malGet(
-        `manga?q=${encodeURIComponent(q.slice(0, 64))}&limit=3&fields=num_chapters,media_type`
+        `manga?q=${encodeURIComponent(wanted.query.slice(0, 64))}&limit=10&fields=${MAL_MATCH_FIELDS}`
       );
-      match = (d.data || [])
-        .map((x) => x.node)
-        .filter((n) => !["light_novel", "novel"].includes(n.media_type))
-        .find((n) => normTitle(n.title) === normTitle(q));
+      match = pickMalManga((d.data || []).map((x) => x.node), wanted);
     } catch {
       retryable = true;
       report.push({ title, outcome: "skipped", note: "search unavailable — run sync again later" });
       continue;
     }
     if (!match) {
-      report.push({ title, outcome: "skipped", note: "no confident match — add it on MAL by hand" });
+      report.push({ title, outcome: "skipped", note: "not found on MyAnimeList" });
       continue;
     }
     const t = targets.get(match.id) || {
