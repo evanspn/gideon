@@ -132,6 +132,9 @@ pub struct MalNode {
     pub id: u64,
     pub title: String,
     pub title_en: Option<String>,
+    pub synonyms: Vec<String>,
+    /// "First Last" for each credited author.
+    pub authors: Vec<String>,
     pub media_type: String,
     pub num_chapters: u32,
     pub num_volumes: u32,
@@ -142,18 +145,115 @@ impl MalNode {
         matches!(self.media_type.as_str(), "light_novel" | "novel")
     }
 
-    /// Exact match on MAL's main title, or for a novel its English title
-    /// too (light-novel EPUBs carry the English name). Synonyms are never
-    /// used: they are loose and repeat across spin-offs.
+    /// Exact match (see [`title_key`]) on any of MAL's titles for the
+    /// entry: main, English or a synonym. A library folder or EPUB is
+    /// usually named in English while MAL's main title is romaji
+    /// ("Goodnight Punpun" is "Oyasumi Punpun").
     fn matches(&self, wanted: &str) -> bool {
-        let english = if self.is_novel() {
-            self.title_en.as_deref()
-        } else {
-            None
-        };
         std::iter::once(self.title.as_str())
-            .chain(english)
-            .any(|t| !t.is_empty() && norm_title(t) == wanted)
+            .chain(self.title_en.as_deref())
+            .chain(self.synonyms.iter().map(String::as_str))
+            .any(|t| !t.is_empty() && title_key(t) == wanted)
+    }
+
+    fn is_serialized(&self) -> bool {
+        matches!(
+            self.media_type.as_str(),
+            "manga" | "manhwa" | "manhua" | "oel" | "doujinshi"
+        )
+    }
+
+    /// How many words of an "(Author)" note name one of this entry's authors.
+    fn author_hits(&self, hint_words: &[String]) -> usize {
+        let names: Vec<String> = self
+            .authors
+            .iter()
+            .flat_map(|a| {
+                norm_title(a)
+                    .split(' ')
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        hint_words.iter().filter(|w| names.contains(w)).count()
+    }
+}
+
+/// The comparable core of a title — the web's `titleKey`: case, accents,
+/// punctuation, spacing and a leading "The" don't count, so "Corpse Party:
+/// BloodCovered" = "Corpse Party - Blood Covered" and "Ranma ½" = "Ranma
+/// 1_2".
+pub fn title_key(s: &str) -> String {
+    let folded: String = s
+        .chars()
+        .map(|c| match c {
+            'à'..='å' | 'À'..='Å' | 'ā' | 'Ā' => "a".to_string(),
+            'è'..='ë' | 'È'..='Ë' | 'ē' | 'Ē' => "e".to_string(),
+            'ì'..='ï' | 'Ì'..='Ï' | 'ī' | 'Ī' => "i".to_string(),
+            'ò'..='ö' | 'Ò'..='Ö' | 'ø' | 'Ø' | 'ō' | 'Ō' => "o".to_string(),
+            'ù'..='ü' | 'Ù'..='Ü' | 'ū' | 'Ū' => "u".to_string(),
+            'ç' | 'Ç' => "c".to_string(),
+            'ñ' | 'Ñ' => "n".to_string(),
+            'ý' | 'ÿ' | 'Ý' => "y".to_string(),
+            '½' => " 1 2 ".to_string(),
+            c => c.to_string(),
+        })
+        .collect();
+    let n = norm_title(&folded);
+    n.strip_prefix("the ").unwrap_or(&n).replace(' ', "")
+}
+
+/// A library folder name as a MAL query plus any "(Author)" note as a hint
+/// — the web's `cleanSeries`: "_manga_hajime-no-ippo_" → "hajime no ippo",
+/// "Corpse Party - Blood Covered" → "Corpse Party: Blood Covered",
+/// "Judge (TONOGAI Yoshiki)" → ("Judge", "TONOGAI Yoshiki").
+pub fn clean_series(raw: &str) -> (String, String) {
+    let spaced = raw.replace('_', " ");
+    let (mut s, mut hint, mut depth) = (String::new(), String::new(), 0usize);
+    for c in spaced.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                hint.push(' ');
+                s.push(' ');
+            }
+            ')' if depth > 0 => depth -= 1,
+            _ if depth > 0 => hint.push(c),
+            _ => s.push(c),
+        }
+    }
+    let mut s = s.trim().to_string();
+    let lower = s.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("manga") {
+        if !rest.starts_with(|c: char| c.is_alphanumeric()) {
+            let rest = s[5..].trim_start();
+            let rest = rest
+                .strip_prefix('-')
+                .or_else(|| rest.strip_prefix(':'))
+                .unwrap_or(rest);
+            s = rest.trim_start().to_string();
+        }
+    }
+    if !s.contains(char::is_whitespace) && s.contains('-') {
+        s = s.replace('-', " "); // a slug
+    }
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if *w == "-" && i > 0 && i + 1 < words.len() {
+            out.push(':');
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    let hint = hint.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.is_empty() {
+        (raw.replace('_', " ").trim().to_string(), hint)
+    } else {
+        (out, hint)
     }
 }
 
@@ -197,7 +297,8 @@ pub fn norm_title(s: &str) -> String {
 /// A manga series read in gideon: how many of its chapters are finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadManga {
-    /// The search query: the library folder name, tidied.
+    /// The library folder name (underscores as spaces); [`run`] cleans it
+    /// into a query with [`clean_series`].
     pub query: String,
     pub finished_chapters: u32,
 }
@@ -226,36 +327,6 @@ pub struct Unplaced {
     pub reason: &'static str,
 }
 
-/// The library folder name as a search query, like the web's
-/// `seriesQuery(displayTitle(series))`: underscores (the FAT32-safe stand-in
-/// for `:` `?` …) become spaces, a parenthetical and a leading "Manga" go.
-fn manga_query(series: &str) -> String {
-    let tidy = series.split('_').collect::<Vec<_>>().join(" ");
-    let tidy = tidy.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = String::new();
-    let mut depth = 0usize;
-    for c in tidy.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
-            _ => {}
-        }
-    }
-    let mut out = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = out.to_lowercase();
-    if let Some(rest) = lower.strip_prefix("manga") {
-        if rest.starts_with([' ', '-']) {
-            out = out[5..].trim_start_matches([' ', '-']).to_string();
-        }
-    }
-    if out.is_empty() {
-        series.to_string()
-    } else {
-        out
-    }
-}
-
 /// Group `reading_progress` rows by series ("One Piece/vol1.cbz" → "One
 /// Piece") and count the chapters read to their last page. Series with none
 /// finished are left out: they would change nothing on MAL.
@@ -275,7 +346,7 @@ pub fn manga_from_progress(rows: &[RemoteProgress]) -> Vec<ReadManga> {
         .into_iter()
         .filter(|(_, n)| *n > 0)
         .map(|(series, n)| ReadManga {
-            query: manga_query(&series),
+            query: series.replace('_', " ").trim().to_string(),
             finished_chapters: n,
         })
         .collect()
@@ -376,8 +447,13 @@ pub fn signature(manga: &[ReadManga], novels: &[ReadNovel]) -> String {
         }))
         .collect();
     parts.sort();
-    parts.join("|")
+    // The matcher version: bumped when matching rules change, so series an
+    // older matcher skipped get one fresh try.
+    format!("m{MATCHER_VERSION}|{}", parts.join("|"))
 }
+
+/// See [`signature`]; the web's `MAL_MATCHER_VERSION`.
+const MATCHER_VERSION: u32 = 2;
 
 /// How one series fared.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,9 +531,15 @@ pub fn run(
                 .iter()
                 .map(|n| (n.query.as_str(), 0, &n.volumes, true)),
         );
-    for (query, chapters, volumes, novel) in wanted {
-        let key = norm_title(query);
-        if key.len() < 3 {
+    for (name, chapters, volumes, novel) in wanted {
+        let (query, hint) = if novel {
+            (name.to_string(), String::new())
+        } else {
+            clean_series(name)
+        };
+        let query = query.as_str();
+        let key = title_key(query);
+        if key.len() < 2 {
             out.report.push(Outcome::Skipped(
                 query.to_string(),
                 "title too short to search",
@@ -483,15 +565,30 @@ pub fn run(
             .iter()
             .filter(|n| n.is_novel() == novel && n.matches(&key))
             .collect();
-        // A novel (matched through its English title too) must be the only
-        // match; a manga takes MAL's first exact main-title hit, as the web.
-        let node = match hits.as_slice() {
-            [one] => *one,
-            [first, ..] if !novel => *first,
+        // A novel must be the only match. Among several manga (two called
+        // "Judge"), an "(Author)" note decides, then a serialized work over a
+        // one-shot, then MAL's own order — as the web's `pickMalManga`.
+        let hint_words: Vec<String> = norm_title(&hint)
+            .split(' ')
+            .filter(|w| w.len() > 2)
+            .map(str::to_string)
+            .collect();
+        let score = |n: &MalNode| n.author_hits(&hint_words) * 10 + usize::from(n.is_serialized());
+        let best = hits
+            .iter()
+            .copied()
+            .reduce(|best, n| if score(n) > score(best) { n } else { best });
+        let node = match (hits.len(), best) {
+            (1, Some(one)) => one,
+            (_, Some(best)) if !novel => best,
             _ => {
                 out.report.push(Outcome::Skipped(
                     query.to_string(),
-                    "no single exact match on MyAnimeList",
+                    if hits.is_empty() {
+                        "not found on MyAnimeList"
+                    } else {
+                        "several MyAnimeList entries match"
+                    },
                 ));
                 continue;
             }
@@ -702,7 +799,7 @@ impl MalApi for ProxyMal {
 
     fn search(&self, query: &str) -> Result<Vec<MalNode>, MalError> {
         let path = format!(
-            "manga?q={}&limit=5&fields=num_chapters,num_volumes,media_type,alternative_titles",
+            "manga?q={}&limit=10&fields=num_chapters,num_volumes,media_type,alternative_titles,authors{{first_name,last_name}}",
             url_escape(query)
         );
         let body = self.call(self.agent.get(&self.url(&path)), None)?;
@@ -839,7 +936,29 @@ pub fn parse_search(body: &str) -> Result<Vec<MalNode>, MalError> {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-
+            synonyms: alt["synonyms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            authors: n["authors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| {
+                    let p = &a["node"];
+                    format!(
+                        "{} {}",
+                        p["first_name"].as_str().unwrap_or_default(),
+                        p["last_name"].as_str().unwrap_or_default()
+                    )
+                    .trim()
+                    .to_string()
+                })
+                .collect(),
             media_type: n["media_type"].as_str().unwrap_or_default().to_string(),
             num_chapters: n["num_chapters"].as_u64().unwrap_or(0) as u32,
             num_volumes: n["num_volumes"].as_u64().unwrap_or(0) as u32,
@@ -906,13 +1025,90 @@ mod tests {
     }
 
     #[test]
-    fn manga_queries_drop_parentheticals_and_a_manga_prefix() {
-        assert_eq!(manga_query("Manga - Dandadan (2021)"), "Dandadan");
+    fn folder_names_clean_into_queries_and_author_hints() {
+        let c = |s: &str| clean_series(s);
         assert_eq!(
-            manga_query("Frieren_ Beyond Journey's End"),
-            "Frieren Beyond Journey's End"
+            c("Manga - Dandadan (2021)"),
+            ("Dandadan".into(), "2021".into())
         );
-        assert_eq!(manga_query("Mangaka-san"), "Mangaka-san");
+        assert_eq!(
+            c("_manga_hajime-no-ippo_"),
+            ("hajime no ippo".into(), "".into())
+        );
+        assert_eq!(c("_______BLEACH"), ("BLEACH".into(), "".into()));
+        assert_eq!(
+            c("Judge (TONOGAI Yoshiki)"),
+            ("Judge".into(), "TONOGAI Yoshiki".into())
+        );
+        assert_eq!(
+            c("Corpse Party - Blood Covered"),
+            ("Corpse Party: Blood Covered".into(), "".into())
+        );
+        assert_eq!(c("Ranma 1_2"), ("Ranma 1 2".into(), "".into()));
+        // A one-word name with hyphens reads as a slug; its title key is unchanged.
+        assert_eq!(c("Mangaka-san"), ("Mangaka san".into(), "".into()));
+        assert_eq!(c("Spider-Man Noir").0, "Spider-Man Noir");
+    }
+
+    #[test]
+    fn title_keys_ignore_spacing_punctuation_and_the() {
+        assert_eq!(
+            title_key("Corpse Party: BloodCovered"),
+            title_key("Corpse Party: Blood Covered")
+        );
+        assert_eq!(title_key("Ranma ½"), title_key("Ranma 1 2"));
+        assert_eq!(
+            title_key("The Greatest Estate Developer"),
+            title_key("Greatest Estate Developer")
+        );
+        assert_eq!(title_key("Paraíso"), "paraiso");
+        assert_ne!(title_key("Judge"), title_key("Judge and Executioner"));
+    }
+
+    #[test]
+    fn manga_match_english_titles_and_author_notes() {
+        let judge = |id, first: &str, last: &str| MalNode {
+            authors: vec![format!("{first} {last}")],
+            ..node(id, "Judge", "manga")
+        };
+        let api = Fake::new()
+            .result(
+                "Goodnight Punpun",
+                vec![MalNode {
+                    title_en: Some("Goodnight Punpun".into()),
+                    ..node(4632, "Oyasumi Punpun", "manga")
+                }],
+            )
+            .result(
+                "Judge",
+                vec![
+                    MalNode {
+                        media_type: "one_shot".into(),
+                        ..judge(1, "Yoshiki", "Tonogai")
+                    },
+                    judge(48247, "Fujihiko", "Hosono"),
+                    judge(17915, "Yoshiki", "Tonogai"),
+                ],
+            )
+            .result("hajime no ippo", vec![node(7, "Hajime no Ippo", "manga")]);
+        let read = |q: &str| ReadManga {
+            query: q.into(),
+            finished_chapters: 1,
+        };
+        let out = run(
+            &api,
+            &[
+                read("Goodnight Punpun"),
+                read("Judge (TONOGAI Yoshiki)"),
+                read("manga hajime-no-ippo"),
+            ],
+            &[],
+            &no_pause,
+        );
+        assert!(out.is_done());
+        let mut ids: Vec<u64> = api.updates.borrow().iter().map(|(id, _)| *id).collect();
+        ids.sort();
+        assert_eq!(ids, [7, 4632, 17915]);
     }
 
     #[test]
@@ -1119,7 +1315,7 @@ mod tests {
         );
         assert!(out.report.contains(&Outcome::Skipped(
             "Dandadan".into(),
-            "no single exact match on MyAnimeList"
+            "not found on MyAnimeList"
         )));
     }
 
@@ -1303,8 +1499,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found[0].title_en.as_deref(), Some("The Apothecary Diaries"));
-        assert!(found[0].matches("the apothecary diaries"));
-        assert!(!found[0].matches("drugstore soliloquy"));
+        assert!(found[0].matches(&title_key("The Apothecary Diaries")));
+        assert!(found[0].matches(&title_key("Drugstore Soliloquy")));
         assert!(parse_list_page("not json").is_err());
     }
 
