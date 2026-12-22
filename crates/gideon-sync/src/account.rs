@@ -591,7 +591,36 @@ impl Account {
         }
         let bytes =
             serde_json::to_vec_pretty(value).map_err(|e| crate::Error::Transport(e.to_string()))?;
-        std::fs::write(path, bytes).map_err(|e| crate::Error::Transport(e.to_string()))
+        write_private(path, &bytes).map_err(|e| crate::Error::Transport(e.to_string()))
+    }
+}
+
+/// Write `bytes` to `path` so only its owner can read it: these files hold
+/// the account's tokens (`sync_session.json`, a pending MyAnimeList pair).
+/// Same create/truncate semantics as `std::fs::write`.
+///
+/// Where the filesystem has Unix permissions (the Mac, Linux) the file is
+/// created 0600, and a file an older build left 0644 is tightened. The
+/// Kobo's user storage is FAT, which has no per-file permissions: there the
+/// mode is ignored and the tightening fails silently, so nothing changes on
+/// the device.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        file.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
     }
 }
 
@@ -622,6 +651,32 @@ mod tests {
         assert!(!acct.is_signed_in());
         acct.save_session(&session("reader@example.com")).unwrap();
         assert!(acct.is_signed_in());
+        assert_eq!(acct.email().as_deref(), Some("reader@example.com"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let acct = Account::new(config(), dir.path());
+        let mode = |acct: &Account| {
+            std::fs::metadata(acct.session_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        acct.save_session(&session("reader@example.com")).unwrap();
+        assert_eq!(mode(&acct), 0o600, "a new session file is owner-only");
+
+        // A session an older build wrote world-readable is tightened on the
+        // next save, and still reads back.
+        std::fs::set_permissions(acct.session_path(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        acct.save_session(&session("reader@example.com")).unwrap();
+        assert_eq!(mode(&acct), 0o600, "an old 0644 session file is tightened");
         assert_eq!(acct.email().as_deref(), Some("reader@example.com"));
     }
 
