@@ -203,10 +203,11 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
 
 ### Install gideon.app
 
-**From a release:** GitHub releases carry a
-`gideon-desktop-macos-arm64-v<version>.dmg` (Apple Silicon). It is added a
-little after the Kobo bundle, so if the newest release has none yet, take the
-one before it. Open it and
+**From a release:** releases that change the Mac app carry a
+`gideon-desktop-macos-arm64-v<version>.dmg` (Apple Silicon). A release ships
+only the platforms its changes reach, so take the newest release that has
+one: a Kobo-only release has none, and a Mac-only release isn't marked
+Latest. Open it and
 drag `gideon` onto the `Applications` link beside it, then eject the disk
 image.
 
