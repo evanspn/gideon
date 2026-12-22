@@ -2,8 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  backoffMs, cleanSeries, finishedBySeries, malEntries, malStatus, pickManga, planWrite,
-  runSync, titleKey, tokenPair,
+  backoffMs, cleanSeries, finishedBySeries, finishedVolumes, malEntries, malStatus, pickManga, planWrite,
+  parseNovelTitle, runSync, titleKey, tokenPair,
   MATCHER_VERSION,
 } from "../../supabase/functions/mal-sync/core.mjs";
 
@@ -71,14 +71,14 @@ test("two folders of one series write once, the furthest", async () => {
   const out = await run(f, [["Vagabond", 26], ["_______Vagabond", 104]]);
   assert.deepEqual(f.calls.updates, [[656, { status: "reading", num_chapters_read: 104 }]]);
   assert.equal(out.done, true);
-  assert.equal(f.calls.saved.filter((r) => r.finished_sent > 0).length, 2);
+  assert.equal(f.calls.saved.filter((r) => r.sent > 0).length, 2);
 });
 
 test("a series already sent costs no MAL request at all", async () => {
   const f = fake();
   const row = {
-    series_key: "Berserk", mal_id: 2, mal_title: "Berserk", num_chapters: 0,
-    finished_sent: 22, matcher_version: MATCHER_VERSION, checked_at: new Date().toISOString(),
+    series_key: "Berserk", mal_id: 2, mal_title: "Berserk", total: 0,
+    sent: 22, matcher_version: MATCHER_VERSION, checked_at: new Date().toISOString(),
   };
   const out = await run(f, [["Berserk", 22]], new Map([["Berserk", row]]));
   assert.equal(out.done, true);
@@ -120,7 +120,7 @@ test("a rate limit stops the run and is not recorded as sent", async () => {
   const out = await run(f, [["Berserk", 22]]);
   assert.equal(out.rateLimited, true);
   assert.equal(out.done, false);
-  assert.ok(f.calls.saved.every((r) => r.finished_sent === 0));
+  assert.ok(f.calls.saved.every((r) => r.sent === 0));
 });
 
 test("a failed search leaves the run unfinished but the rest still goes", async () => {
@@ -140,4 +140,53 @@ test("a dry run reports and writes nothing", async () => {
 test("backoff doubles to a day, and a rate limit starts at an hour", () => {
   assert.deepEqual([1, 2, 20].map((n) => backoffMs(n, false) / 60_000), [15, 30, 1440]);
   assert.equal(backoffMs(1, true) / 60_000, 60);
+});
+
+const book = (title, extra = {}) =>
+  ({ book_key: "x/y.epub", title, chapter: 3, block: 9, chapters: 20, finished: true, ...extra });
+const novel = (id, title, num_volumes = 0) => node(id, title, { media_type: "light_novel", num_volumes });
+
+test("a book title gives a series and volume, or nothing", () => {
+  assert.deepEqual(parseNovelTitle("The Apothecary Diaries: Volume 8 (Light Novel)"),
+    { series: "the apothecary diaries", volume: 8 });
+  assert.deepEqual(parseNovelTitle("Mushoku Tensei Light Novel Vol 2"), { series: "mushoku tensei", volume: 2 });
+  for (const t of ["Bookworm: Part 1 Volume 1", "Project Hail Mary", "Volume 3", "Overlord, Vol. 8.5"]) {
+    assert.equal(parseNovelTitle(t), null);
+  }
+});
+
+test("finished is the last page seen, or a place inside the last chapter", () => {
+  const got = finishedVolumes([
+    book("Overlord Vol 1"),
+    book("Overlord Vol 2", { finished: false, chapter: 19 }),
+    book("Overlord Vol 3", { finished: false, chapter: 19, block: 0 }),
+    book("Overlord Vol 4", { finished: false }),
+    book(null, { book_key: "a/Overlord Vol 5 -- Maruyama.epub" }),
+  ]);
+  assert.deepEqual([...got.get("overlord")], [1, 2, 5]);
+});
+
+test("light novels move MAL's volume count, up to a gap, on the novel entry", async () => {
+  const found = { overlord: [node(1, "Overlord"), novel(2, "Overlord", 16)] };
+  const novels = (...v) => ({ novels: new Map([["overlord", new Set(v)]]) });
+  let f = fake({ found });
+  await run(f, [], new Map(), novels(1, 2, 4));
+  assert.deepEqual(f.calls.updates, [[2, { status: "reading", num_volumes_read: 2 }]]);
+  const row = f.calls.saved.at(-1);
+  assert.deepEqual([row.series_key, row.total, row.sent], ["novel/overlord", 16, 3]);
+
+  f = fake({ found });
+  await run(f, [], new Map(), novels(8)); // would claim volumes 1-7
+  assert.deepEqual(f.calls.updates, []);
+
+  f = fake({ found, list: [[2, { num_volumes_read: 7 }]] });
+  await run(f, [], new Map(), novels(8));
+  assert.deepEqual(f.calls.updates, [[2, { status: "reading", num_volumes_read: 8 }]]);
+});
+
+test("two light novels with one title are left alone", async () => {
+  const f = fake({ found: { overlord: [novel(2, "Overlord"), novel(3, "Overlord")] } });
+  const out = await run(f, [], new Map(), { novels: new Map([["overlord", new Set([1])]]) });
+  assert.deepEqual(f.calls.updates, []);
+  assert.equal(out.unmatched.length, 1);
 });

@@ -11,7 +11,7 @@
 // client id and secret.
 
 import {
-  backoffMs, finishedBySeries, malEntries, malStatus, runSync, tokenPair,
+  backoffMs, finishedBySeries, finishedVolumes, malEntries, malStatus, runSync, tokenPair,
 } from "./core.mjs";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -142,7 +142,7 @@ function malApi(token: string) {
       malStatus(await call(`manga/${id}?fields=my_list_status`), id),
     async search(query: string) {
       const fields =
-        "num_chapters,media_type,alternative_titles,authors{first_name,last_name}";
+        "num_chapters,num_volumes,media_type,alternative_titles,authors{first_name,last_name}";
       // No user token: these are public, and the proxy caches them.
       const d = await web(
         `/api/mal?path=${encodeURIComponent(
@@ -159,14 +159,20 @@ function malApi(token: string) {
 async function syncAccount(user: string, lease: string, dryRun: boolean, started: number) {
   // Read before the rows are: progress that lands meanwhile is newer, and
   // brings the next tick.
-  const [newest] = await db(
-    `reading_progress?user_id=eq.${user}&select=updated_at&order=updated_at.desc&limit=1`,
-  );
-  const [rows, seen] = await Promise.all([
+  const newest = await Promise.all(["reading_progress", "book_places"].map(async (table) =>
+    (await db(
+      `${table}?user_id=eq.${user}&select=updated_at&order=updated_at.desc&limit=1`,
+    ))[0]?.updated_at
+  ));
+  const [rows, books, seen] = await Promise.all([
     pages(
       `reading_progress?user_id=eq.${user}` +
         `&select=chapter_key,current_page,total_pages`,
       "chapter_key",
+    ),
+    pages(
+      `book_places?user_id=eq.${user}&select=book_key,chapter,block,chapters,title,finished`,
+      "book_key",
     ),
     pages(`mal_series?user_id=eq.${user}&select=*`, "series_key"),
   ]);
@@ -174,6 +180,7 @@ async function syncAccount(user: string, lease: string, dryRun: boolean, started
   if (!token) return null;
   const outcome = await runSync({
     finished: finishedBySeries(rows),
+    novels: finishedVolumes(books),
     known: new Map(seen.map((r) => [r.series_key, r])),
     api: malApi(token),
     dryRun,
@@ -187,7 +194,7 @@ async function syncAccount(user: string, lease: string, dryRun: boolean, started
     outOfTime: () => Date.now() - started > BUDGET_MS,
     pause: (ms: number) => new Promise((r) => setTimeout(r, ms)),
   });
-  return { ...outcome, through: newest?.updated_at ?? null };
+  return { ...outcome, through: newest.filter(Boolean).sort().at(-1) ?? null };
 }
 
 const reply = (status: number, body: Json) =>

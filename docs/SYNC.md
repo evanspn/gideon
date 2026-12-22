@@ -120,8 +120,8 @@ row once to correct it (`SyncState::times_repaired`).
 Supabase holds the progress; MAL follows it without any gideon app open.
 
 `pg_cron` (every 10 minutes) -> `mal_sync_tick()` -> edge function
-`mal-sync`, which claims one account, and sends manga chapter counts to its
-MAL list. A tick with nothing new never leaves Postgres.
+`mal-sync`, which claims one account, and sends manga chapter and light
+novel volume counts to its MAL list. A tick with nothing new never leaves Postgres.
 
 - `mal_sync_state`: the newest progress row a finished run saw, a lease (one
   run per account), and the backoff after a failure.
@@ -136,8 +136,11 @@ MAL list. A tick with nothing new never leaves Postgres.
 - The function authenticates its caller with a Vault secret the migration
   generates, and reaches MAL through the web proxy, which holds the MAL
   client secret. There is nothing to configure.
-- Light novels still go from the Mac app: whether a book was finished is
-  recorded only on the device.
+- Light novels count finished volumes, by the Mac app's rules: exactly one
+  light novel with that title, and never past a gap (volume 8 alone writes
+  nothing over a MAL count of 0). A device that sees a book's last page says
+  so with `finish_book` (`book_places.finished`); a place inside the last
+  chapter counts too.
 
 Deploy order: 0009, then the function (`verify_jwt` off, as in
 `supabase/config.toml`), then 0010, which

@@ -597,6 +597,19 @@ impl SupabaseTransport {
 /// a fresh Connect on the web clears it. This client never deletes the row
 /// and never writes over a tombstone.
 impl SupabaseTransport {
+    /// Tell the account a book's last page was seen, which its place doesn't
+    /// say. False: the account has no place for that book yet.
+    pub fn finish_book(&self, book_key: &str) -> Result<bool> {
+        let resp = self
+            .agent
+            .post(&self.config.rest_url("rpc/finish_book"))
+            .set("apikey", &self.config.anon_key)
+            .set("Authorization", &self.auth_header())
+            .set("Content-Type", "application/json")
+            .send_json(json!({ "p_book_key": book_key }));
+        Ok(read_body(check_ok(resp)?)?.trim() == "true")
+    }
+
     /// The account's MAL connection state.
     pub fn fetch_mal_connection(&self) -> Result<crate::mal::MalRow> {
         let resp = self

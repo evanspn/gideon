@@ -261,12 +261,28 @@ impl Account {
             .map(|b| (b.relative_path, (b.title, b.author)))
             .collect();
         let transport = SupabaseTransport::new(self.config.clone(), session.access_token.clone());
-        let outcome = Syncer::new(transport).sync_places(&mut places, &names, &mut state, now)?;
+        let syncer = Syncer::new(transport);
+        let outcome = syncer.sync_places(&mut places, &names, &mut state, now)?;
         // The reader may have turned a page while this ran: fold, never
         // overwrite.
         places
             .merge_save(books_dir)
             .map_err(|e| crate::Error::Transport(e.to_string()))?;
+        self.save_state(&state)?;
+        // After the places, which it marks. Best-effort: the places are
+        // synced whatever becomes of it, and what fails is sent next time.
+        for key in crate::pending_finished(&places, &state) {
+            match syncer.transport.finish_book(&key) {
+                Ok(true) => {
+                    state.finished_books.insert(key);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("sync: couldn't report finished books ({e})");
+                    break;
+                }
+            }
+        }
         self.save_state(&state)?;
         Ok(outcome)
     }

@@ -43,17 +43,17 @@ export function cleanSeries(raw) {
 
 const SERIAL = new Set(["manga", "manhwa", "manhua", "oel", "doujinshi"]);
 
+const isNovel = (n) => ["light_novel", "novel"].includes(n.media_type);
+const hasTitle = (n, key) =>
+  [n.title, n.alternative_titles?.en, ...(n.alternative_titles?.synonyms || [])].some(
+    (t) => t && titleKey(t) === key
+  );
+
 /** The MAL entry a cleaned series is, or null. */
 export function pickManga(nodes, { query, hint }) {
   const want = titleKey(query);
   if (want.length < 2) return null;
-  const hits = (nodes || []).filter(
-    (n) =>
-      !["light_novel", "novel"].includes(n.media_type) &&
-      [n.title, n.alternative_titles?.en, ...(n.alternative_titles?.synonyms || [])].some(
-        (t) => t && titleKey(t) === want
-      )
-  );
+  const hits = (nodes || []).filter((n) => !isNovel(n) && hasTitle(n, want));
   if (!hits.length) return null;
   const hintWords = normTitle(hint).split(" ").filter((w) => w.length > 2);
   const score = (n) => {
@@ -75,6 +75,49 @@ export function finishedBySeries(rows) {
     out.set(series, (out.get(series) || 0) + 1);
   }
   return out;
+}
+
+/** "The Apothecary Diaries: Volume 8 (Light Novel)" → { series, volume }, or
+ *  null when it can't be placed for certain. Mirrors mal.rs. */
+export function parseNovelTitle(title) {
+  const words = normTitle(title).split(" ").filter(Boolean);
+  if (words.includes("part")) return null; // MAL counts volumes across parts
+  const at = words.findIndex((w) => w === "volume" || w === "vol");
+  if (at < 0 || !/^\d+$/.test(words[at + 1] || "") || !(+words[at + 1] > 0)) return null;
+  if (/^\d+$/.test(words[at + 2] || "")) return null; // "Volume 8.5"
+  const series = words.slice(0, at);
+  if (series.slice(-2).join(" ") === "light novel") series.splice(-2);
+  return series.length ? { series: series.join(" "), volume: +words[at + 1] } : null;
+}
+
+/** book_places rows → Map(series → Set of finished volumes). A book is
+ *  finished when a device saw its last page, or when its place is past the
+ *  start of its last chapter (where a jump from the contents lands). */
+export function finishedVolumes(rows) {
+  const out = new Map();
+  for (const r of rows) {
+    const atEnd = r.chapters >= 2 && r.chapter + 1 >= r.chapters && r.block > 0;
+    if (!r.finished && !atEnd) continue;
+    const file = r.book_key.split("/").pop().replace(/\.epub$/, "").split(" -- ")[0];
+    const book = parseNovelTitle(r.title?.trim() || file);
+    if (!book) continue;
+    if (!out.has(book.series)) out.set(book.series, new Set());
+    out.get(book.series).add(book.volume);
+  }
+  return out;
+}
+
+/** The light novel a series is, or null unless exactly one matches. */
+export function pickNovel(nodes, series) {
+  const hits = (nodes || []).filter((n) => isNovel(n) && hasTitle(n, titleKey(series)));
+  return hits.length === 1 ? hits[0] : null;
+}
+
+/** Volumes MAL can honestly be moved to: on from `have`, up to a gap. */
+export function volumesThrough(have, finished) {
+  let n = have;
+  while (finished.has(n + 1)) n++;
+  return n;
 }
 
 /** The entries of a MAL list or search answer. Anything unreadable throws:
@@ -108,18 +151,18 @@ export function backoffMs(fails, rateLimited) {
 }
 
 /** The list write for one entry, or null when MAL is already there. */
-export function planWrite(finished, numChapters, current) {
-  const have = current?.num_chapters_read || 0;
+export function planWrite(finished, total, current, field = "num_chapters_read") {
+  const have = current?.[field] || 0;
   if (finished <= 0 || (current && finished <= have)) return null;
   const completed =
-    (numChapters > 0 && finished >= numChapters) || current?.status === "completed";
-  return { status: completed ? "completed" : "reading", num_chapters_read: finished };
+    (total > 0 && finished >= total) || current?.status === "completed";
+  return { status: completed ? "completed" : "reading", [field]: finished };
 }
 
 /**
  * Bring one account's list up to date.
  *
- * `finished`: finishedBySeries(). `known`: Map(series_key → mal_series row).
+ * `finished`: finishedBySeries(). `novels`: finishedVolumes(). `known`: Map(series_key → mal_series row).
  * `api`: { list(), entry(id), search(query), update(id, body) }, errors carrying
  * `.status`. `save(rows)` stores mal_series rows as they are learned, so a
  * stopped run resumes where it was; it throws when the run lost its claim on
@@ -128,7 +171,7 @@ export function planWrite(finished, numChapters, current) {
  * Returns { updated, kept, unmatched, done, rateLimited, error }.
  */
 export async function runSync({
-  finished, known, api, save, dryRun = false,
+  finished, novels = new Map(), known, api, save, dryRun = false,
   now = Date.now(), outOfTime = () => false, pause = async (_ms) => {},
 }) {
   const out = { updated: [], kept: [], unmatched: [], done: true, rateLimited: false, error: null };
@@ -141,11 +184,18 @@ export async function runSync({
   const current = (row) => row && row.matcher_version === MATCHER_VERSION;
 
   // Only series whose finished count passed what was last sent.
-  const moved = [...finished].filter(([key, n]) => {
+  const read = [
+    ...[...finished].map(([key, n]) => ({ key, n, wanted: cleanSeries(key) })),
+    // A folder name can't hold a slash, so the two never share a key.
+    ...[...novels].map(([series, volumes]) => ({
+      key: `novel/${series}`, n: volumes.size, volumes, wanted: { query: series },
+    })),
+  ];
+  const moved = read.filter(({ key, n }) => {
     const row = known.get(key);
     if (!current(row)) return true;
     if (row.mal_id == null) return now - Date.parse(row.checked_at) > RECHECK_MS;
-    return n > row.finished_sent;
+    return n > row.sent;
   });
   if (!moved.length) return out;
 
@@ -158,16 +208,16 @@ export async function runSync({
 
   // Match, then merge folders of one MAL entry to the furthest.
   const targets = new Map();
-  for (const [key, n] of moved) {
+  for (const { key, n, volumes, wanted } of moved) {
     let row = known.get(key);
     if (!current(row) || row.mal_id == null) {
       if (outOfTime()) return stop(null);
-      const wanted = cleanSeries(key);
       let match = null;
       if (titleKey(wanted.query).length >= 2) {
         await pause(250);
         try {
-          match = pickManga(await api.search(wanted.query.slice(0, 64)), wanted);
+          const nodes = await api.search(wanted.query.slice(0, 64));
+          match = volumes ? pickNovel(nodes, wanted.query) : pickManga(nodes, wanted);
         } catch (e) {
           if (e.status === 429) return stop(e);
           out.done = false;
@@ -179,8 +229,8 @@ export async function runSync({
         series_key: key,
         mal_id: match?.id ?? null,
         mal_title: match?.title ?? null,
-        num_chapters: match?.num_chapters || 0,
-        finished_sent: 0,
+        total: (volumes ? match?.num_volumes : match?.num_chapters) || 0,
+        sent: 0,
         matcher_version: MATCHER_VERSION,
         checked_at: new Date(now).toISOString(),
       };
@@ -190,16 +240,27 @@ export async function runSync({
       out.unmatched.push(key);
       continue;
     }
-    const t = targets.get(row.mal_id) || { rows: [], finished: 0 };
-    t.rows.push({ ...row, finished_sent: n });
+    const t = targets.get(row.mal_id) || { rows: [], finished: 0, volumes: null };
+    t.rows.push({ ...row, sent: n });
     t.finished = Math.max(t.finished, n);
+    if (volumes) t.volumes = new Set([...(t.volumes || []), ...volumes]);
     targets.set(row.mal_id, t);
   }
 
   for (const [id, t] of targets) {
-    const { mal_title: title, num_chapters } = t.rows[0];
+    const { mal_title: title, total } = t.rows[0];
+    const field = t.volumes ? "num_volumes_read" : "num_chapters_read";
+    // Volumes of the same series under a name that did not move this time.
+    for (const { key, volumes } of t.volumes ? read : []) {
+      if (volumes && known.get(key)?.mal_id === id) volumes.forEach((v) => t.volumes.add(v));
+    }
+    const plan = (entry) =>
+      planWrite(
+        t.volumes ? volumesThrough(entry?.[field] || 0, t.volumes) : t.finished,
+        total, entry, field,
+      );
     let have = list.get(id);
-    let body = planWrite(t.finished, num_chapters, have);
+    let body = plan(have);
     if (body && !dryRun) {
       if (outOfTime()) return stop(null);
       await pause(250);
@@ -207,7 +268,7 @@ export async function runSync({
         // The list is as old as this run: another app, or the reader, may
         // have moved the entry on since.
         have = await api.entry(id);
-        body = planWrite(t.finished, num_chapters, have);
+        body = plan(have);
         if (body) await api.update(id, body);
       } catch (e) {
         // 429, MAL down or a dead token: stop. Anything else is about this
@@ -219,7 +280,7 @@ export async function runSync({
       }
     }
     if (body) {
-      out.updated.push({ title, from: have?.num_chapters_read || 0, ...body });
+      out.updated.push({ title, from: have?.[field] || 0, ...body });
     } else {
       out.kept.push(title);
     }

@@ -125,6 +125,9 @@ pub struct SyncState {
     pub book_cursor: Option<String>,
     #[serde(default)]
     pub server_places: BTreeMap<String, (usize, usize, usize)>,
+    /// Finished books the account has been told about.
+    #[serde(default)]
+    pub finished_books: BTreeSet<String>,
     /// Series folders whose online origin the account has, as this device
     /// last sent it (see [`links`]).
     #[serde(default)]
@@ -290,6 +293,16 @@ pub fn merge_remote_places(
         }
     }
     changed
+}
+
+/// Books read to their last page here that the account hasn't been told of.
+pub fn pending_finished(local: &BookPlaces, state: &SyncState) -> Vec<String> {
+    local
+        .places
+        .iter()
+        .filter(|(k, p)| p.is_finished() && !state.finished_books.contains(*k))
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
 /// The books the device is further into than the server is known to be —
@@ -544,6 +557,19 @@ mod tests {
             .unwrap();
         assert_eq!(out.pushed, 1);
         assert_eq!(syncer.transport.pushed.borrow().last().unwrap().chapter, 4);
+    }
+
+    #[test]
+    fn a_finished_book_is_reported_once() {
+        let mut local = BookPlaces::default();
+        local.set("reading.epub", local_place((3, 0, 0)));
+        let mut done = local_place((9, 4, 0));
+        done.finished_at = Some(5);
+        local.set("done.epub", done);
+        let mut state = SyncState::default();
+        assert_eq!(pending_finished(&local, &state), ["done.epub"]);
+        state.finished_books.insert("done.epub".into());
+        assert!(pending_finished(&local, &state).is_empty());
     }
 
     #[test]

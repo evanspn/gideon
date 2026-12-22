@@ -4,9 +4,11 @@
 --    ("Berserk/Chapter 337.cbz"), which says nothing about where the series
 --    came from. This maps the folder to its source and manga id, so a device
 --    that never had the files can fetch the next chapter.
--- 2. mal_series / mal_sync_state: bookkeeping for the `mal-sync` edge
+-- 2. book_places.finished: the last page was seen, which until now only the
+--    device that saw it knew.
+-- 3. mal_series / mal_sync_state: bookkeeping for the `mal-sync` edge
 --    function, which reads progress from here and writes it to MyAnimeList.
--- 3. A cron tick that wakes the function only when someone has unsent
+-- 4. A cron tick that wakes the function only when someone has unsent
 --    progress.
 --
 -- Idempotent, like the migrations before it.
@@ -38,7 +40,35 @@ create policy "series_links: own rows" on public.series_links
 revoke all on public.series_links from anon;
 grant select, insert, update, delete on public.series_links to authenticated;
 
--- --- 2. MyAnimeList bookkeeping --------------------------------------------
+-- --- 2. Finished books ----------------------------------------------------
+
+-- A place says where a book was left, not that its last page was seen. Set
+-- once by the device that saw it, never unset: MyAnimeList isn't either.
+alter table public.book_places
+    add column if not exists finished boolean not null default false;
+
+-- False when the account has no place for the book yet.
+create or replace function public.finish_book(p_book_key text)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+    if auth.uid() is null then
+        raise exception 'not authenticated';
+    end if;
+    update public.book_places
+        set finished = true,
+            updated_at = case when finished then updated_at else now() end
+        where user_id = auth.uid() and book_key = p_book_key;
+    return found;
+end;
+$$;
+revoke all on function public.finish_book(text) from public, anon;
+grant execute on function public.finish_book(text) to authenticated;
+
+-- --- 3. MyAnimeList bookkeeping --------------------------------------------
 
 -- Per folder: the MAL entry it matched, and the count already sent, so a run
 -- costs requests only for series that moved.
@@ -48,8 +78,10 @@ create table if not exists public.mal_series (
     -- Null: searched for and not found (retried after a while).
     mal_id          bigint,
     mal_title       text,
-    num_chapters    integer     not null default 0,
-    finished_sent   integer     not null default 0,
+    -- Chapters or volumes MAL says there are; 0 while unknown.
+    total           integer     not null default 0,
+    -- Finished chapters (manga) or volumes (light novels) already sent.
+    sent            integer     not null default 0,
     matcher_version integer     not null,
     checked_at      timestamptz not null default now(),
     primary key (user_id, series_key)
@@ -57,7 +89,7 @@ create table if not exists public.mal_series (
 
 create table if not exists public.mal_sync_state (
     user_id        uuid        primary key references auth.users (id) on delete cascade,
-    -- The newest reading_progress.updated_at a finished run took in.
+    -- The newest updated_at (chapters and books) a finished run took in.
     synced_through timestamptz,
     -- A run in flight holds the account until this passes.
     leased_until   timestamptz,
@@ -128,11 +160,15 @@ as $$
       and c.refresh_token is not null
       and coalesce(s.next_try_at, '-infinity') <= now()
       and coalesce(s.leased_until, '-infinity') <= now()
-      and exists (
+      and (exists (
           select 1 from public.reading_progress p
           where p.user_id = c.user_id
             and p.updated_at > coalesce(s.synced_through, '-infinity')
-      )
+      ) or exists (
+          select 1 from public.book_places b
+          where b.user_id = c.user_id
+            and b.updated_at > coalesce(s.synced_through, '-infinity')
+      ))
 $$;
 
 -- Take one due account for five minutes, so overlapping ticks never run the
@@ -179,24 +215,24 @@ begin
         return false;
     end if;
     insert into public.mal_series as m
-        (user_id, series_key, mal_id, mal_title, num_chapters, finished_sent,
+        (user_id, series_key, mal_id, mal_title, total, sent,
          matcher_version, checked_at)
-    select p_user, r.series_key, r.mal_id, r.mal_title, r.num_chapters,
-           r.finished_sent, r.matcher_version, r.checked_at
+    select p_user, r.series_key, r.mal_id, r.mal_title, r.total,
+           r.sent, r.matcher_version, r.checked_at
     from jsonb_to_recordset(p_rows) as r(
-        series_key text, mal_id bigint, mal_title text, num_chapters integer,
-        finished_sent integer, matcher_version integer, checked_at timestamptz)
+        series_key text, mal_id bigint, mal_title text, total integer,
+        sent integer, matcher_version integer, checked_at timestamptz)
     on conflict (user_id, series_key) do update
         set mal_id = excluded.mal_id, mal_title = excluded.mal_title,
-            num_chapters = excluded.num_chapters,
-            finished_sent = excluded.finished_sent,
+            total = excluded.total,
+            sent = excluded.sent,
             matcher_version = excluded.matcher_version,
             checked_at = excluded.checked_at;
     return true;
 end;
 $$;
 
--- --- 3. The schedule -------------------------------------------------------
+-- --- 4. The schedule -------------------------------------------------------
 
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
