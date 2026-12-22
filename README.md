@@ -203,8 +203,10 @@ cargo run -p gideon-app --features desktop --release -- browse --library path/to
 
 ### Install gideon.app
 
-**From a release:** every GitHub release has a
-`gideon-desktop-macos-arm64-v<version>.dmg` (Apple Silicon). Open it and
+**From a release:** GitHub releases carry a
+`gideon-desktop-macos-arm64-v<version>.dmg` (Apple Silicon). It is added a
+little after the Kobo bundle, so if the newest release has none yet, take the
+one before it. Open it and
 drag `gideon` onto the `Applications` link beside it, then eject the disk
 image.
 
@@ -268,8 +270,9 @@ the `gideon.app` + `Applications` layout, copy the app out, `codesign
 (1264x1680, not blank) and every `ci/desktop-e2e` script on the bundled
 binary, then a real `open` launch under a scratch HOME that must log its
 start, create the default library and quit cleanly. CI runs it on every
-build; the release workflow runs it on the release's .dmg and publishes the
-release only if it passes (failure output is uploaded as an artifact).
+build; the release workflow runs it on the release's .dmg and attaches the
+.dmg to the release only if it passes (failure output is uploaded as an
+artifact).
 For a signed release it also runs with `--expect-notarized`: `stapler
 validate` and `spctl` must accept the .dmg, and `spctl` must report the app
 as `source=Notarized Developer ID`.

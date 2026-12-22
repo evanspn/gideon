@@ -110,7 +110,7 @@ gh secret list
 | `NOTARY_ISSUER_ID` | the issuer UUID |
 
 `MACOS_CERT_P12` switches signing on. If it is set and any of the other four
-is missing, the release fails with an error naming them rather than shipping
+is missing, the Mac job fails with an error naming them rather than shipping
 a signed but un-notarized `.dmg` (Gatekeeper would still block it). The next
 release after the secrets are in is signed; to get one without waiting for a
 merge, run the Release workflow from the Actions tab.

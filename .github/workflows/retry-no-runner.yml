@@ -1,0 +1,42 @@
+name: Retry runs that got no runner
+
+# When GitHub is short of hosted runners (macOS, in practice) a job waits
+# about 15 minutes, is cancelled before it starts, and fails its run. This
+# re-runs those jobs until a runner turns up. A job that ran and failed is
+# never retried: see ci/rerun_no_runner.py for exactly what qualifies.
+#
+# A schedule, not a `workflow_run` trigger: the point is to try again later,
+# and an attempt that fails at once needs something to come back to it.
+# GitHub pauses schedules after 60 days without repository activity; any
+# run within 24 hours of a push is well inside that.
+on:
+  schedule:
+    # Off the hour, when GitHub's scheduler is busiest.
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only say what would be re-run"
+        type: boolean
+        default: false
+
+permissions:
+  actions: write # re-run jobs
+  checks: read # annotations, which say why a job never started
+  contents: read # this script; branch heads
+  pull-requests: read # is the PR still open, at this commit?
+
+concurrency:
+  group: retry-no-runner
+
+jobs:
+  retry:
+    name: Re-run jobs that never started
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Re-run them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/rerun_no_runner.py ${{ inputs.dry_run && '--dry-run' || '' }}
