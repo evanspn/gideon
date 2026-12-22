@@ -19,11 +19,33 @@ name: Release
 # quality gate and the QEMU integration tests pass against the exact
 # binaries being shipped.
 #
-# Speed: after `version`, three jobs run side by side and `publish` waits
-# for all of them — the quality gate (`gate`), the Kobo bundle (`kobo`) and
-# the macOS .dmg (`macos`). A release takes as long as the slowest of the
-# three, not their sum. Every job builds and tests the exact commit the tag
-# will point at (github.sha), never a later main.
+# Platforms: a release ships only the platforms its changes reach. `version`
+# diffs this commit against each platform's own last release (the newest
+# release carrying its asset) and classifies the files with
+# ci/release_platforms.py: shared code (crates, Cargo.toml/lock, this file)
+# ships both, desktop-only files only the Mac, Kobo-only files and the
+# installer only the Kobo, and web/docs/tooling neither. A platform that
+# missed a release catches up on the next one, because its diff starts from
+# its own last release. A manual run ships both. When neither platform
+# changed, nothing is versioned or released.
+#
+# Speed: after `version`, up to three jobs run side by side: the quality gate
+# (`gate`), the Kobo bundle (`kobo`) and the macOS .dmg (`macos`). With a
+# Kobo change, `publish` waits for the first two and releases the Kobo
+# bundle, and `attach-macos` adds the .dmg once `macos` has passed. A
+# Mac-only release is published by `publish-macos` once the gate and the
+# .dmg pass; it is never marked GitHub's "latest", so
+# releases/latest/download/ (the Kobo's VERSION fallback, its bundle and
+# the WordNet dictionary) always points at a release that has them. Every job builds and
+# tests the exact commit the tag will point at (github.sha), never a later
+# main.
+#
+# The Mac build doesn't hold up the release because GitHub sometimes has no
+# Mac runner to give: the job is cancelled after 15 minutes without starting,
+# and it used to take a finished Kobo release down with it. The run still
+# goes red, and retry-no-runner.yml re-runs the Mac jobs until they get a
+# runner. A .dmg that fails its smoke test or notarization is never attached
+# and never retried; that release stays Kobo-only.
 on:
   push:
     branches: [main]
@@ -48,6 +70,8 @@ on:
       - '.github/workflows/ci.yml'
       - '.github/workflows/post-merge.yml'
       - '.github/workflows/deploy-web.yml'
+      - '.github/workflows/retry-no-runner.yml'
+      - 'ci/rerun_no_runner*.py'
       - '.github/CODEOWNERS'
   workflow_dispatch:
     inputs:
@@ -84,6 +108,8 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       bump: ${{ steps.version.outputs.bump }}
+      kobo: ${{ steps.platforms.outputs.kobo }}
+      macos: ${{ steps.platforms.outputs.macos }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -92,6 +118,44 @@ jobs:
           # queue must not version (or build) a later merge's tree.
           fetch-depth: 0
           ref: ${{ github.sha }}
+
+      # Each platform against its own last release: the newest published
+      # release that carries its asset. No such release, or a tag that isn't
+      # behind this commit, ships the platform.
+      - name: Decide which platforms ship
+        id: platforms
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            echo "Manual run: shipping both platforms"
+            { echo "kobo=true"; echo "macos=true"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          last_tag() {
+            echo "$releases" | jq -r --arg re "$1" \
+              '[.[] | select(.draft | not) | select(any(.assets[]; .name | test($re)))][0].tag_name // empty'
+          }
+          decide() {
+            platform=$1 tag=$2
+            if [ -z "$tag" ] || ! git merge-base --is-ancestor "$tag" "$GITHUB_SHA" 2>/dev/null; then
+              echo "$platform: no earlier release to compare with (${tag:-none}); shipping" >&2
+              echo true
+              return
+            fi
+            changed=$(git diff --name-only "$tag" "$GITHUB_SHA")
+            answer=$(printf '%s\n' "$changed" | python3 -I ci/release_platforms.py "$platform")
+            echo "$platform: $(printf '%s\n' "$changed" | grep -c .) files changed since $tag -> $answer" >&2
+            echo "$answer"
+          }
+          kobo=$(decide kobo "$(last_tag '^gideon-kobo-v.*\.zip$')")
+          macos=$(decide macos "$(last_tag '^gideon-desktop-macos-arm64-v.*\.dmg$')")
+          { echo "kobo=$kobo"; echo "macos=$macos"; } >> "$GITHUB_OUTPUT"
+          if [ "$kobo" != true ] && [ "$macos" != true ]; then
+            echo "::notice title=Release::no shipped code changed for either platform; nothing to release"
+          fi
 
       - name: Determine release version
         id: version
@@ -131,6 +195,7 @@ jobs:
   gate:
     name: Quality gate (release version)
     needs: version
+    if: needs.version.outputs.kobo == 'true' || needs.version.outputs.macos == 'true'
     runs-on: ubuntu-latest
     # Warm: ~3 minutes. Cold cache: ~6.
     timeout-minutes: 20
@@ -165,11 +230,12 @@ jobs:
           ./ci/installer_test.sh
 
   # The Kobo bundle: armv7 builds, QEMU tests, assets. Its assets are handed
-  # to the publish job, which also waits for the gate and the macOS .dmg, so
-  # nothing is released unless all three pass.
+  # to the publish job, which also waits for the gate, so nothing is released
+  # unless both pass.
   kobo:
     name: Build Kobo release assets
     needs: version
+    if: needs.version.outputs.kobo == 'true'
     runs-on: ubuntu-latest
     # Warm: ~3.5 minutes. Cold cache (both armv7 target dirs): ~8.
     timeout-minutes: 25
@@ -310,8 +376,8 @@ jobs:
 
   # The macOS desktop app as a drag-to-install .dmg, built at the release's
   # version and smoke-tested (ci/desktop-smoke.sh) before it is handed to
-  # the publish job. A failing smoke fails this job, which blocks the whole
-  # release: publish needs it.
+  # attach-macos. A failing smoke fails this job, so that release gets no
+  # .dmg; the Kobo release doesn't wait for it (see the top of this file).
   #
   # Signing (docs/MACOS_SIGNING.md): with the MACOS_CERT_P12 secret set, the
   # app and .dmg are signed with the Developer ID certificate (hardened
@@ -323,6 +389,7 @@ jobs:
   macos:
     name: Build and smoke-test the macOS .dmg
     needs: version
+    if: needs.version.outputs.macos == 'true'
     runs-on: macos-latest
     # Signed, warm: ~3.5 minutes (release build ~2.5, notarization ~30s
     # overlapped with the ~45s smoke). The budget covers a cold cache and a
@@ -512,12 +579,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Publishes only when the gate has passed AND the Kobo assets AND the
-  # smoke-tested .dmg are ready: a failure in any of them leaves this
-  # skipped and no release (or tag) is created.
+  # Publishes only when the gate has passed AND the Kobo assets are ready: a
+  # failure in either leaves this skipped and no release (or tag) is created.
   publish:
     name: Publish GitHub Release
-    needs: [version, gate, kobo, macos]
+    needs: [version, gate, kobo]
+    if: needs.version.outputs.kobo == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -525,12 +592,20 @@ jobs:
         with:
           name: kobo-release-assets
           path: /tmp/release-assets
-      - uses: actions/download-artifact@v8
-        with:
-          name: macos-release-assets
-          path: /tmp/release-assets
       - name: List release assets
         run: ls -la /tmp/release-assets
+
+      # Re-running an old run that never published can find its version taken
+      # by a later one. Stop, rather than replace that release's files.
+      - name: Check the version is still free
+        env:
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          tagged=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" | cut -f1)
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG was already released from $tagged; run the Release workflow afresh instead"
+            exit 1
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
@@ -543,4 +618,74 @@ jobs:
             /tmp/release-assets/gideon-kobo-v${{ needs.version.outputs.version }}.zip
             /tmp/release-assets/VERSION
             /tmp/release-assets/wordnet-3.1-stardict.zip
-            /tmp/release-assets/gideon-desktop-macos-arm64-v${{ needs.version.outputs.version }}.dmg
+
+  # Adds the Mac app to the release `publish` made. Safe to run again: it
+  # replaces what it uploaded before.
+  attach-macos:
+    name: Attach the macOS .dmg
+    needs: [version, publish, macos]
+    if: needs.version.outputs.kobo == 'true' && needs.version.outputs.macos == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-release-assets
+          path: /tmp/macos-assets
+      # VERSION-macos goes last: it tells Macs the .dmg is there. (VERSION is
+      # the Kobo's, and is up before the .dmg is.)
+      - name: Upload the .dmg, then VERSION-macos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          echo "$VERSION" > /tmp/VERSION-macos
+          gh release upload "v$VERSION" "/tmp/macos-assets/gideon-desktop-macos-arm64-v$VERSION.dmg" --clobber
+          gh release upload "v$VERSION" /tmp/VERSION-macos --clobber
+
+  # A Mac-only release: no Kobo change, so there is no Kobo bundle to wait
+  # for. Published once the gate and the .dmg have passed, never marked
+  # "latest" (see the top of this file), and VERSION-macos goes last, as in
+  # attach-macos.
+  publish-macos:
+    name: Publish Mac-only GitHub Release
+    needs: [version, gate, macos]
+    if: needs.version.outputs.kobo != 'true' && needs.version.outputs.macos == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-release-assets
+          path: /tmp/macos-assets
+
+      - name: Check the version is still free
+        env:
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          tagged=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" | cut -f1)
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG was already released from $tagged; run the Release workflow afresh instead"
+            exit 1
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: gideon v${{ needs.version.outputs.version }} (macOS)
+          generate_release_notes: true
+          make_latest: false
+          files: |
+            /tmp/macos-assets/gideon-desktop-macos-arm64-v${{ needs.version.outputs.version }}.dmg
+
+      - name: Upload VERSION-macos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          echo "$VERSION" > /tmp/VERSION-macos
+          gh release upload "v$VERSION" /tmp/VERSION-macos --clobber
