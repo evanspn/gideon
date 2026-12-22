@@ -49,7 +49,9 @@ wait-frame
 dkey enter
 wait-frame
 select 200 148 560 172
-wait-frame
+# The drag repaints as it goes, so on a slow machine a quiet moment can come
+# before the menu does: wait for the menu itself.
+wait-pixel 566 186 #a85f38 8
 shot highlight.png
 expect-pixel 300 130 #cccccc 8
 expect-pixel 566 186 #a85f38 8
