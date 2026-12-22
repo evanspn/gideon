@@ -29,6 +29,14 @@ pub struct SeriesRef {
     /// Downloaded chapters: chapter id → CBZ file name in the series dir.
     #[serde(default)]
     pub downloaded: BTreeMap<String, String>,
+    /// Of several folders holding this same series, the one the reader is in:
+    /// what [`SeriesIndex::find_manga`] answers. See [`SeriesIndex::adopt`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current: bool,
+    /// Read from here only because the series' own source couldn't be
+    /// reached: not an origin to tell the account about.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stand_in: bool,
     /// MyAnimeList metadata, if it has ever been fetched for this series.
     ///
     /// `#[serde(default)]` is the load-bearing part: every `.gideon/
@@ -224,6 +232,13 @@ pub struct SeriesIndex {
     series: BTreeMap<String, SeriesRef>,
 }
 
+impl SeriesRef {
+    /// Whether it comes from this manga of this source.
+    pub fn is_manga(&self, source_id: &str, manga_id: &str) -> bool {
+        self.source_id == source_id && self.manga_id == manga_id
+    }
+}
+
 impl SeriesIndex {
     /// Load the index, treating a missing or unreadable file as empty.
     pub fn load(library: &Path) -> Self {
@@ -248,15 +263,35 @@ impl SeriesIndex {
             Some(existing) => {
                 let downloaded = std::mem::take(&mut existing.downloaded);
                 let meta = origin.meta.clone().or_else(|| existing.meta.take());
+                let same = existing.is_manga(&origin.source_id, &origin.manga_id);
                 *existing = SeriesRef {
                     downloaded,
                     meta,
+                    current: origin.current || (same && existing.current),
+                    stand_in: origin.stand_in || (same && existing.stand_in),
                     ..origin
                 };
             }
             None => {
                 self.series.insert(series_dir.to_string(), origin);
             }
+        }
+    }
+
+    /// [`Self::record`] `origin` for the folder its reader is carrying on in,
+    /// so that new chapters go there and not to another folder of the same
+    /// series. Whether it is a stand-in is as `origin` says.
+    pub fn adopt(&mut self, series_dir: &str, origin: SeriesRef) {
+        for other in self.series.values_mut() {
+            if other.is_manga(&origin.source_id, &origin.manga_id) {
+                other.current = false;
+            }
+        }
+        let stand_in = origin.stand_in;
+        self.record(series_dir, origin);
+        if let Some(adopted) = self.series.get_mut(series_dir) {
+            adopted.current = true;
+            adopted.stand_in = stand_in;
         }
     }
 
@@ -287,11 +322,18 @@ impl SeriesIndex {
         self.series.iter().map(|(dir, r)| (dir.as_str(), r))
     }
 
-    /// The series downloaded from this source/manga, if any.
+    /// The series downloaded from this source/manga, if any: of several
+    /// folders, the current one, else the first.
     pub fn find_manga(&self, source_id: &str, manga_id: &str) -> Option<(&str, &SeriesRef)> {
-        self.series
+        let mut folders = self
+            .series
             .iter()
-            .find(|(_, r)| r.source_id == source_id && r.manga_id == manga_id)
+            .filter(|(_, r)| r.is_manga(source_id, manga_id));
+        let first = folders.next()?;
+        std::iter::once(first)
+            .chain(folders)
+            .find(|(_, r)| r.current)
+            .or(Some(first))
             .map(|(dir, r)| (dir.as_str(), r))
     }
 
@@ -556,5 +598,24 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".gideon")).unwrap();
         std::fs::write(dir.path().join(".gideon/series.json"), "{nope").unwrap();
         assert!(SeriesIndex::load(dir.path()).get("x").is_none());
+    }
+
+    #[test]
+    fn of_two_folders_of_one_series_the_adopted_one_is_found() {
+        let mut index = SeriesIndex::default();
+        index.record("A", origin());
+        index.record("B", origin());
+        let found = |i: &SeriesIndex| {
+            let o = origin();
+            i.find_manga(&o.source_id, &o.manga_id)
+                .map(|(d, _)| d.to_string())
+        };
+        assert_eq!(found(&index).as_deref(), Some("A"));
+        index.adopt("B", origin());
+        // Every later download re-records the origin.
+        index.record("B", origin());
+        assert_eq!(found(&index).as_deref(), Some("B"));
+        index.adopt("A", origin());
+        assert_eq!(found(&index).as_deref(), Some("A"));
     }
 }

@@ -304,6 +304,12 @@ pub fn spawn_sync(library_dir: &Path, gateway: Option<Box<dyn SourceGateway + Se
                 return; // offline: resolving/publishing pages would fail too
             }
         }
+        // Where each series comes from, so a device without the files can
+        // carry it on. Best-effort: a project without migration 0009 answers
+        // 404.
+        if let Err(e) = account.sync_links(now(), &library_dir, cfg!(feature = "desktop")) {
+            eprintln!("sync: couldn't sync series links ({e})");
+        }
         // Pull the "send to Kobo" queue and cache it locally so the Home
         // notification badge works offline (best-effort, like everything here).
         match account.fetch_sends(now()) {

@@ -19,6 +19,7 @@ use gideon_core::{BookPlace, BookPlaces, ProgressStore};
 use serde::{Deserialize, Serialize};
 
 pub mod account;
+pub mod links;
 pub mod mal;
 pub mod supabase;
 
@@ -36,8 +37,9 @@ pub struct RemoteProgress {
     pub chapter_key: String,
     pub current_page: usize,
     pub total_pages: usize,
-    /// Server timestamp (RFC3339). Used **only** to advance the pull cursor,
-    /// never to decide conflicts — clock skew between devices isn't trusted.
+    /// Server timestamp (RFC3339). Advances the pull cursor and says when the
+    /// chapter was read ("continue reading" order); never decides conflicts —
+    /// clock skew between devices isn't trusted.
     pub updated_at: String,
 }
 
@@ -123,6 +125,45 @@ pub struct SyncState {
     pub book_cursor: Option<String>,
     #[serde(default)]
     pub server_places: BTreeMap<String, (usize, usize, usize)>,
+    /// Finished books the account has been told about.
+    #[serde(default)]
+    pub finished_books: BTreeSet<String>,
+    /// Series folders whose online origin the account has, as this device
+    /// last sent it (see [`links`]).
+    #[serde(default)]
+    pub links_pushed: BTreeMap<String, String>,
+    /// Pulled chapters carry the server's read times. False in a state from
+    /// before they did: the next sync re-reads every row once to fix them.
+    #[serde(default)]
+    pub times_repaired: bool,
+}
+
+/// Unix seconds of a PostgREST timestamp ("2026-12-07T10:04:44.123+00:00").
+/// The database runs in UTC, so any other offset is unexpected: `None`.
+pub fn unix_time(stamp: &str) -> Option<u64> {
+    let (date, time) = stamp.split_once(['T', ' '])?;
+    let time = time
+        .strip_suffix('Z')
+        .or_else(|| time.strip_suffix("+00:00"))
+        .or_else(|| time.strip_suffix("+00"))?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let mut t = time
+        .split('.')
+        .next()?
+        .split(':')
+        .map(|p| p.parse::<i64>().ok());
+    let (h, min, s) = (t.next()??, t.next()??, t.next()??);
+    if !(1..=12).contains(&m) {
+        return None;
+    }
+    // Days since 1970-01-01, counting years from March.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + min * 60 + s).ok()
 }
 
 /// What a [`Syncer::sync`] did, for logging/UI.
@@ -151,7 +192,14 @@ pub fn merge_remote(
         let needs_write = existing
             .is_none_or(|l| l.current_page != merged_page || l.total_pages != r.total_pages);
         if needs_write {
-            local.update(&r.chapter_key, merged_page, r.total_pages);
+            // When it was read, not when this device heard of it.
+            match unix_time(&r.updated_at) {
+                Some(at) => {
+                    let at = existing.map_or(at, |l| l.last_read_at.max(at));
+                    local.update_at(&r.chapter_key, merged_page, r.total_pages, at);
+                }
+                None => local.update(&r.chapter_key, merged_page, r.total_pages),
+            }
             changed += 1;
         }
         // The server is known to have at least the remote page for this key.
@@ -245,6 +293,16 @@ pub fn merge_remote_places(
         }
     }
     changed
+}
+
+/// Books read to their last page here that the account hasn't been told of.
+pub fn pending_finished(local: &BookPlaces, state: &SyncState) -> Vec<String> {
+    local
+        .places
+        .iter()
+        .filter(|(k, p)| p.is_finished() && !state.finished_books.contains(*k))
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
 /// The books the device is further into than the server is known to be —
@@ -408,6 +466,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn server_timestamps_become_unix_seconds() {
+        assert_eq!(unix_time("1970-01-01T00:00:00+00:00"), Some(0));
+        assert_eq!(
+            unix_time("2026-12-07T10:04:44.123456+00:00"),
+            Some(1_796_637_884)
+        );
+        assert_eq!(unix_time("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(unix_time("2026-12-07T10:04:44+02:00"), None);
+        assert_eq!(unix_time("t1"), None);
+    }
+
+    #[test]
+    fn a_pulled_chapter_keeps_the_time_it_was_read() {
+        let mut local = ProgressStore::default();
+        let rows = [
+            remote("Old/1.cbz", 3, 10, "2026-07-06T00:00:00+00:00"),
+            remote("New/1.cbz", 3, 10, "2026-12-07T00:00:00+00:00"),
+        ];
+        merge_remote(&mut local, &rows, &mut SyncState::default());
+        let at = |k: &str| local.get(k).unwrap().last_read_at;
+        assert_eq!(at("New/1.cbz") - at("Old/1.cbz"), 154 * 86_400);
+    }
+
     fn local_place(place: (usize, usize, usize)) -> BookPlace {
         BookPlace {
             chapter: place.0,
@@ -475,6 +557,19 @@ mod tests {
             .unwrap();
         assert_eq!(out.pushed, 1);
         assert_eq!(syncer.transport.pushed.borrow().last().unwrap().chapter, 4);
+    }
+
+    #[test]
+    fn a_finished_book_is_reported_once() {
+        let mut local = BookPlaces::default();
+        local.set("reading.epub", local_place((3, 0, 0)));
+        let mut done = local_place((9, 4, 0));
+        done.finished_at = Some(5);
+        local.set("done.epub", done);
+        let mut state = SyncState::default();
+        assert_eq!(pending_finished(&local, &state), ["done.epub"]);
+        state.finished_books.insert("done.epub".into());
+        assert!(pending_finished(&local, &state).is_empty());
     }
 
     #[test]

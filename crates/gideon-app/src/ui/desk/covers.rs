@@ -161,7 +161,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// Ask for the covers of `rows` that are not on disk yet (each URL once
     /// a run). With a gateway that can work off the UI thread they come in
     /// the background; otherwise (the tests' gateways) right here.
-    fn desk_request_covers(&mut self, wanted: Vec<String>) {
+    pub(in crate::ui) fn desk_request_covers(&mut self, wanted: Vec<String>) {
         let Some(desk) = self.desk.as_mut() else {
             return;
         };
@@ -234,7 +234,8 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             came += 1;
         }
         desk.covers.pending = desk.covers.pending.saturating_sub(came);
-        if came > 0 && self.desk_cover_list_on_top() && self.sheet.is_none() {
+        let shows_covers = self.desk_cover_list_on_top() || self.desk_library_active();
+        if came > 0 && shows_covers && self.sheet.is_none() {
             self.render_current(RefreshMode::Partial)?;
         }
         Ok(())

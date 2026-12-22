@@ -35,6 +35,7 @@ use chrome::SENDS_MENU;
 pub(super) mod appearance;
 mod book;
 mod chrome;
+pub(super) mod cloud;
 pub(super) mod covers;
 pub(super) mod dialog;
 pub(super) mod extras;
@@ -1125,6 +1126,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             self.home_offline = !self.is_online();
         }
         if self.desk_library_active() {
+            self.request_cloud_covers();
             let mut canvas = self.compose_desk_library();
             if self.sheet.is_some() {
                 self.overlay_sheet(&mut canvas);
@@ -2051,7 +2053,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             return;
         }
         let image = match entry {
-            Entry::Series(card) => self.shelf_cover(card.cover_entry(), (r.w, r.h), capacity),
+            Entry::Series(card) => match self.cloud_cover_file(card) {
+                Some(file) => self.cover_file_thumb(file, (r.w, r.h), capacity),
+                None => self.shelf_cover(card.cover_entry(), (r.w, r.h), capacity),
+            },
             Entry::Book(card) => self.book_cover(card, (r.w, r.h), capacity),
         };
         // The shelf's own placeholder is a tiny grey card; a first page of
@@ -2927,6 +2932,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                         lay.chapters.len()
                     };
                     if row < shown {
+                        let chapter = &card.chapters[*index];
+                        if !chapter.path.exists() {
+                            return self.read_cloud_chapter(&chapter.relative_path);
+                        }
                         return self.read_downloaded_chain(&card.chapters, *index);
                     }
                 }
@@ -2961,6 +2970,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// A series' chapter list (the long-press sheet's first row).
     pub(super) fn desk_open_chapters(&mut self, card: &SeriesCard) -> Result<Flow> {
+        if self.is_cloud_card(card) {
+            return self.open_cloud_chapters(card);
+        }
         let (sheet_entry, series_dir, read_key) = self.series_sheet_parts(card);
         self.tap_book_sheet(0, sheet_entry, series_dir, read_key)
     }
@@ -2995,7 +3007,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                 for (i, (label, value, dismiss)) in
                     book_sheet_rows(read_key.as_deref()).into_iter().enumerate()
                 {
-                    if !dismiss {
+                    // Past the first two, the rows delete files.
+                    let applies = i < 2 || !self.is_cloud_card(card);
+                    if !dismiss && applies {
                         rows.push((label, value, MenuAction::SeriesSheet(i)));
                     }
                 }
@@ -3118,6 +3132,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         };
         match (action, &entry) {
             (MenuAction::Open, _) => self.desk_open(&entry),
+            (MenuAction::SeriesSheet(0), Entry::Series(card)) => self.desk_open_chapters(card),
             (MenuAction::SeriesSheet(index), Entry::Series(card)) => {
                 let (sheet_entry, series_dir, read_key) = self.series_sheet_parts(card);
                 self.tap_book_sheet(index, sheet_entry, series_dir, read_key)

@@ -91,6 +91,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
         &self,
         entry: &Entry,
     ) -> Vec<(String, String, MenuAction)> {
+        if matches!(entry, Entry::Series(card) if self.is_cloud_card(card)) {
+            return Vec::new(); // these all act on files
+        }
         let mut rows = vec![(
             "Show in Finder".to_string(),
             String::new(),

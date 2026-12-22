@@ -1,0 +1,6 @@
+project_id = "gideon-sync"
+
+# Called by Postgres (pg_cron), which has no JWT: the function checks a Vault
+# secret itself. See docs/SYNC.md, "MyAnimeList job".
+[functions.mal-sync]
+verify_jwt = false

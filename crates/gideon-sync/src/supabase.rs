@@ -23,6 +23,7 @@ use std::io::Read;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::links::SeriesLink;
 use crate::{
     BookPlaceTransport, BookPlaceUpdate, Error, ProgressTransport, ProgressUpdate, RemoteBookPlace,
     RemoteProgress, Result,
@@ -31,6 +32,9 @@ use crate::{
 /// Clock skew allowance: refresh an access token this many seconds before it
 /// actually expires, so a request never goes out with a just-expired token.
 const EXPIRY_SKEW_SECS: u64 = 60;
+
+/// Rows per progress request: PostgREST's own ceiling on Supabase.
+const PULL_PAGE: usize = 1000;
 
 /// Network timeouts for every sync request. `ureq`'s defaults let a request sit
 /// on a half-open connection indefinitely, which on a Kobo means a sync thread
@@ -279,11 +283,21 @@ fn parse_send_rows(body: &str) -> Result<Vec<SendItem>> {
 /// ascending `updated_at` so the cursor advances monotonically. When `cursor`
 /// is set, only rows strictly after it are fetched.
 fn pull_query(cursor: Option<&str>) -> String {
-    let select = "reading_progress?select=chapter_key,current_page,total_pages,updated_at&order=updated_at.asc";
+    let select = "reading_progress?select=chapter_key,current_page,total_pages,updated_at&order=updated_at.asc,chapter_key.asc";
     match cursor {
         Some(c) => format!("{select}&updated_at=gt.{}", encode_query_value(c)),
         None => select.to_string(),
     }
+}
+
+/// The rows after `last` in [`pull_query`]'s order. By value, not by offset:
+/// a row that another device moves to the end meanwhile would shift the rest
+/// up by one, and the row at the page boundary would never be seen.
+fn pull_after_query(last: &RemoteProgress) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let (at, key) = (quote(&last.updated_at), quote(&last.chapter_key));
+    let after = format!("(updated_at.gt.{at},and(updated_at.eq.{at},chapter_key.gt.{key}))");
+    format!("{}&or={}", pull_query(None), encode_query_value(&after))
 }
 
 /// The PostgREST query for a book-places pull, paged like `pull_query`.
@@ -517,6 +531,37 @@ impl SupabaseTransport {
         parse_catalog_rows(&body)
     }
 
+    /// Where the account's series come from online, whichever device said so.
+    pub fn fetch_series_links(&self) -> Result<Vec<SeriesLink>> {
+        let resp = self
+            .agent
+            .get(&self.config.rest_url(
+                "series_links?select=series_key,source_id,source_name,manga_id,manga_title,cover_url&order=series_key.asc",
+            ))
+            .set("apikey", &self.config.anon_key)
+            .set("Authorization", &self.auth_header())
+            .call();
+        serde_json::from_str(&read_body(check_ok(resp)?)?).map_err(transport_err)
+    }
+
+    /// Record series origins; a folder already there takes the new one.
+    pub fn push_series_links(&self, links: &[SeriesLink]) -> Result<()> {
+        let resp = self
+            .agent
+            .post(
+                &self
+                    .config
+                    .rest_url("series_links?on_conflict=user_id,series_key"),
+            )
+            .set("apikey", &self.config.anon_key)
+            .set("Authorization", &self.auth_header())
+            .set("Content-Type", "application/json")
+            .set("Prefer", "resolution=merge-duplicates,return=minimal")
+            .send_json(json!(links));
+        check_ok(resp)?;
+        Ok(())
+    }
+
     /// Mark a file send `failed` with the reason, so the phone shows why it
     /// never arrived instead of the row just disappearing.
     pub fn mark_send_failed(&self, id: &str, error: &str) -> Result<()> {
@@ -552,6 +597,19 @@ impl SupabaseTransport {
 /// a fresh Connect on the web clears it. This client never deletes the row
 /// and never writes over a tombstone.
 impl SupabaseTransport {
+    /// Tell the account a book's last page was seen, which its place doesn't
+    /// say. False: the account has no place for that book yet.
+    pub fn finish_book(&self, book_key: &str) -> Result<bool> {
+        let resp = self
+            .agent
+            .post(&self.config.rest_url("rpc/finish_book"))
+            .set("apikey", &self.config.anon_key)
+            .set("Authorization", &self.auth_header())
+            .set("Content-Type", "application/json")
+            .send_json(json!({ "p_book_key": book_key }));
+        Ok(read_body(check_ok(resp)?)?.trim() == "true")
+    }
+
     /// The account's MAL connection state.
     pub fn fetch_mal_connection(&self) -> Result<crate::mal::MalRow> {
         let resp = self
@@ -596,14 +654,34 @@ impl SupabaseTransport {
 
 impl ProgressTransport for SupabaseTransport {
     fn pull(&self, cursor: Option<&str>) -> Result<Vec<RemoteProgress>> {
-        let resp = self
-            .agent
-            .get(&self.config.rest_url(&pull_query(cursor)))
-            .set("apikey", &self.config.anon_key)
-            .set("Authorization", &self.auth_header())
-            .call();
-        let body = read_body(check_ok(resp)?)?;
-        parse_progress_rows(&body)
+        // PostgREST answers at most a page of rows however many match, so an
+        // account past that would silently lose its newest reading here.
+        let mut rows: Vec<RemoteProgress> = Vec::new();
+        loop {
+            let query = match rows.last() {
+                Some(last) => pull_after_query(last),
+                None => pull_query(cursor),
+            };
+            let query = format!("{query}&limit={PULL_PAGE}");
+            let resp = self
+                .agent
+                .get(&self.config.rest_url(&query))
+                .set("apikey", &self.config.anon_key)
+                .set("Authorization", &self.auth_header())
+                .call();
+            let page = parse_progress_rows(&read_body(check_ok(resp)?)?)?;
+            let last = page.len() < PULL_PAGE;
+            rows.extend(page);
+            if last {
+                // A row that moved while this ran came twice: its later state
+                // is the one.
+                let mut seen = std::collections::HashSet::new();
+                rows.reverse();
+                rows.retain(|r| seen.insert(r.chapter_key.clone()));
+                rows.reverse();
+                return Ok(rows);
+            }
+        }
     }
 
     fn push(&self, updates: &[ProgressUpdate]) -> Result<()> {
@@ -693,6 +771,22 @@ mod tests {
     }
 
     #[test]
+    fn the_next_page_starts_after_the_last_row_whatever_its_name() {
+        let last = RemoteProgress {
+            chapter_key: r#"A, (b) "c"\d/1.cbz"#.into(),
+            current_page: 0,
+            total_pages: 1,
+            updated_at: "2026-03-09T10:00:00+00:00".into(),
+        };
+        let query = pull_after_query(&last);
+        let after = r#"(updated_at.gt."2026-03-09T10:00:00+00:00",and(updated_at.eq."2026-03-09T10:00:00+00:00",chapter_key.gt."A, (b) \"c\"\\d/1.cbz"))"#;
+        assert_eq!(
+            query,
+            format!("{}&or={}", pull_query(None), encode_query_value(after))
+        );
+    }
+
+    #[test]
     fn book_place_rows_and_bodies_round_trip() {
         assert_eq!(
             pull_places_query(Some("2026-03-09T10:00:00+00:00")),
@@ -735,7 +829,7 @@ mod tests {
     fn pull_query_encodes_the_cursor_timestamp() {
         assert_eq!(
             pull_query(None),
-            "reading_progress?select=chapter_key,current_page,total_pages,updated_at&order=updated_at.asc"
+            "reading_progress?select=chapter_key,current_page,total_pages,updated_at&order=updated_at.asc,chapter_key.asc"
         );
         let q = pull_query(Some("2026-03-09T10:11:12+00:00"));
         assert!(

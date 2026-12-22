@@ -18,14 +18,15 @@
 
 use std::path::{Path, PathBuf};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use gideon_core::{BookPlaces, ProgressStore};
+use gideon_core::{BookPlaces, ProgressStore, SeriesIndex};
 
+use crate::links;
 use crate::supabase::{
     AuthClient, RemoteCatalog, SendItem, Session, SupabaseConfig, SupabaseTransport,
 };
-use crate::{Result, SyncOutcome, SyncState, Syncer};
+use crate::{ProgressTransport, Result, SyncOutcome, SyncState, Syncer};
 
 const SESSION_FILE: &str = "sync_session.json";
 const STATE_FILE: &str = "sync_state.json";
@@ -118,14 +119,44 @@ impl Account {
             // Different user on this profile: drop the prior account's local
             // reading and cursor entirely, so nothing of theirs leaks into the
             // new account (in either direction).
-            let _ = std::fs::remove_file(self.progress_path());
-            let _ = std::fs::remove_file(self.state_path());
-            let _ = std::fs::remove_file(self.dir.join(MAL_MARK_FILE));
-            let _ = std::fs::remove_file(self.dir.join(MAL_PENDING_FILE));
+            self.forget_previous_account()?;
         }
         self.write_owner(&session.email)?;
         self.save_session(&session)?;
         Ok(session)
+    }
+
+    fn forget_previous_account(&self) -> Result<()> {
+        for file in [
+            PROGRESS_FILE,
+            MAL_MARK_FILE,
+            MAL_PENDING_FILE,
+            links::CLOUD_LINKS_FILE,
+        ] {
+            let _ = std::fs::remove_file(self.dir.join(file));
+        }
+        // The downloads stay on the device, but which series the previous
+        // account read is not the new one's business: count every origin
+        // recorded so far as sent.
+        let mut sent = BTreeMap::new();
+        if let Some(library) = self.dir.parent() {
+            let all = links::pending_links(&SeriesIndex::load(library), &sent);
+            links::mark_pushed(&all, &mut sent);
+        }
+        self.reset_state(sent)
+    }
+
+    /// Start the sync bookkeeping over, except for the origins already sent.
+    /// Fails rather than leave it unsaid that they were.
+    fn reset_state(&self, links_pushed: BTreeMap<String, String>) -> Result<()> {
+        let _ = std::fs::remove_file(self.state_path());
+        if links_pushed.is_empty() {
+            return Ok(());
+        }
+        self.save_state(&SyncState {
+            links_pushed,
+            ..Default::default()
+        })
     }
 
     /// Record `email` as the durable owner of this profile's `progress.json`.
@@ -143,8 +174,7 @@ impl Account {
     /// prior user's rows (see [`Self::verify`]).
     pub fn sign_out(&self) -> Result<()> {
         let _ = std::fs::remove_file(self.session_path());
-        let _ = std::fs::remove_file(self.state_path());
-        Ok(())
+        self.reset_state(self.load_state().links_pushed)
     }
 
     /// Reconcile this profile's progress with the cloud: refresh the access
@@ -162,6 +192,21 @@ impl Account {
         let mut state = self.load_state();
 
         let transport = SupabaseTransport::new(self.config.clone(), session.access_token.clone());
+        // Once per device: every row's own read time, for a store whose
+        // pulled chapters were stamped with the time of the pull.
+        let times: Option<HashMap<String, (usize, u64)>> = if state.times_repaired {
+            None
+        } else {
+            let rows = transport.pull(None)?;
+            Some(
+                rows.into_iter()
+                    .filter_map(|r| {
+                        let at = crate::unix_time(&r.updated_at)?;
+                        Some((r.chapter_key, (r.current_page, at)))
+                    })
+                    .collect(),
+            )
+        };
         let outcome = Syncer::new(transport).sync(&mut store, &mut state)?;
 
         // Persist only after a clean reconcile, so a mid-sync failure never
@@ -172,6 +217,11 @@ impl Account {
         store
             .merge_save(&self.progress_path())
             .map_err(|e| crate::Error::Transport(e.to_string()))?;
+        if let Some(times) = times {
+            ProgressStore::correct_read_times(&self.progress_path(), &times)
+                .map_err(|e| crate::Error::Transport(e.to_string()))?;
+            state.times_repaired = true;
+        }
         self.save_state(&state)?;
         Ok(outcome)
     }
@@ -211,14 +261,55 @@ impl Account {
             .map(|b| (b.relative_path, (b.title, b.author)))
             .collect();
         let transport = SupabaseTransport::new(self.config.clone(), session.access_token.clone());
-        let outcome = Syncer::new(transport).sync_places(&mut places, &names, &mut state, now)?;
+        let syncer = Syncer::new(transport);
+        let outcome = syncer.sync_places(&mut places, &names, &mut state, now)?;
         // The reader may have turned a page while this ran: fold, never
         // overwrite.
         places
             .merge_save(books_dir)
             .map_err(|e| crate::Error::Transport(e.to_string()))?;
         self.save_state(&state)?;
+        // After the places, which it marks. Best-effort: the places are
+        // synced whatever becomes of it, and what fails is sent next time.
+        for key in crate::pending_finished(&places, &state) {
+            match syncer.transport.finish_book(&key) {
+                Ok(true) => {
+                    state.finished_books.insert(key);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("sync: couldn't report finished books ({e})");
+                    break;
+                }
+            }
+        }
+        self.save_state(&state)?;
         Ok(outcome)
+    }
+
+    /// Send the account where this device's series come from, and with `pull`
+    /// keep a local copy of every device's (see [`crate::links`]). The Kobo
+    /// only sends: it has no use for the others.
+    pub fn sync_links(&self, now: u64, library_dir: &Path, pull: bool) -> Result<()> {
+        let mut state = self.load_state();
+        let pending = links::pending_links(&SeriesIndex::load(library_dir), &state.links_pushed);
+        if pending.is_empty() && !pull {
+            return Ok(());
+        }
+        let session = self.ensure_fresh_session(now)?;
+        let transport = SupabaseTransport::new(self.config.clone(), session.access_token);
+        if !pending.is_empty() {
+            transport.push_series_links(&pending)?;
+            links::mark_pushed(&pending, &mut state.links_pushed);
+            self.save_state(&state)?;
+        }
+        if pull {
+            self.write_json(
+                &self.dir.join(links::CLOUD_LINKS_FILE),
+                &transport.fetch_series_links()?,
+            )?;
+        }
+        Ok(())
     }
 
     /// Bring the account's MyAnimeList list up to date with what it has read
@@ -238,7 +329,7 @@ impl Account {
         books_dir: &Path,
     ) -> Result<Option<crate::mal::RunOutcome>> {
         use crate::mal;
-        use crate::{BookPlaceTransport, ProgressTransport};
+        use crate::BookPlaceTransport;
 
         let session = self.ensure_fresh_session(now)?;
         let transport = SupabaseTransport::new(self.config.clone(), session.access_token.clone());
@@ -566,8 +657,7 @@ mod tests {
     fn simulate_verify(acct: &Account, new_email: &str) {
         let switching = acct.owner().is_some_and(|prev| prev != new_email);
         if switching {
-            let _ = std::fs::remove_file(acct.progress_path());
-            let _ = std::fs::remove_file(acct.state_path());
+            acct.forget_previous_account().unwrap();
         }
         acct.write_owner(new_email).unwrap();
         acct.save_session(&session(new_email)).unwrap();
@@ -602,6 +692,40 @@ mod tests {
         );
         assert!(!acct.state_path().exists(), "A's cursor is gone");
         assert_eq!(acct.owner().as_deref(), Some("b@example.com"));
+    }
+
+    #[test]
+    fn the_next_account_is_not_sent_where_the_last_ones_series_come_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let acct = Account::new(config(), tmp.path().join(".gideon"));
+        let record = |dir: &str| {
+            let mut index = SeriesIndex::load(tmp.path());
+            let origin = gideon_core::SeriesRef {
+                source_id: "src".into(),
+                manga_id: dir.into(),
+                ..Default::default()
+            };
+            index.record(dir, origin);
+            index.save(tmp.path()).unwrap();
+        };
+        let pending = || -> Vec<String> {
+            let sent = acct.load_state().links_pushed;
+            links::pending_links(&SeriesIndex::load(tmp.path()), &sent)
+                .into_iter()
+                .map(|l| l.series_key)
+                .collect()
+        };
+        simulate_verify(&acct, "a@example.com");
+        record("A's");
+        assert_eq!(pending(), ["A's"]);
+        acct.sign_out().unwrap();
+        simulate_verify(&acct, "b@example.com");
+        assert!(pending().is_empty());
+        // Nor after B signs out and in again, which resets the rest.
+        acct.sign_out().unwrap();
+        simulate_verify(&acct, "b@example.com");
+        record("B's");
+        assert_eq!(pending(), ["B's"]);
     }
 
     #[test]
