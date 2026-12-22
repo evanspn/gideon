@@ -87,6 +87,63 @@ emailed code to wait for (which the free tier can't deliver without custom
 SMTP). The returned session (access + refresh token) is persisted per profile
 and the short-lived access token is refreshed silently from the refresh token.
 
+## Carrying on a series that isn't on this device
+
+Progress is keyed by file (`Berserk/Chapter 337.cbz`), so it follows the
+account, but the file doesn't. The desktop app turns the one back into the
+other (`crates/gideon-app/src/ui/desk/cloud.rs`):
+
+| Step | Rule |
+|---|---|
+| Shelf | Every folder with logged chapters is a card, downloaded or not. Folders whose names are the same title show once: the one read furthest. |
+| Which chapter | The furthest logged; the next one if that was finished. A series that *is* here follows the account only when the account is further on and was read more recently. |
+| Which source | `series_links` (migration 0009): `(user_id, series_key) -> source_id, manga_id, title, cover`. Every device sends the origins in its `series.json`; the desktop reads them all back into `.gideon/cloud_links.json` and installs a missing source. |
+| No link, or the source lost it | Search the installed sources for exactly the same title with that chapter in it. Never a near match: say so and keep the place. |
+| Which online chapter | The inverse of how a download is named: its number, else title, else id. |
+| Where it is saved | The folder the series already has, whatever the source calls it now (`settle_in_series_dir`). The folder is half the progress key, so a second one would split the reader's place. |
+
+When the folder's own source merely can't be reached, the search result is
+only a stand-in: this device reads from it, the account isn't told, and the
+own source is tried again next time.
+
+Links are not progress: the last device to record a *different* origin wins,
+and each device sends an origin once. Signing a device into another account
+counts the origins already on it as sent, so the last account's series are not
+handed to the next.
+
+A pulled chapter's `last_read_at` is the server's `updated_at`, so "most
+recently read" holds on a new device. Devices from before that re-read every
+row once to correct it (`SyncState::times_repaired`).
+
+## MyAnimeList job
+
+Supabase holds the progress; MAL follows it without any gideon app open.
+
+`pg_cron` (every 10 minutes) -> `mal_sync_tick()` -> edge function
+`mal-sync`, which claims one account, and sends manga chapter counts to its
+MAL list. A tick with nothing new never leaves Postgres.
+
+- `mal_sync_state`: the newest progress row a finished run saw, a lease (one
+  run per account), and the backoff after a failure.
+- Bookkeeping is saved only while the run still holds its lease
+  (`mal_sync_save`), so a disconnect in the middle of one can't leave "already
+  sent" behind for the next MAL account.
+- Before each write the entry is read again: the list is as old as the run.
+- `mal_series`: what each folder matched on MAL and the count last sent, so a
+  run only asks about series that moved. Cleared when the MAL account changes.
+- The rules in `core.mjs` are the web's and the Mac's: exact titles only,
+  never backwards, stop on a 429. Keep the three in step.
+- The function authenticates its caller with a Vault secret the migration
+  generates, and reaches MAL through the web proxy, which holds the MAL
+  client secret. There is nothing to configure.
+- Light novels still go from the Mac app: whether a book was finished is
+  recorded only on the device.
+
+Deploy order: 0009, then the function (`verify_jwt` off, as in
+`supabase/config.toml`), then 0010, which
+starts the schedule. `select mal_sync_tick(true)` is a dry run: its answer,
+in `net._http_response`, lists what would be written.
+
 ## Concurrency (device)
 
 The background sync thread and the reader both write a profile's `progress.json`,

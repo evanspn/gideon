@@ -4,7 +4,7 @@
 //! progress is stored out-of-band in a single JSON file so the archives
 //! themselves are never modified.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,6 +137,10 @@ pub struct ProgressStore {
     /// the app being killed before progress is flushed.
     #[serde(default)]
     last_opened: HashMap<String, String>,
+    /// Chapters changed since the store was loaded: all that a merge has to
+    /// say. The rest is a copy of the file as it once was.
+    #[serde(skip)]
+    touched: HashSet<String>,
 }
 
 impl ProgressStore {
@@ -165,15 +169,25 @@ impl ProgressStore {
     /// same process lock as [`Self::save`]. Merge rule mirrors the sync layer's
     /// **furthest-page-wins**: per chapter the higher `current_page` and later
     /// `last_read_at` win, this store's `total_pages` and `last_opened` are
-    /// taken as the latest report, and chapters only on disk are preserved. So a
+    /// taken as the latest report, and chapters only on disk are preserved. Only
+    /// chapters this store changed take part: a reader holds its store open for
+    /// hours, and its old copy of the others must not undo what was corrected
+    /// or forgotten meanwhile. So a
     /// write that landed between this store being loaded and saved (e.g. a
     /// background pull, or a reader session that advanced a page) is never lost.
     /// Only ever *raises* a page — never removes — so it must not be used for
     /// mark-unread.
     pub fn merge_save(&self, path: &Path) -> Result<()> {
         let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut disk = Self::load(path).unwrap_or_default();
+        let (mut disk, unreadable) = match Self::load(path) {
+            Ok(disk) => (disk, false),
+            Err(_) => (Self::default(), true),
+        };
         for (key, p) in &self.progress {
+            // Over an unreadable file, this store is the best copy left.
+            if !unreadable && !self.touched.contains(key) {
+                continue;
+            }
             disk.progress
                 .entry(key.clone())
                 .and_modify(|d| {
@@ -233,6 +247,19 @@ impl ProgressStore {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        self.update_at(key, current_page, total_pages, last_read_at);
+    }
+
+    /// [`Self::update`] for reading that happened at `last_read_at` (unix
+    /// seconds), possibly on another device.
+    pub fn update_at(
+        &mut self,
+        key: &str,
+        current_page: usize,
+        total_pages: usize,
+        last_read_at: u64,
+    ) {
+        self.touched.insert(key.to_owned());
         self.progress.insert(
             key.to_owned(),
             ReadingProgress {
@@ -241,6 +268,29 @@ impl ProgressStore {
                 last_read_at,
             },
         );
+    }
+
+    /// Move `last_read_at` back to the given times where they are earlier,
+    /// for a chapter still on the given page. Pulled rows used to be stamped
+    /// with the moment of the pull, which put a whole account "read just
+    /// now" on a new device; [`Self::merge_save`] keeps the later time, so it
+    /// can't undo that. Under the save lock, like every other write.
+    pub fn correct_read_times(path: &Path, times: &HashMap<String, (usize, u64)>) -> Result<()> {
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut disk = Self::load(path)?;
+        let mut changed = false;
+        for (key, p) in disk.progress.iter_mut() {
+            if let Some((page, at)) = times.get(key) {
+                if p.current_page == *page && *at < p.last_read_at {
+                    p.last_read_at = *at;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            disk.write_atomic(path)?;
+        }
+        Ok(())
     }
 
     /// Record `chapter_key` as the chapter the user most recently opened in
@@ -322,6 +372,26 @@ mod tests {
         let entries = Library::new(root.join("@alex")).scan().unwrap();
         let rel: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
         assert_eq!(rel, vec!["Alexs Series/vol1.cbz"]);
+    }
+
+    #[test]
+    fn read_times_are_only_moved_back_and_only_for_the_same_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let mut store = ProgressStore::default();
+        store.update_at("pulled", 5, 10, 1000);
+        store.update_at("read on since", 9, 10, 1000);
+        store.update_at("earlier here", 5, 10, 50);
+        store.save(&path).unwrap();
+        let times = ["pulled", "read on since", "earlier here"]
+            .map(|k| (k.to_string(), (5, 100)))
+            .into();
+        ProgressStore::correct_read_times(&path, &times).unwrap();
+        let store = ProgressStore::load(&path).unwrap();
+        let at = |k: &str| store.get(k).unwrap().last_read_at;
+        assert_eq!(at("pulled"), 100);
+        assert_eq!(at("read on since"), 1000);
+        assert_eq!(at("earlier here"), 50);
     }
 
     #[test]
@@ -431,6 +501,28 @@ mod tests {
             15,
             "the sync-added chapter is preserved"
         );
+    }
+
+    #[test]
+    fn a_store_held_open_does_not_undo_what_happened_to_other_chapters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let mut store = ProgressStore::default();
+        store.update_at("corrected", 3, 10, 900);
+        store.update_at("forgotten", 3, 10, 900);
+        store.save(&path).unwrap();
+
+        let mut reader = ProgressStore::load(&path).unwrap();
+        let times = HashMap::from([("corrected".to_string(), (3, 100))]);
+        ProgressStore::correct_read_times(&path, &times).unwrap();
+        ProgressStore::forget(&path, "forgotten").unwrap();
+        reader.update_at("reading", 1, 10, 1000);
+        reader.merge_save(&path).unwrap();
+
+        let disk = ProgressStore::load(&path).unwrap();
+        assert_eq!(disk.get("corrected").unwrap().last_read_at, 100);
+        assert!(disk.get("forgotten").is_none());
+        assert_eq!(disk.get("reading").unwrap().current_page, 1);
     }
 
     #[test]

@@ -588,7 +588,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// its end) and recently added (a series' folder or a book's file,
     /// newest first), Today's two shelves.
     pub(in crate::ui) fn desk_today_shelves(&self) -> Shelves {
-        let series = self.scan_library_items().unwrap_or_default();
+        // What is on this Mac: a series carried over from another device was
+        // not added here, and its logged chapters don't say it was finished.
+        let mut series = self.scan_library_items().unwrap_or_default();
+        series.retain(|card| !self.is_cloud_card(card));
         let books = gideon_core::books::scan(&self.books_dir).unwrap_or_default();
         let places = gideon_core::BookPlaces::load(&self.books_dir);
         let born = |path: &std::path::Path| -> u64 {

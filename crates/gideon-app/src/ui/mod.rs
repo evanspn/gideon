@@ -2481,7 +2481,10 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// most-recently-read first (top left).
     fn scan_library_items(&self) -> Result<Vec<SeriesCard>> {
         let mut items = group_library(Library::new(&self.library_dir).scan()?);
-        self.with_progress(|_, store| sort_library_by_recency(&mut items, store));
+        self.with_progress(|app, store| {
+            items.extend(app.cloud_cards(&items, store));
+            sort_library_by_recency(&mut items, store);
+        });
         Ok(items)
     }
 
@@ -6330,6 +6333,13 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             &self.library_dir,
             &mut progress,
         )?;
+        let cbz_path = settle_in_series_dir(
+            &self.library_dir,
+            &self.index_guard,
+            source,
+            manga,
+            cbz_path,
+        );
 
         // Remember where this series came from (long press on its card
         // reopens the chapter list) and which chapters are on disk (they
@@ -6809,6 +6819,11 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     /// turns past the last page. Shared by a library tap and Today's Continue
     /// card, so both land in exactly the same place.
     fn open_series_card(&mut self, card: &SeriesCard) -> Result<Flow> {
+        if let Some(key) = self.with_progress(|app, store| app.carry_on_key(card, store)) {
+            if let Some(flow) = self.carry_on_card(card, &key)? {
+                return Ok(flow);
+            }
+        }
         // Resume the series where it was left: the most recently read
         // unfinished chapter, else its first chapter.
         let mut entry = self.with_progress(|_, store| card.resume_chapter(store).clone());
@@ -8443,8 +8458,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
 
     /// The series the Continue card names: the most recently read one.
     fn continue_series_card(&self) -> Option<SeriesCard> {
-        let cards = group_library(Library::new(&self.library_dir).scan().ok()?);
-        self.with_progress(|_, store| {
+        let mut cards = group_library(Library::new(&self.library_dir).scan().ok()?);
+        self.with_progress(|app, store| {
+            cards.extend(app.cloud_cards(&cards, store));
             cards
                 .iter()
                 .filter(|c| c.latest_read_at(store) > 0)
@@ -8507,14 +8523,16 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
     }
 
     fn continue_card_manga(&self, card: &SeriesCard) -> Option<(String, String, f32)> {
-        self.with_progress(|_, store| {
-            let entry = card.resume_chapter(store);
-            let progress = store.get(&entry.relative_path);
+        self.with_progress(|app, store| {
+            let key = app
+                .carry_on_key(card, store)
+                .unwrap_or_else(|| card.resume_chapter(store).relative_path.clone());
+            let progress = store.get(&key);
             let pct = progress
                 .filter(|p| p.total_pages > 0)
                 .map(|p| (p.current_page + 1) as f32 / p.total_pages as f32)
                 .unwrap_or(0.0);
-            let label = chapter_label(&entry.relative_path);
+            let label = chapter_label(&key);
             let where_at = match progress {
                 Some(p) if p.total_pages > 0 => {
                     format!("{label} — page {} of {}", p.current_page + 1, p.total_pages)
@@ -8669,18 +8687,29 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             .count();
         let genres = meta.map(|m| m.genres.join(" · ")).unwrap_or_default();
         let when = card.latest_read_at(store);
+        // The logged chapters of a series that isn't here say nothing about
+        // how many it has: only MyAnimeList's count can call it finished.
+        let cloud = self.is_cloud_card(card);
+        let known_total = meta.is_some_and(|m| m.total_chapters.is_some());
+        let complete = finished > 0 && finished >= total && (!cloud || known_total);
         SeriesRowText {
             title: card.title(),
             score: meta.and_then(|m| m.score),
             status: meta.and_then(|m| m.status.clone()),
             genres,
-            downloads: if unread == 0 {
+            downloads: if cloud {
+                "not on this Mac".to_string()
+            } else if unread == 0 {
                 format!("{downloaded} downloaded · all read")
             } else {
                 format!("{downloaded} downloaded · {unread} unread")
             },
             when: self.ago(when),
-            read: format!("{finished} / {total}"),
+            read: if cloud && !known_total {
+                format!("{finished} read")
+            } else {
+                format!("{finished} / {total}")
+            },
             pct: if total == 0 {
                 0.0
             } else {
@@ -8693,6 +8722,9 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
             // read as "start reading".
             next: match card.furthest_read(store) {
                 None => "start reading".to_string(),
+                Some(current) if cloud && !complete => {
+                    format!("at: {}", chapter_label(&current.relative_path))
+                }
                 Some(current) => match card.next_after(current) {
                     // Just the chapter, not "Series — Chapter":
                     // the row is already titled with the series, and
@@ -8702,7 +8734,7 @@ impl<D: Display, I: InputSource, G: SourceGateway> UiApp<D, I, G> {
                     None => "caught up".to_string(),
                 },
             },
-            finished: finished > 0 && finished >= total,
+            finished: complete,
         }
     }
 
@@ -12599,6 +12631,13 @@ impl Predownloader {
                         &mut noop,
                     ) {
                         Ok(cbz) => {
+                            let cbz = settle_in_series_dir(
+                                &library_dir,
+                                &index_guard,
+                                &job.source,
+                                &job.manga,
+                                cbz,
+                            );
                             record_chapter_in_index(
                                 &library_dir,
                                 &index_guard,
@@ -12831,6 +12870,54 @@ fn chapter_on_disk(
         }
     }
     false
+}
+
+/// Move a fresh download into the folder its series already has.
+///
+/// A download is filed under the title its source gives now. When the series
+/// is already recorded under another folder name (the title changed, or the
+/// folder came from another source), the chapter belongs there: the folder is
+/// half of its progress key, and a second one would split the reader's place.
+fn settle_in_series_dir(
+    library_dir: &Path,
+    guard: &Mutex<()>,
+    source: &SourceEntry,
+    manga: &MangaEntry,
+    cbz: PathBuf,
+) -> PathBuf {
+    let _g = guard.lock().unwrap_or_else(|e| e.into_inner());
+    let index = gideon_core::SeriesIndex::load(library_dir);
+    let Some((dir, series)) = index.find_manga(&source.id, &manga.id) else {
+        return cbz;
+    };
+    let (Some(from), Some(file)) = (cbz.parent(), cbz.file_name()) else {
+        return cbz;
+    };
+    // Already in two folders, and nothing says which one is being read:
+    // leave the chapter where its source files it.
+    let ours = from
+        .file_name()
+        .and_then(|n| index.get(&n.to_string_lossy()));
+    if !series.current && ours.is_some_and(|s| s.is_manga(&source.id, &manga.id)) {
+        return cbz;
+    }
+    let to = library_dir.join(dir);
+    // Not a folder directly in the library: nothing we would have filed.
+    if from == to || from.parent() != Some(library_dir) {
+        return cbz;
+    }
+    let dest = to.join(file);
+    let moved = std::fs::create_dir_all(&to).and_then(|_| std::fs::rename(&cbz, &dest));
+    match moved {
+        Ok(()) => {
+            let _ = std::fs::remove_dir(from); // only when now empty
+            dest
+        }
+        Err(e) => {
+            eprintln!("gideon: couldn't file {} under {dir}: {e}", cbz.display());
+            cbz
+        }
+    }
 }
 
 /// Record a freshly-downloaded chapter in the series index: where the series

@@ -107,6 +107,7 @@ jobs:
               - 'web/**'
               - 'api/**'
               - 'vercel.json'
+              - 'supabase/functions/**'
               - '.github/workflows/**'
       # Product filters. predicate-quantifier "every": a changed file counts
       # only if it matches EVERY pattern of the filter, i.e. it is in the
