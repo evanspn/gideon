@@ -195,10 +195,8 @@ impl UreqFetcher {
 fn tls_config() -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Ok(certs) = rustls_native_certs::load_native_certs() {
-        for cert in certs {
-            let _ = roots.add(cert);
-        }
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
     }
     rustls::ClientConfig::builder()
         .with_root_certificates(roots)

@@ -169,7 +169,7 @@ pub fn sanitize(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::fetch::FakeFetcher;
-    use filetime::{set_file_times, FileTime};
+    use std::time::{Duration, SystemTime};
 
     fn fetcher_with_pages(pages: &[(&str, usize)]) -> FakeFetcher {
         let mut f = FakeFetcher::new();
@@ -229,8 +229,9 @@ mod tests {
             }
             // Give each file distinct, ordered timestamps: a oldest. Both
             // atime and mtime are set so recency ordering is deterministic.
-            let t = FileTime::from_unix_time(1000 + i as i64 * 100, 0);
-            set_file_times(&path, t, t).unwrap();
+            let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1000 + i as u64 * 100);
+            let times = std::fs::FileTimes::new().set_accessed(t).set_modified(t);
+            std::fs::set_times(&path, times).unwrap();
         }
 
         let evicted = storage.enforce_limit().unwrap();
