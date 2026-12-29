@@ -7,6 +7,8 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use crate::epub::{decode_entities, entity_text};
+
 /// Parsed subset of ComicInfo.xml.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ComicInfo {
@@ -25,21 +27,24 @@ impl ComicInfo {
     /// Parse ComicInfo XML. Unknown elements are ignored.
     pub fn parse(xml: &str) -> Result<Self, quick_xml::Error> {
         let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
+        reader.config_mut().allow_dangling_amp = true;
 
         let mut info = ComicInfo::default();
         let mut current: Option<String> = None;
+        let mut text = String::new();
 
         loop {
             match reader.read_event()? {
                 Event::Start(e) => {
                     current = Some(String::from_utf8_lossy(e.name().as_ref()).into_owned());
+                    text.clear();
                 }
-                Event::End(_) => current = None,
-                Event::Text(t) => {
-                    if let Some(tag) = current.as_deref() {
-                        let text = t.unescape()?.into_owned();
-                        match tag {
+                Event::Text(t) => text.push_str(&decode_entities(&t.decode()?)),
+                Event::GeneralRef(r) => text.push_str(&entity_text(&r)),
+                Event::End(_) => {
+                    let text = std::mem::take(&mut text).trim().to_string();
+                    if let Some(tag) = current.take().filter(|_| !text.is_empty()) {
+                        match tag.as_str() {
                             "Title" => info.title = Some(text),
                             "Series" => info.series = Some(text),
                             "Number" => info.number = Some(text),
@@ -140,5 +145,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(only_title.display_title().as_deref(), Some("Oneshot"));
+    }
+
+    #[test]
+    fn entities_and_a_lone_ampersand_keep_the_text_whole() {
+        let xml = "<ComicInfo><Title> Tom &amp; Jerry&#8217;s A&B </Title><Series></Series>\
+                   <Writer>&unknown; name</Writer></ComicInfo>";
+        let info = ComicInfo::parse(xml).unwrap();
+        assert_eq!(info.title.as_deref(), Some("Tom & Jerry’s A&B"));
+        assert_eq!(info.series, None);
+        assert_eq!(info.writer.as_deref(), Some("&unknown; name"));
     }
 }
