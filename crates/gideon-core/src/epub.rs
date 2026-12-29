@@ -304,6 +304,7 @@ fn parse_nav(xml: &str) -> Vec<(String, String)> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().trim_text(false);
+    reader.config_mut().allow_dangling_amp = true;
     reader.config_mut().check_end_names = false;
     let mut out = Vec::new();
     let mut in_toc = false;
@@ -317,7 +318,11 @@ fn parse_nav(xml: &str) -> Vec<(String, String)> {
                     nav_depth += 1;
                     let kind = e.attributes().flatten().find_map(|a| {
                         (a.key.local_name().as_ref() == b"type")
-                            .then(|| a.unescape_value().ok().map(|v| v.into_owned()))
+                            .then(|| {
+                                a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .ok()
+                                    .map(|v| v.into_owned())
+                            })
                             .flatten()
                     });
                     // The first nav is the toc when none says so.
@@ -329,7 +334,11 @@ fn parse_nav(xml: &str) -> Vec<(String, String)> {
                 b"a" if in_toc => {
                     href = e.attributes().flatten().find_map(|a| {
                         (a.key.local_name().as_ref() == b"href")
-                            .then(|| a.unescape_value().ok().map(|v| v.into_owned()))
+                            .then(|| {
+                                a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .ok()
+                                    .map(|v| v.into_owned())
+                            })
                             .flatten()
                     });
                     label.clear();
@@ -339,6 +348,11 @@ fn parse_nav(xml: &str) -> Vec<(String, String)> {
             Ok(Event::Text(t)) => {
                 if href.is_some() {
                     label.push_str(&decode_entities(&String::from_utf8_lossy(&t)));
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if href.is_some() {
+                    label.push_str(&entity_text(&r));
                 }
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
@@ -370,6 +384,7 @@ fn parse_ncx(xml: &str) -> Vec<(String, String)> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().trim_text(false);
+    reader.config_mut().allow_dangling_amp = true;
     reader.config_mut().check_end_names = false;
     let mut out = Vec::new();
     let mut in_text = false;
@@ -377,7 +392,11 @@ fn parse_ncx(xml: &str) -> Vec<(String, String)> {
     let content_src = |e: &quick_xml::events::BytesStart| -> Option<String> {
         e.attributes().flatten().find_map(|a| {
             (a.key.local_name().as_ref() == b"src")
-                .then(|| a.unescape_value().ok().map(|v| v.into_owned()))
+                .then(|| {
+                    a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .ok()
+                        .map(|v| v.into_owned())
+                })
                 .flatten()
         })
     };
@@ -405,6 +424,11 @@ fn parse_ncx(xml: &str) -> Vec<(String, String)> {
             Ok(Event::Text(t)) => {
                 if in_text {
                     label.push_str(&decode_entities(&String::from_utf8_lossy(&t)));
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if in_text {
+                    label.push_str(&entity_text(&r));
                 }
             }
             Ok(Event::End(e)) => {
@@ -470,6 +494,7 @@ fn parse_package(xml: &str) -> Package {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().trim_text(true);
+    reader.config_mut().allow_dangling_amp = true;
     reader.config_mut().check_end_names = false;
     let mut package = Package::default();
     loop {
@@ -478,7 +503,11 @@ fn parse_package(xml: &str) -> Package {
                 let attr = |name: &[u8]| -> Option<String> {
                     e.attributes().flatten().find_map(|a| {
                         (a.key.local_name().as_ref() == name)
-                            .then(|| a.unescape_value().ok().map(|v| v.into_owned()))
+                            .then(|| {
+                                a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .ok()
+                                    .map(|v| v.into_owned())
+                            })
                             .flatten()
                     })
                 };
@@ -577,6 +606,7 @@ fn cover_href(opf: &str) -> Option<String> {
 fn cover_meta_id(opf: &str) -> Option<String> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(opf);
+    reader.config_mut().allow_dangling_amp = true;
     reader.config_mut().check_end_names = false;
     loop {
         match reader.read_event() {
@@ -584,7 +614,11 @@ fn cover_meta_id(opf: &str) -> Option<String> {
                 let attr = |name: &[u8]| -> Option<String> {
                     e.attributes().flatten().find_map(|a| {
                         (a.key.local_name().as_ref() == name)
-                            .then(|| a.unescape_value().ok().map(|v| v.into_owned()))
+                            .then(|| {
+                                a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .ok()
+                                    .map(|v| v.into_owned())
+                            })
                             .flatten()
                     })
                 };
@@ -633,6 +667,7 @@ pub fn html_to_chapter_in(html: &str, doc_dir: &str) -> Chapter {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(html);
     reader.config_mut().trim_text(false);
+    reader.config_mut().allow_dangling_amp = true;
     reader.config_mut().check_end_names = false;
     reader.config_mut().expand_empty_elements = false;
 
@@ -668,7 +703,11 @@ pub fn html_to_chapter_in(html: &str, doc_dir: &str) -> Chapter {
         let src = e.attributes().flatten().find_map(|a| {
             let key = a.key.local_name();
             (key.as_ref() == b"src" || key.as_ref() == b"href")
-                .then(|| a.unescape_value().ok().map(|v| v.into_owned()))
+                .then(|| {
+                    a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .ok()
+                        .map(|v| v.into_owned())
+                })
                 .flatten()
         })?;
         let src = src.trim();
@@ -781,6 +820,15 @@ pub fn html_to_chapter_in(html: &str, doc_dir: &str) -> Chapter {
                     bold: bold_depth > 0,
                 });
             }
+            Ok(Event::GeneralRef(r)) => {
+                if skip_depth == 0 {
+                    current.push(Span {
+                        text: entity_text(&r),
+                        italic: italic_depth > 0,
+                        bold: bold_depth > 0,
+                    });
+                }
+            }
             Ok(Event::CData(t)) => {
                 if skip_depth == 0 {
                     current.push(Span {
@@ -880,6 +928,13 @@ fn is_block(name: &[u8]) -> bool {
         )
 }
 
+/// The text of one `&name;`. The XML reader hands each reference over as an
+/// event of its own, apart from the text around it. One that isn't known
+/// reads as it was written.
+pub fn entity_text(name: &[u8]) -> String {
+    decode_entities(&format!("&{};", String::from_utf8_lossy(name)))
+}
+
 /// XML's five entities, the HTML names a novel actually uses, and numeric
 /// references. Anything unknown is kept as typed: a stray `&` in a book is
 /// better than losing the sentence around it.
@@ -945,7 +1000,9 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            // `get`, as the two bytes may end inside a wider character.
+            let hex = s.get(i + 1..i + 3);
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -1317,5 +1374,30 @@ mod tests {
         zip.finish().unwrap();
         assert_eq!(cover_image(&path).unwrap(), b"\x89PNG fake");
         assert!(cover_image(&dir.path().join("missing.epub")).is_none());
+    }
+
+    #[test]
+    fn contents_labels_keep_their_entities() {
+        let want = vec![(
+            "Salt & Sand – AT&T".to_string(),
+            "a.xhtml?x=1&y=2".to_string(),
+        )];
+        assert_eq!(
+            parse_nav(
+                r#"<nav epub:type="toc"><a href="a.xhtml?x=1&amp;y=2">Salt &amp; Sand &#8211; AT&T</a></nav>"#
+            ),
+            want
+        );
+        assert_eq!(
+            parse_ncx(
+                r#"<navPoint><navLabel><text>Salt &amp; Sand &#8211; AT&T</text></navLabel><content src="a.xhtml?x=1&amp;y=2"/></navPoint>"#
+            ),
+            want
+        );
+    }
+
+    #[test]
+    fn percent_decoding_survives_a_percent_before_a_wide_character() {
+        assert_eq!(percent_decode("50%a’s%20.xhtml"), "50%a’s .xhtml");
     }
 }

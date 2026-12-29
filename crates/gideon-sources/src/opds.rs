@@ -15,8 +15,10 @@
 use std::path::{Path, PathBuf};
 
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use url::Url;
+
+use gideon_core::epub::{decode_entities, entity_text};
 
 use crate::fetch::Fetcher;
 use crate::storage::sanitize;
@@ -286,7 +288,7 @@ pub fn parse_feed(xml: &[u8], base: &Url) -> Result<Feed> {
         message,
     };
     let mut reader = Reader::from_reader(xml);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().allow_dangling_amp = true;
     let mut buf = Vec::new();
 
     let mut feed = Feed::default();
@@ -298,11 +300,24 @@ pub fn parse_feed(xml: &[u8], base: &Url) -> Result<Feed> {
     // there on its stub entries. Any other content type is prose.
     let mut content_text: Option<String> = None;
     let mut content_is_text = false;
+    // Text since the last tag. An `&amp;` arrives apart from what is around it.
+    let mut text = String::new();
 
     loop {
         let event = reader
             .read_event_into(&mut buf)
             .map_err(|e| parse_err(e.to_string()))?;
+        if matches!(event, Event::Start(_) | Event::Empty(_) | Event::End(_)) {
+            absorb_text(
+                &path,
+                std::mem::take(&mut text).trim(),
+                &mut feed,
+                entry.as_mut(),
+                &mut authors,
+                &mut content_text,
+                content_is_text,
+            );
+        }
         match event {
             Event::Start(e) => {
                 let name = local(&e);
@@ -328,29 +343,11 @@ pub fn parse_feed(xml: &[u8], base: &Url) -> Result<Feed> {
                 }
             }
             Event::Text(t) => {
-                let text = t.unescape().map_err(|e| parse_err(e.to_string()))?;
-                absorb_text(
-                    &path,
-                    &text,
-                    &mut feed,
-                    entry.as_mut(),
-                    &mut authors,
-                    &mut content_text,
-                    content_is_text,
-                );
+                let t = t.decode().map_err(|e| parse_err(e.to_string()))?;
+                text.push_str(&decode_entities(&t));
             }
-            Event::CData(c) => {
-                let text = String::from_utf8_lossy(&c);
-                absorb_text(
-                    &path,
-                    &text,
-                    &mut feed,
-                    entry.as_mut(),
-                    &mut authors,
-                    &mut content_text,
-                    content_is_text,
-                );
-            }
+            Event::GeneralRef(r) => text.push_str(&entity_text(&r)),
+            Event::CData(c) => text.push_str(&String::from_utf8_lossy(&c)),
             Event::End(_) => {
                 let name = path.pop().unwrap_or_default();
                 if name == "entry" && path.len() == 1 {
@@ -400,6 +397,9 @@ fn absorb_text(
     content_text: &mut Option<String>,
     content_is_text: bool,
 ) {
+    if text.is_empty() {
+        return;
+    }
     let at = |want: &[&str]| path.len() == want.len() && path.iter().zip(want).all(|(a, b)| a == b);
     if at(&["feed", "title"]) {
         feed.title = text.trim().to_string();
@@ -493,6 +493,7 @@ fn handle_link(e: &BytesStart<'_>, base: &Url, feed: &mut Feed, entry: Option<&m
 pub fn parse_opensearch_template(xml: &[u8]) -> Option<String> {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(true);
+    reader.config_mut().allow_dangling_amp = true;
     let mut buf = Vec::new();
     let mut fallback: Option<String> = None;
     loop {
@@ -525,7 +526,9 @@ fn local(e: &BytesStart<'_>) -> String {
 fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
         if a.key.local_name().as_ref() == name.as_bytes() {
-            a.unescape_value().ok().map(|v| v.into_owned())
+            a.normalized_value(XmlVersion::Implicit1_0)
+                .ok()
+                .map(|v| v.into_owned())
         } else {
             None
         }
@@ -822,5 +825,30 @@ mod tests {
         assert!(matches!(err, Error::ParseFeed { .. }));
         let err = parse_feed(b"\xff\xfe not xml", &gutenberg());
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn entities_do_not_split_a_title_or_an_author() {
+        let xml = br#"<feed><title>Books &amp; More</title><entry>
+            <title>Pride &amp; Prejudice&#8217;s best</title>
+            <author><name>Simon &amp; Schuster</name></author>
+            <link type="application/epub+zip" rel="http://opds-spec.org/acquisition"
+                  href="/b?id=1&amp;f=epub"/></entry></feed>"#;
+        let feed = parse_feed(xml, &gutenberg()).unwrap();
+        assert_eq!(feed.title, "Books & More");
+        let entry = &feed.entries[0];
+        assert_eq!(entry.title, "Pride & Prejudice’s best");
+        assert_eq!(entry.detail.as_deref(), Some("Simon & Schuster"));
+        assert_eq!(entry.epubs[0].url.query(), Some("id=1&f=epub"));
+    }
+
+    #[test]
+    fn a_lone_ampersand_does_not_hide_the_search() {
+        let xml = br#"<OpenSearchDescription><ShortName>Smith & Sons</ShortName>
+            <Url type="application/atom+xml" template="/s?q={searchTerms}"/></OpenSearchDescription>"#;
+        assert_eq!(
+            parse_opensearch_template(xml).as_deref(),
+            Some("/s?q={searchTerms}")
+        );
     }
 }
