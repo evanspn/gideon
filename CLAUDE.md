@@ -85,13 +85,19 @@ refresh everywhere.
 
 - **`REVIEW.md` is what `/code-review` follows. Keep it current in the same PR**
   when a change alters one of its rules, or fixes a bug a review should have
-  caught.
-- **Dependency updates take the same path as features**: `/code-review`, green
-  required checks, then merge if the review finds no major issue.
-- **After a merge, loop until healthy.** Check CI and Post-merge integration on
-  `main`. If code shipped, check that Release published a version. If `web/` or
-  `api/` changed, check Deploy web dashboard. Then check the thing you changed.
-  If the change broke it, fix it through the same path and check again. Stop when
-  it is healthy. If the same failure survives two fixes, stop and tell the owner.
+  caught. Relaxing or removing a rule there needs the owner's yes.
+- **Dependency updates take the same path as features**: `/code-review`, every
+  check that ran is green, then merge if the review reports nothing Important.
+  Nothing in CI tests `mcp/`, so run `node test.mjs` there. Put `[skip release]`
+  in the merge message when only `mcp/` or `ci/` tooling changed.
+- **After a merge, loop until healthy.** On the merge commit, check CI, then
+  Post-merge integration, Release and Deploy web dashboard where they ran (their
+  path filters skip docs and code they do not cover). Then check the thing you
+  changed. If the change broke it, fix it through the same path and check again;
+  if a published release could crash or strand a Kobo, revert first and tell the
+  owner at once. Stop when it is healthy. If the same failure survives two fixes,
+  stop and tell the owner.
+- Nothing deploys `supabase/` on merge. Migrations and functions go out by hand,
+  in the order in `docs/SYNC.md`.
 - A macOS job that is cancelled because no runner picked it up is GitHub's
   shortage, not a broken change. Re-run it.

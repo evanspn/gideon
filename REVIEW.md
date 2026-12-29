@@ -7,17 +7,17 @@ past bug behind them.
 
 A finding is Important if the change could rewind or lose reading progress,
 touch the user's books or settings, crash or strand the Kobo, slow a page turn,
-expose one account's data to another, or stop a release or an update. Style and
-naming are Nit at most. Report at most five Nits.
+expose one account's data to another, stop a release or an update, or relax a
+rule in this file. Style and naming are Nit at most. Report at most five Nits.
 
-Do not report what CI enforces (rustfmt, Clippy, shellcheck) or individual lines
-of a lockfile.
+Do not report what CI enforces (rustfmt, Clippy, shellcheck), or lockfile lines
+other than what "Dependency changes" below asks for.
 
 ## Always check
 
 - **Reader changes** hold the invariants in `.claude/agents/reader-guardian.md`:
-  no full-page copy per turn, black and white pages stay on the gray path, and
-  the cache is cleared when rotation or fit changes.
+  no full-page copy per turn at rotation 0, black and white pages stay gray and
+  colour pages stay RGB, and the cache is cleared when rotation or fit changes.
 - **Refresh mode** follows `docs/REFRESH.md`, and a test pins it.
 - **A new event variant** is handled at every place that matches on "some event".
   Page buttons were once read as a sleep press (#35).
@@ -29,8 +29,9 @@ of a lockfile.
   through a temp file and a rename. The one exception is mark-unread
   (`docs/SYNC.md`).
 - **MyAnimeList rules** stay the same in `core.mjs`, the web and the Mac.
-- **Supabase**: row-level security covers every new table, functions take the
-  user from `auth.uid()`, and no service key is in a client.
+- **Supabase**: row-level security covers every new table. A function that users
+  can call takes the user from `auth.uid()`; one that takes a user id is granted
+  to `service_role` only. No service key is in a client.
 - **Tokens** are written to owner-only files, and the site keeps `script-src
   'self'` (#281).
 - **Nothing touches the Bluetooth or Wi-Fi radio on exit** (#121 crashed the Kobo
