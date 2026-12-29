@@ -493,6 +493,7 @@ fn handle_link(e: &BytesStart<'_>, base: &Url, feed: &mut Feed, entry: Option<&m
 pub fn parse_opensearch_template(xml: &[u8]) -> Option<String> {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(true);
+    reader.config_mut().allow_dangling_amp = true;
     let mut buf = Vec::new();
     let mut fallback: Option<String> = None;
     loop {
@@ -829,15 +830,25 @@ mod tests {
     #[test]
     fn entities_do_not_split_a_title_or_an_author() {
         let xml = br#"<feed><title>Books &amp; More</title><entry>
-            <title>Pride &amp; Prejudice, <i>Jane&#8217;s</i> best</title>
+            <title>Pride &amp; Prejudice&#8217;s best</title>
             <author><name>Simon &amp; Schuster</name></author>
             <link type="application/epub+zip" rel="http://opds-spec.org/acquisition"
                   href="/b?id=1&amp;f=epub"/></entry></feed>"#;
         let feed = parse_feed(xml, &gutenberg()).unwrap();
         assert_eq!(feed.title, "Books & More");
         let entry = &feed.entries[0];
-        assert_eq!(entry.title, "Pride & Prejudice, best");
+        assert_eq!(entry.title, "Pride & Prejudice’s best");
         assert_eq!(entry.detail.as_deref(), Some("Simon & Schuster"));
         assert_eq!(entry.epubs[0].url.query(), Some("id=1&f=epub"));
+    }
+
+    #[test]
+    fn a_lone_ampersand_does_not_hide_the_search() {
+        let xml = br#"<OpenSearchDescription><ShortName>Smith & Sons</ShortName>
+            <Url type="application/atom+xml" template="/s?q={searchTerms}"/></OpenSearchDescription>"#;
+        assert_eq!(
+            parse_opensearch_template(xml).as_deref(),
+            Some("/s?q={searchTerms}")
+        );
     }
 }

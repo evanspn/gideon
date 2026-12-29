@@ -9,6 +9,18 @@ use quick_xml::Reader;
 
 use crate::epub::{decode_entities, entity_text};
 
+/// The elements read, all directly under the root.
+const FIELDS: [&str; 8] = [
+    "Title",
+    "Series",
+    "Number",
+    "Volume",
+    "Writer",
+    "Summary",
+    "PageCount",
+    "Manga",
+];
+
 /// Parsed subset of ComicInfo.xml.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ComicInfo {
@@ -30,21 +42,25 @@ impl ComicInfo {
         reader.config_mut().allow_dangling_amp = true;
 
         let mut info = ComicInfo::default();
-        let mut current: Option<String> = None;
+        let mut current: Option<&'static str> = None;
         let mut text = String::new();
 
         loop {
             match reader.read_event()? {
                 Event::Start(e) => {
-                    current = Some(String::from_utf8_lossy(e.name().as_ref()).into_owned());
-                    text.clear();
+                    // Markup inside a field is part of its text.
+                    let name = e.name();
+                    if let Some(f) = FIELDS.iter().find(|f| f.as_bytes() == name.as_ref()) {
+                        current = Some(f);
+                        text.clear();
+                    }
                 }
                 Event::Text(t) => text.push_str(&decode_entities(&t.decode()?)),
                 Event::GeneralRef(r) => text.push_str(&entity_text(&r)),
-                Event::End(_) => {
+                Event::End(e) if current.is_some_and(|f| f.as_bytes() == e.name().as_ref()) => {
                     let text = std::mem::take(&mut text).trim().to_string();
                     if let Some(tag) = current.take().filter(|_| !text.is_empty()) {
-                        match tag.as_str() {
+                        match tag {
                             "Title" => info.title = Some(text),
                             "Series" => info.series = Some(text),
                             "Number" => info.number = Some(text),
@@ -149,11 +165,12 @@ mod tests {
 
     #[test]
     fn entities_and_a_lone_ampersand_keep_the_text_whole() {
-        let xml = "<ComicInfo><Title> Tom &amp; Jerry&#8217;s A&B </Title><Series></Series>\
+        let xml = "<ComicInfo><Title> Tom &amp; Jerry&#8217;s A&B </Title><Series></Series><Summary>One <i>two</i> three</Summary>\
                    <Writer>&unknown; name</Writer></ComicInfo>";
         let info = ComicInfo::parse(xml).unwrap();
         assert_eq!(info.title.as_deref(), Some("Tom & Jerry’s A&B"));
         assert_eq!(info.series, None);
+        assert_eq!(info.summary.as_deref(), Some("One two three"));
         assert_eq!(info.writer.as_deref(), Some("&unknown; name"));
     }
 }

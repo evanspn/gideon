@@ -1000,7 +1000,9 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            // `get`, as the two bytes may end inside a wider character.
+            let hex = s.get(i + 1..i + 3);
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -1392,5 +1394,10 @@ mod tests {
             ),
             want
         );
+    }
+
+    #[test]
+    fn percent_decoding_survives_a_percent_before_a_wide_character() {
+        assert_eq!(percent_decode("50%a’s%20.xhtml"), "50%a’s .xhtml");
     }
 }

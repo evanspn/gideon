@@ -215,6 +215,7 @@ pub(crate) fn opf_path_from_container(xml: &str) -> Option<String> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().trim_text(true);
+    reader.config_mut().allow_dangling_amp = true;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == b"rootfile" => {
@@ -239,6 +240,7 @@ pub(crate) fn opf_meta(xml: &str) -> BookMeta {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().allow_dangling_amp = true;
+    reader.config_mut().check_end_names = false;
     let mut title: Option<String> = None;
     let mut creators: Vec<String> = Vec::new();
     let mut current: Option<&'static str> = None;
@@ -256,7 +258,9 @@ pub(crate) fn opf_meta(xml: &str) -> BookMeta {
             }
             Ok(Event::Text(t)) => text.push_str(&decode_entities(&String::from_utf8_lossy(&t))),
             Ok(Event::GeneralRef(r)) => text.push_str(&entity_text(&r)),
-            Ok(Event::End(_)) => {
+            Ok(Event::End(e))
+                if current.is_some_and(|c| e.local_name().as_ref() == c.as_bytes()) =>
+            {
                 let text = std::mem::take(&mut text).trim().to_string();
                 match current.take().filter(|_| !text.is_empty()) {
                     Some("title") => title = Some(text),
@@ -697,11 +701,18 @@ mod tests {
     #[test]
     fn opf_metadata_reads_entities_and_markup_as_one_text() {
         let meta = opf_meta(
-            "<package><metadata><dc:title>War &amp; <i>Peace</i></dc:title>\
+            "<package><metadata><dc:title>War &amp; <i>Peace</i>, <br>retold</dc:title>\
              <dc:creator>Smith &amp; Sons</dc:creator><dc:creator>A&B</dc:creator>\
              <dc:publisher>Nobody</dc:publisher></metadata></package>",
         );
-        assert_eq!(meta.title.as_deref(), Some("War & Peace"));
+        assert_eq!(meta.title.as_deref(), Some("War & Peace, retold"));
         assert_eq!(meta.author.as_deref(), Some("Smith & Sons, A&B"));
+    }
+
+    #[test]
+    fn a_lone_ampersand_does_not_hide_the_package() {
+        let xml =
+            r#"<container><!-- --><note>A & B</note><rootfile full-path="c.opf"/></container>"#;
+        assert_eq!(opf_path_from_container(xml).as_deref(), Some("c.opf"));
     }
 }
