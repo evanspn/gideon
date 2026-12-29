@@ -80,3 +80,18 @@ shipped a comment claiming "this does not flash" that was false.
 REAGL waveforms are paired with `UPDATE_MODE_FULL` on purpose. That flag is
 about the update region, not the flash. "Fixing" that pairing breaks partial
 refresh everywhere.
+
+## Reviews and merges
+
+- **`REVIEW.md` is what `/code-review` follows. Keep it current in the same PR**
+  when a change alters one of its rules, or fixes a bug a review should have
+  caught.
+- **Dependency updates take the same path as features**: `/code-review`, green
+  required checks, then merge if the review finds no major issue.
+- **After a merge, loop until healthy.** Check CI and Post-merge integration on
+  `main`. If code shipped, check that Release published a version. If `web/` or
+  `api/` changed, check Deploy web dashboard. Then check the thing you changed.
+  If the change broke it, fix it through the same path and check again. Stop when
+  it is healthy. If the same failure survives two fixes, stop and tell the owner.
+- A macOS job that is cancelled because no runner picked it up is GitHub's
+  shortage, not a broken change. Re-run it.
