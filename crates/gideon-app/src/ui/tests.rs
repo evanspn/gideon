@@ -2084,10 +2084,9 @@ fn shelf_covers_are_cached_across_repaints() {
 
     // Replace the cover with garbage but keep its mtime: a cache hit keeps
     // serving the old pixels, a re-decode would fall back elsewhere.
-    let mtime =
-        filetime::FileTime::from_last_modification_time(&std::fs::metadata(&cover).unwrap());
+    let mtime = std::fs::metadata(&cover).unwrap().modified().unwrap();
     std::fs::write(&cover, b"not a jpeg").unwrap();
-    filetime::set_file_mtime(&cover, mtime).unwrap();
+    std::fs::set_times(&cover, std::fs::FileTimes::new().set_modified(mtime)).unwrap();
     assert_eq!(
         app.shelf_cover(&entry, cell, 6),
         first,
@@ -2096,7 +2095,8 @@ fn shelf_covers_are_cached_across_repaints() {
 
     // Bumping the mtime invalidates the cache entry: the garbage file
     // fails to decode and the cover falls back (here: the CBZ's page).
-    filetime::set_file_mtime(&cover, filetime::FileTime::from_unix_time(99, 0)).unwrap();
+    let bumped = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(99);
+    std::fs::set_times(&cover, std::fs::FileTimes::new().set_modified(bumped)).unwrap();
     assert_ne!(
         app.shelf_cover(&entry, cell, 6),
         first,
@@ -3771,7 +3771,7 @@ fn nav_first_last_jump_to_the_ends_of_a_listing() {
 
 #[test]
 fn storage_limit_evicts_least_recently_read_downloads() {
-    use filetime::{set_file_times, FileTime};
+    use std::time::{Duration, SystemTime};
 
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("Manga");
@@ -3779,8 +3779,9 @@ fn storage_limit_evicts_least_recently_read_downloads() {
     for (i, name) in ["a", "b", "c"].iter().enumerate() {
         let path = lib.join("Series").join(format!("{name}.cbz"));
         make_cbz(&path, 6); // each comfortably over the tiny budget below
-        let t = FileTime::from_unix_time(1000 + i as i64 * 100, 0); // a oldest
-        set_file_times(&path, t, t).unwrap();
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1000 + i as u64 * 100); // a oldest
+        let times = std::fs::FileTimes::new().set_accessed(t).set_modified(t);
+        std::fs::set_times(&path, times).unwrap();
     }
     let mut index = gideon_core::SeriesIndex::load(&lib);
     index.record(

@@ -27,14 +27,15 @@ image.workspace = true
 # Dependencies specific to the vendored Aidoku runtime; versions follow
 # bobo-koreader's backend/shared/Cargo.toml. Keep these contained here.
 aidoku = { git = "https://github.com/Aidoku/aidoku-rs", branch = "main", default-features = false }
-boa_engine = "0.21"
+# Without the default `temporal` feature: it embeds time zone tables no source needs.
+boa_engine = { version = "0.22", default-features = false, features = ["float16", "xsum"] }
 chrono = { version = "0.4", default-features = true, features = ["serde"] }
 chrono-tz = "0.10"
 derive_more = { version = "2", features = ["from", "try_unwrap", "deref"] }
 dom_query = { version = "0.24", features = ["atomic"] }
 font-kit = "0.14"
 futures = "0.3"
-html-escape = "0.2"
+html-escape = "0.3"
 log = "0.4"
 mozjpeg = { version = "0.10", default-features = false }
 num_enum = "0.7"

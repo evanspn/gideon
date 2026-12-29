@@ -207,3 +207,30 @@ fn webview_eval(
     #[cfg(feature = "all")]
     Ok(-1)
 }
+
+#[cfg(test)]
+mod tests {
+    use boa_engine::{js_string, Context, Source};
+
+    /// What a source relies on: a script's globals outlive the eval that made
+    /// them, a later eval can call them, and `context_get` can read them.
+    #[test]
+    fn globals_survive_between_evals() {
+        let mut context = Context::default();
+        context
+            .eval(Source::from_bytes(
+                "var key = 'ab'; function decode(s) { return s.split('').reverse().join('') + key; }",
+            ))
+            .unwrap();
+
+        let result = context.eval(Source::from_bytes("decode('321')")).unwrap();
+        let result = result.to_string(&mut context).unwrap();
+        assert_eq!(result.to_std_string().unwrap(), "123ab");
+
+        let key = context
+            .global_object()
+            .get(js_string!("key"), &mut context)
+            .unwrap();
+        assert_eq!(key.as_string().unwrap().to_std_string().unwrap(), "ab");
+    }
+}
