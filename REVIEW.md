@@ -28,6 +28,9 @@ other than what "Dependency changes" below asks for.
 - **Progress only moves forward**, on the server as well as the client. Writes go
   through a temp file and a rename. The one exception is mark-unread
   (`docs/SYNC.md`).
+- **Text from a book, comic or catalogue** can hold anything. It is never sliced
+  at a byte that may fall inside a character: a `%` before a curly quote in the
+  name of a file inside a book once crashed the app on opening it (#285).
 - **MyAnimeList rules** stay the same in `core.mjs`, the web and the Mac.
 - **Supabase**: row-level security covers every new table. A function that users
   can call takes the user from `auth.uid()`; one that takes a user id is granted
