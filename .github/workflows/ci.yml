@@ -314,6 +314,7 @@ jobs:
           ci/installer_test.sh ci/nickelmenu_test.sh ci/launch_nm_test.sh ci/qemu_integration.sh
           ci/desktop-smoke.sh ci/desktop-e2e/run.sh
           scripts/package-macos.sh scripts/make-dmg.sh scripts/install-macos.sh scripts/desktop.sh
+          scripts/gideon-library-report.sh
       - name: Run installer test suite
         if: needs.changes.outputs.installer == 'true'
         run: |
