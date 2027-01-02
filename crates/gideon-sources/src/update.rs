@@ -162,6 +162,10 @@ impl UpdateAsset {
 
 /// Check for updates via the latest release's `VERSION` asset, pointing at
 /// `asset` on that release.
+///
+/// A release is published with the Kobo bundle, and the .dmg is added when the
+/// Mac build is done. `VERSION-macos` is uploaded after the .dmg, so a release
+/// without one has nothing for a Mac yet: `Ok(None)`, not an error.
 pub fn check_update_via_assets_for(
     fetcher: &dyn Fetcher,
     base: &Url,
@@ -169,14 +173,30 @@ pub fn check_update_via_assets_for(
     current_version: &str,
     asset: UpdateAsset,
 ) -> Result<Option<ReleaseInfo>> {
-    let Some(mut info) = check_update_via_assets(fetcher, base, repo, current_version)? else {
+    let release = check_update_via_assets(fetcher, base, repo, current_version)?;
+    if asset == UpdateAsset::KoboZip || release.is_none() {
+        return Ok(release);
+    }
+    let url = base.join(&format!("{repo}/releases/latest/download/VERSION-macos"))?;
+    let body = match fetcher.get(&url) {
+        Ok(body) => body,
+        // The server answered, and has no such file.
+        Err(Error::Fetch { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(version) = parse_version_asset(&body).filter(|v| is_newer(current_version, v)) else {
         return Ok(None);
     };
-    info.asset_url = base.join(&format!(
-        "{repo}/releases/latest/download/{}",
-        asset.file_name(&info.version)
-    ))?;
-    Ok(Some(info))
+    Ok(Some(ReleaseInfo {
+        tag: format!("v{version}"),
+        // Pinned to the release: "latest" may move on to one with no .dmg.
+        asset_url: base.join(&format!(
+            "{repo}/releases/download/v{version}/{}",
+            asset.file_name(&version)
+        ))?,
+        version,
+        notes: None,
+    }))
 }
 
 /// bobo's auto-install rule: only updates within the same major version are

@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::thread;
 
 use gideon_sources::update::{
-    apply_staged, check_update_via_assets, is_auto_installable, stage_update, STAGED_BINARY_NAME,
+    apply_staged, check_update_via_assets, check_update_via_assets_for, is_auto_installable,
+    stage_update, UpdateAsset, STAGED_BINARY_NAME,
 };
-use gideon_sources::UreqFetcher;
+use gideon_sources::{Error, UreqFetcher};
 use url::Url;
 
 /// Serve canned responses on a local port. Each request gets matched by
@@ -174,4 +175,77 @@ fn major_bump_is_not_auto_installable() {
         .unwrap();
     assert_eq!(release.version, "2.0.0");
     assert!(!is_auto_installable("1.5.0", &release.version));
+}
+
+/// A release is published with the Kobo bundle first; the Mac build joins it
+/// later (or never, if GitHub has no Mac runner). `mac` is the version its
+/// VERSION-macos asset announces, once there is one.
+fn release_with_mac_build(mac: Option<&str>) -> Url {
+    let latest = "/evanspn/gideon/releases/latest/download";
+    let mut routes = HashMap::new();
+    routes.insert(format!("{latest}/VERSION"), b"gideon 1.3.0 (abc)".to_vec());
+    if let Some(version) = mac {
+        routes.insert(format!("{latest}/VERSION-macos"), version.into());
+    }
+    serve(routes)
+}
+
+#[test]
+fn a_mac_is_not_offered_a_release_whose_dmg_is_not_there_yet() {
+    let base = release_with_mac_build(None);
+    let check = |asset| {
+        check_update_via_assets_for(&UreqFetcher::new(), &base, "evanspn/gideon", "1.2.0", asset)
+            .expect("a missing Mac build is not an error")
+    };
+    assert_eq!(check(UpdateAsset::MacDmg), None);
+    // The Kobo's half is there, so a Kobo still gets it.
+    let kobo = check(UpdateAsset::KoboZip).expect("Kobo update");
+    assert_eq!(kobo.version, "1.3.0");
+    assert!(kobo
+        .asset_url
+        .path()
+        .ends_with("/releases/latest/download/gideon-kobo-v1.3.0.zip"));
+}
+
+#[test]
+fn a_mac_is_offered_the_dmg_once_it_is_attached() {
+    let base = release_with_mac_build(Some("1.3.0\n"));
+    let check = |current| {
+        check_update_via_assets_for(
+            &UreqFetcher::new(),
+            &base,
+            "evanspn/gideon",
+            current,
+            UpdateAsset::MacDmg,
+        )
+        .unwrap()
+    };
+    let mac = check("1.2.0").expect("Mac update");
+    assert_eq!(
+        (mac.version.as_str(), mac.tag.as_str()),
+        ("1.3.0", "v1.3.0")
+    );
+    // Pinned to the release: "latest" can move before the download starts.
+    assert!(mac
+        .asset_url
+        .path()
+        .ends_with("/releases/download/v1.3.0/gideon-desktop-macos-arm64-v1.3.0.dmg"));
+    assert_eq!(check("1.3.0"), None);
+}
+
+#[test]
+fn a_mac_that_cannot_reach_the_server_is_told_so() {
+    // Nothing listens here: offline must not read as "up to date".
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    drop(listener);
+    let err = check_update_via_assets_for(
+        &UreqFetcher::new(),
+        &base,
+        "evanspn/gideon",
+        "1.2.0",
+        UpdateAsset::MacDmg,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Offline), "{err}");
 }
